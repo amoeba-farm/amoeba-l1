@@ -1,0 +1,58 @@
+{
+ "property": "L3 isolation",
+ "detail": "v0 m0: requests ['r0', 'r2', 'r3', 'r5'] not durably committed (Cm 4, view 8, high QC(v7 2572c508 fast [1, 2, 3]), lock QC(v6 d6578fa2 fast [0, 1, 2, 3]))",
+ "config": {
+  "weights": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "byz": {},
+  "markets": 2,
+  "H": 2,
+  "Wm": 8,
+  "tenure": 1048576,
+  "schedule": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "pacemaker": "fixed",
+  "variants": [
+   "shared_ack"
+  ],
+  "pm_clamp": true,
+  "sunset_rid": null,
+  "sunset_rule": "literal",
+  "halt_rule": "literal",
+  "readings": [
+   "qc_commit"
+  ],
+  "request_timer": false,
+  "starve_k": 3
+ },
+ "trace": [
+  [
+   "q",
+   "r4",
+   1
+  ],
+  [
+   "q",
+   "r5",
+   0
+  ],
+  [
+   "gst"
+  ]
+ ],
+ "predicted": "L3 isolation",
+ "isolated": [
+  [
+   0,
+   1
+  ]
+ ]
+}

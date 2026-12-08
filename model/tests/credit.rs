@@ -1,0 +1,1507 @@
+//! The stake pool that backs the house maker (`tensor/release/docs/markets.md`,
+//! "Credit"). Every expected value is worked out by hand from
+//! the specification's formulas (the working is in the comments), not read
+//! from the implementation.
+use std::io::Write as _;
+
+use tensor_model::credit::{
+    base58, moved, parse_address, parse_line, placeholder, Event, Genesis, Params, Pool, Record,
+    Replay, OP_CREDIT,
+};
+use tensor_model::{Error, Id};
+
+const T0: u64 = 1_000_000;
+/// AMBA atoms in one AMBA.
+const AMBA: u64 = 1_000_000_000;
+const FAR: u64 = T0 + 10_000_000;
+
+fn id(n: u8) -> Id {
+    Id([n; 32])
+}
+
+const ALICE: u8 = 1;
+const BOB: u8 = 2;
+const CAROL: u8 = 3;
+const DAVE: u8 = 4;
+const ERIN: u8 = 5;
+const FRANK: u8 = 6;
+/// Holds nothing: its refused events only move the clock.
+const NOBODY: u8 = 99;
+
+fn test_params() -> Params {
+    Params {
+        test_price: true,
+        ..Params::SOLANA
+    }
+}
+
+/// A pool and its log position.
+struct Run {
+    pool: Pool,
+    pos: u64,
+}
+
+impl Run {
+    fn new(params: Params, markets: &[(u32, u64)]) -> Self {
+        let g = Genesis {
+            params,
+            markets: markets.to_vec(),
+            balances: Vec::new(),
+            stakes: Vec::new(),
+        };
+        Run {
+            pool: Pool::genesis(1, T0, &g).unwrap(),
+            pos: 1,
+        }
+    }
+
+    fn at(&mut self, time: u64, event: Event) -> Result<(), Error> {
+        self.pos += 1;
+        self.pool.apply(self.pos, time, &event)
+    }
+
+    fn ok(&mut self, time: u64, event: Event) {
+        self.at(time, event)
+            .unwrap_or_else(|e| panic!("{event:?} at {time}: {e}"));
+        assert_eq!(u128::from(self.pool.minted()), self.pool.total());
+    }
+
+    /// A refused event: the clock moves, nothing else.
+    fn tick(&mut self, time: u64) {
+        let before = self.pool.clone();
+        assert!(self
+            .at(time, Event::CancelUnstake { id: id(NOBODY) })
+            .is_err());
+        assert_eq!(self.pool.free(&id(NOBODY)), before.free(&id(NOBODY)));
+        assert_eq!(self.pool.amba(), before.amba());
+    }
+
+    fn fund_and_stake(&mut self, time: u64, who: u8, atoms: u64) {
+        self.ok(
+            time,
+            Event::TestAmba {
+                id: id(who),
+                amount: atoms,
+            },
+        );
+        self.ok(
+            time,
+            Event::Stake {
+                id: id(who),
+                amount: atoms,
+            },
+        );
+    }
+
+    fn price(&mut self, time: u64, price: u64) {
+        self.ok(time, Event::Price { price });
+    }
+}
+
+#[test]
+fn capacity_at_100_and_50_percent() {
+    // 1,234.567891234 AMBA at 777.777777 USDC atoms per AMBA:
+    // 1_234_567_891_234 * 777_777_777 * 10_000 / 10^19 = 960_219.47 -> 960_219
+    // at 5_000 bps: 480_109.73 -> 480_109.
+    for (rate_bps, want) in [(10_000, 960_219), (5_000, 480_109)] {
+        let mut r = Run::new(
+            Params {
+                rate_bps,
+                ..test_params()
+            },
+            &[(1, FAR)],
+        );
+        r.fund_and_stake(T0, ALICE, 1_234_567_891_234);
+        r.price(T0, 777_777_777);
+        assert_eq!(r.pool.capacity(), 0, "the first hour");
+        r.tick(T0 + 3_600);
+        assert_eq!(r.pool.average(), 777_777_777);
+        assert_eq!(r.pool.capacity(), want);
+        // Unbonding shares back nothing new: Bob's 765.432108766 AMBA make it
+        // 2,000 AMBA in the pool, and once they unbond the active AMBA is
+        // 2_000_000_000_000 * 1_234_567_891_234 / 2_000_000_000_000 again.
+        r.fund_and_stake(T0 + 3_600, BOB, 765_432_108_766);
+        assert!(r.pool.capacity() > want);
+        r.ok(
+            T0 + 3_600,
+            Event::StartUnstake {
+                id: id(BOB),
+                shares: None,
+            },
+        );
+        assert_eq!(r.pool.active_amba(), 1_234_567_891_234);
+        assert_eq!(r.pool.unbonding_shares(), 765_432_108_766);
+        assert_eq!(r.pool.capacity(), want);
+    }
+}
+
+#[test]
+fn the_average_and_staleness() {
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    let s0 = T0 + 100;
+    r.fund_and_stake(s0, ALICE, 1_000 * AMBA);
+    r.price(s0, 100_000_000);
+    assert_eq!(r.pool.average(), 100_000_000, "the first sample sets it");
+    r.price(s0 + 1_800, 200_000_000);
+    // It starts at the average then (100_000_000, one sample so far) ...
+    assert_eq!(r.pool.average(), 100_000_000);
+    // ... and moves 900/3600 of the way: 100_000_000 + 100_000_000 / 4.
+    r.tick(s0 + 2_700);
+    assert_eq!(r.pool.average(), 125_000_000);
+    r.price(s0 + 2_700, 50_000_001);
+    // Down: 125_000_000 - 74_999_999 * 1_200 / 3_600 = 125_000_000 - 24_999_999.67,
+    // the step rounded toward zero (Solana's i128 division): 100_000_001.
+    r.tick(s0 + 3_900);
+    assert_eq!(r.pool.average(), 100_000_001);
+    // A full window after the sample the average is the sample, and still
+    // fresh (3,600 s old): 1_000 AMBA * 50.000001 USDC atoms = 50_000.
+    r.tick(s0 + 2_700 + 3_600);
+    assert_eq!(r.pool.average(), 50_000_001);
+    assert!(r.pool.fresh());
+    assert_eq!(r.pool.capacity(), 50_000);
+    // One second more: stale, no capacity, every target 0.
+    r.tick(s0 + 2_700 + 3_601);
+    assert!(!r.pool.fresh());
+    assert_eq!(r.pool.capacity(), 0);
+    assert_eq!(r.pool.targets(), vec![(1, 0)]);
+}
+
+#[test]
+fn the_first_hour() {
+    // 1_000 AMBA at 1_000 USDC atoms per AMBA: 10^12 * 10^9 * 10^4 / 10^19 = 10^6.
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    r.fund_and_stake(T0, ALICE, 1_000 * AMBA);
+    r.price(T0 + 10, 1_000_000_000);
+    r.tick(T0 + 10 + 3_599);
+    assert!(r.pool.fresh());
+    assert!(!r.pool.lends(), "prices have run 3,599 s");
+    assert_eq!(r.pool.capacity(), 0);
+    r.tick(T0 + 10 + 3_600);
+    assert!(r.pool.lends());
+    assert_eq!(r.pool.capacity(), 1_000_000);
+    // Without the first-hour rule it lends from the first sample.
+    let mut r = Run::new(
+        Params {
+            first_hour: false,
+            ..test_params()
+        },
+        &[(1, FAR)],
+    );
+    r.fund_and_stake(T0, ALICE, 1_000 * AMBA);
+    r.price(T0 + 10, 1_000_000_000);
+    assert_eq!(r.pool.capacity(), 1_000_000);
+}
+
+/// The rows of one log, as (market, n, value).
+fn rows_of(replay: &Replay) -> Vec<(u32, u64, u64)> {
+    replay
+        .rows
+        .iter()
+        .map(|r| {
+            assert_eq!((r.op, r.source), (OP_CREDIT, 0));
+            (r.market, r.n, r.value)
+        })
+        .collect()
+}
+
+fn hex_id(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+const GENESIS_PARAMS: &str = "rate_bps=10000 twap_secs=3600 max_price_age=3600 first_hour=1 \
+                              expiry_window=86400 unbond_secs=604800 test_price=1";
+
+#[test]
+fn equal_split_and_the_one_percent_band() {
+    // At 1_000 USDC atoms per AMBA the capacity is amba / 10^6 USDC atoms,
+    // split over three markets.
+    let a = hex_id(ALICE);
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR},2:{FAR},3:{FAR}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=300000000000"),
+        // The first hour done: 300_000 / 3 = 100_000 each.
+        format!("5 {} price price=1000000000", T0 + 3_600),
+        // 302_997 / 3 = 100_999: 999 is not more than 1% of 100_000.
+        format!("6 {} stake id={a} amount=2997000000", T0 + 3_600),
+        // 303_000 / 3 = 101_000: exactly 1%, not more.
+        format!("7 {} stake id={a} amount=3000000", T0 + 3_600),
+        // 303_004 / 3 = 101_001 (rounded down): more than 1%.
+        format!("8 {} stake id={a} amount=4000000", T0 + 3_600),
+        // Stale: the targets fall to 0.
+        format!("9 {} cancel_unstake id={a}", T0 + 3_600 + 3_601),
+    ];
+    let mut replay = Replay::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+    }
+    assert_eq!(
+        rows_of(&replay),
+        vec![
+            (1, 1, 0),
+            (2, 1, 0),
+            (3, 1, 0),
+            (1, 2, 100_000),
+            (2, 2, 100_000),
+            (3, 2, 100_000),
+            (1, 3, 101_001),
+            (2, 3, 101_001),
+            (3, 3, 101_001),
+            (1, 4, 0),
+            (2, 4, 0),
+            (3, 4, 0),
+        ]
+    );
+    assert_eq!(replay.refused.len(), 1, "line 9 moved only the clock");
+    // The band itself.
+    assert!(!moved(100_000, 100_999));
+    assert!(!moved(100_000, 101_000));
+    assert!(moved(100_000, 101_001));
+    assert!(!moved(100_000, 99_000));
+    assert!(moved(100_000, 98_999));
+    assert!(moved(0, 1));
+    assert!(!moved(0, 0));
+    assert!(moved(1, 0), "falls to 0");
+}
+
+#[test]
+fn no_new_credit_in_the_window_before_expiry() {
+    // Market 1 expires at T0 + 200_000, so its window opens at T0 + 113_600.
+    let e1 = T0 + 200_000;
+    let a = hex_id(ALICE);
+    let log = [
+        format!(
+            "1 {T0} genesis {GENESIS_PARAMS} markets=1:{e1},2:{}",
+            T0 + 1_000_000
+        ),
+        format!("2 {T0} test_amba id={a} amount=300000000000"),
+        format!("3 {T0} stake id={a} amount=300000000000"),
+        format!("4 {T0} price price=1000000000"),
+        format!("5 {} price price=1000000000", T0 + 3_600),
+        format!("6 {} price price=1000000000", T0 + 113_599),
+        format!("7 {} cancel_unstake id={a}", T0 + 113_600),
+    ];
+    let mut replay = Replay::new();
+    let mut open = Vec::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+        open.push(replay.pool().unwrap().open());
+    }
+    assert_eq!(open[5], vec![1, 2], "one second before the window");
+    assert_eq!(open[6], vec![2]);
+    // 300_000 split two ways, then all of it to market 2.
+    assert_eq!(
+        rows_of(&replay),
+        vec![
+            (1, 1, 0),
+            (2, 1, 0),
+            (1, 2, 150_000),
+            (2, 2, 150_000),
+            (1, 3, 0),
+            (2, 3, 300_000),
+        ]
+    );
+}
+
+#[test]
+fn unstake_waits_for_its_timer_the_capacity_and_the_window() {
+    let e1 = T0 + 2_000_000;
+    let window_opens = e1 - 86_400;
+    let mut r = Run::new(test_params(), &[(1, e1)]);
+    r.fund_and_stake(T0, ALICE, 1_000 * AMBA);
+    r.fund_and_stake(T0, BOB, 1_000 * AMBA);
+    r.price(T0, 1_000_000_000);
+    let t1 = T0 + 3_600;
+    r.tick(t1);
+    assert_eq!(r.pool.capacity(), 2_000_000);
+    let all = |who| Event::StartUnstake {
+        id: id(who),
+        shares: None,
+    };
+    let unstake = |who| Event::Unstake { id: id(who) };
+    r.ok(t1, all(ALICE));
+    assert_eq!(
+        r.pool.capacity(),
+        1_000_000,
+        "Alice's half backs nothing new"
+    );
+    r.ok(
+        t1,
+        Event::Lent {
+            market: 1,
+            lent: 1_500_000,
+            position: 10,
+        },
+    );
+    assert_eq!(r.pool.allocated(), 1_500_000);
+
+    // The timer: 604,800 s after the start.
+    let e = r.at(t1 + 604_799, unstake(ALICE)).unwrap_err();
+    assert!(e.0.contains("timer"), "{e}");
+    // Done, but what stays (Bob's 1,000 AMBA: 1_000_000) would not back the
+    // 1_500_000 lent.
+    r.price(t1 + 604_800, 1_000_000_000);
+    let e = r.at(t1 + 604_800, unstake(ALICE)).unwrap_err();
+    assert!(e.0.contains("credit lent"), "{e}");
+    r.ok(
+        t1 + 604_800,
+        Event::Lent {
+            market: 1,
+            lent: 1_000_000,
+            position: 11,
+        },
+    );
+    // An older outcome is not read again.
+    assert!(r
+        .at(
+            t1 + 604_800,
+            Event::Lent {
+                market: 1,
+                lent: 1,
+                position: 11
+            }
+        )
+        .is_err());
+    // 1_000_000 >= 1_000_000: it leaves, the shares' AMBA, 2*10^12 * 10^12 / 2*10^12.
+    r.ok(t1 + 604_800, unstake(ALICE));
+    assert_eq!(r.pool.free(&id(ALICE)), 1_000 * AMBA);
+    assert_eq!(r.pool.amba(), 1_000 * AMBA);
+    assert_eq!(r.pool.shares(), 1_000 * u128::from(AMBA));
+
+    // A stale price backs nothing: with credit lent, nothing leaves.
+    let t2 = t1 + 604_800;
+    r.ok(t2, all(BOB));
+    let e = r.at(t2 + 604_800, unstake(BOB)).unwrap_err();
+    assert!(e.0.contains("credit lent"), "{e}");
+    // With nothing lent the capacity doesn't matter, but market 1 (lent to
+    // once) keeps every unstake waiting from its window until it settles.
+    r.ok(
+        t2 + 604_800,
+        Event::Lent {
+            market: 1,
+            lent: 0,
+            position: 12,
+        },
+    );
+    let mut before = r.pool.clone();
+    before
+        .apply(r.pos + 1, window_opens - 1, &unstake(BOB))
+        .unwrap();
+    let e = r.at(window_opens, unstake(BOB)).unwrap_err();
+    assert!(e.0.contains("near expiry"), "{e}");
+    let e = r.at(e1 + 5, unstake(BOB)).unwrap_err();
+    assert!(e.0.contains("near expiry"), "past expiry, unsettled: {e}");
+    r.ok(
+        e1 + 10,
+        Event::Settled {
+            market: 1,
+            d: 0,
+            r: 5_000,
+            position: 30,
+        },
+    );
+    r.ok(e1 + 10, unstake(BOB));
+    assert_eq!(r.pool.free(&id(BOB)), 1_000 * AMBA);
+    assert_eq!(r.pool.amba(), 0);
+}
+
+#[test]
+fn starting_more_restarts_the_timer_and_cancel_returns_them() {
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    r.fund_and_stake(T0, ALICE, 10);
+    let some = |n| Event::StartUnstake {
+        id: id(ALICE),
+        shares: Some(n),
+    };
+    r.ok(T0, some(4));
+    r.ok(T0 + 100, some(100)); // at most the 6 still active
+    assert_eq!(r.pool.position(&id(ALICE)).unbonding, 10);
+    assert_eq!(r.pool.position(&id(ALICE)).unbond_ts, T0 + 100);
+    assert!(r
+        .at(T0 + 604_800, Event::Unstake { id: id(ALICE) })
+        .is_err());
+    r.ok(T0 + 604_800, Event::CancelUnstake { id: id(ALICE) });
+    assert_eq!(r.pool.active_shares(), 10);
+    r.ok(T0 + 604_800, some(3));
+    r.ok(T0 + 2 * 604_800, Event::Unstake { id: id(ALICE) });
+    // 3 * 10 / 10 atoms back; 7 shares stay.
+    assert_eq!(r.pool.free(&id(ALICE)), 3);
+    assert_eq!(r.pool.position(&id(ALICE)).shares, 7);
+}
+
+/// The pool of the shortfall tests: Alice 3 AMBA, Bob 1, at 7 USDC atoms per
+/// AMBA, markets 1, 2 and 3.
+fn shortfall_pool() -> Run {
+    let mut r = Run::new(test_params(), &[(1, FAR), (2, FAR), (3, FAR)]);
+    r.fund_and_stake(T0, ALICE, 3 * AMBA);
+    r.fund_and_stake(T0, BOB, AMBA);
+    r.price(T0, 7_000_000);
+    // d = 10: ceil(10 * 10^15 / 7_000_000) = ceil(1_428_571_428.57) = 1_428_571_429.
+    r.ok(
+        T0 + 100,
+        Event::Settled {
+            market: 1,
+            d: 10,
+            r: 1_000,
+            position: 50,
+        },
+    );
+    r
+}
+
+#[test]
+fn a_shortfall_is_set_aside_rounded_up_and_capped() {
+    let mut r = shortfall_pool();
+    let m1 = r.pool.markets()[&1].shortfall.unwrap();
+    assert_eq!(m1.amba_d, Some(1_428_571_429));
+    assert_eq!(m1.left, 1_428_571_429);
+    // 4 * 10^9 - 1_428_571_429, from every share pro rata.
+    assert_eq!(r.pool.amba(), 2_571_428_571);
+    // Alice 3/4 of it, Bob 1/4, rounded down: 1_928_571_428.25 and 642_857_142.75.
+    assert_eq!(
+        r.pool.amba_of(r.pool.position(&id(ALICE)).shares),
+        1_928_571_428
+    );
+    assert_eq!(
+        r.pool.amba_of(r.pool.position(&id(BOB)).shares),
+        642_857_142
+    );
+
+    // A stale price: the set-aside waits, and so does an exit there.
+    r.ok(
+        T0 + 3_701,
+        Event::Settled {
+            market: 3,
+            d: 5,
+            r: 100,
+            position: 60,
+        },
+    );
+    assert_eq!(r.pool.markets()[&3].shortfall.unwrap().amba_d, None);
+    assert!(!r.pool.markets()[&3].settlement_done());
+    r.ok(
+        T0 + 3_701,
+        Event::Exit {
+            market: 3,
+            id: id(CAROL),
+            x: 5,
+            position: 61,
+        },
+    );
+    assert_eq!(r.pool.exits()[&(3, 61)].paid, None);
+    assert_eq!(r.pool.amba(), 2_571_428_571);
+    // The next sample: the average then is still 7_000_000 (the old sample,
+    // a window ago): ceil(5 * 10^15 / 7_000_000) = ceil(714_285_714.29) =
+    // 714_285_715, and Carol's exit is paid 5 * 714_285_715 / 5 of it.
+    r.price(T0 + 3_800, 14_000_000);
+    assert_eq!(r.pool.average(), 7_000_000);
+    let m3 = r.pool.markets()[&3].shortfall.unwrap();
+    assert_eq!((m3.amba_d, m3.left), (Some(714_285_715), 0));
+    assert_eq!(r.pool.exits()[&(3, 61)].paid, Some(714_285_715));
+    assert_eq!(r.pool.free(&id(CAROL)), 714_285_715);
+    assert_eq!(r.pool.amba(), 1_857_142_856);
+
+    // Capped: d = 10^6 asks ceil(10^21 / 7_000_000) = 142_857_142_857_143
+    // atoms; the pool holds 1_857_142_856, and gives all of them.
+    r.ok(
+        T0 + 3_800,
+        Event::Settled {
+            market: 2,
+            d: 1_000_000,
+            r: 2_000_000,
+            position: 70,
+        },
+    );
+    assert_eq!(
+        r.pool.markets()[&2].shortfall.unwrap().amba_d,
+        Some(1_857_142_856)
+    );
+    assert_eq!(r.pool.amba(), 0);
+    assert_eq!(r.pool.amba_of(r.pool.position(&id(ALICE)).shares), 0);
+    // Settled once.
+    assert!(r
+        .at(
+            T0 + 3_800,
+            Event::Settled {
+                market: 2,
+                d: 1,
+                r: 1,
+                position: 71
+            }
+        )
+        .is_err());
+}
+
+#[test]
+fn exits_are_paid_pro_rata_and_once() {
+    let mut r = shortfall_pool();
+    let exit = |who, x, position| Event::Exit {
+        market: 1,
+        id: id(who),
+        x,
+        position,
+    };
+    // floor(3 * 1_428_571_429 / 10) = floor(428_571_428.7) = 428_571_428.
+    r.ok(T0 + 200, exit(DAVE, 3, 80));
+    // floor(7 * 1_428_571_429 / 10) = floor(1_000_000_000.3) = 1_000_000_000.
+    r.ok(T0 + 200, exit(ERIN, 7, 81));
+    assert_eq!(r.pool.free(&id(DAVE)), 428_571_428);
+    assert_eq!(r.pool.free(&id(ERIN)), 1_000_000_000);
+    // 1_428_571_429 - 1_428_571_428: one atom left by rounding down.
+    assert_eq!(r.pool.markets()[&1].shortfall.unwrap().left, 1);
+    // The same position is paid once.
+    let e = r.at(T0 + 200, exit(DAVE, 3, 80)).unwrap_err();
+    assert!(e.0.contains("read already"), "{e}");
+    // More recovery than the shortfall: capped at what is left.
+    r.ok(T0 + 200, exit(FRANK, 7, 82));
+    assert_eq!(r.pool.exits()[&(1, 82)].paid, Some(1));
+    assert_eq!(r.pool.markets()[&1].shortfall.unwrap().left, 0);
+    // No shortfall, no exit; not settled, no exit.
+    r.ok(
+        T0 + 200,
+        Event::Settled {
+            market: 2,
+            d: 0,
+            r: 10,
+            position: 90,
+        },
+    );
+    let at = |market| Event::Exit {
+        market,
+        id: id(DAVE),
+        x: 1,
+        position: 91,
+    };
+    assert!(r.at(T0 + 200, at(2)).is_err());
+    assert!(r.at(T0 + 200, at(3)).is_err());
+    assert!(r.at(T0 + 200, at(9)).is_err());
+}
+
+#[test]
+fn a_new_epoch_after_a_wipe_out() {
+    let mut r = Run::new(test_params(), &[(1, FAR), (2, FAR)]);
+    r.price(T0, 10_000_000);
+    r.fund_and_stake(T0, ALICE, AMBA);
+    // d = 4: ceil(4 * 10^15 / 10^7) = 4 * 10^8.
+    r.ok(
+        T0 + 10,
+        Event::Settled {
+            market: 1,
+            d: 4,
+            r: 100,
+            position: 1,
+        },
+    );
+    assert_eq!(r.pool.amba(), 600_000_000);
+    // A share is worth 0.6 atoms: 3 * 10^8 * 10^9 / (6 * 10^8) = 5 * 10^8 shares.
+    r.fund_and_stake(T0 + 10, BOB, 300_000_000);
+    assert_eq!(r.pool.position(&id(BOB)).shares, 500_000_000);
+    // 9 * 10^8 atoms over 1.5 * 10^9 shares: 6 * 10^8 and 3 * 10^8.
+    assert_eq!(
+        r.pool.amba_of(r.pool.position(&id(ALICE)).shares),
+        600_000_000
+    );
+    assert_eq!(
+        r.pool.amba_of(r.pool.position(&id(BOB)).shares),
+        300_000_000
+    );
+    // d = 1_000 asks 10^11 atoms: every one of the 9 * 10^8.
+    r.ok(
+        T0 + 20,
+        Event::Settled {
+            market: 2,
+            d: 1_000,
+            r: 2_000,
+            position: 1,
+        },
+    );
+    assert_eq!((r.pool.amba(), r.pool.shares()), (0, 1_500_000_000));
+    assert_eq!(r.pool.epoch(), 0);
+    // The next stake starts epoch 1, one share an atom; the old shares are
+    // worth nothing.
+    r.fund_and_stake(T0 + 30, CAROL, 200_000_000);
+    assert_eq!(r.pool.epoch(), 1);
+    assert_eq!((r.pool.amba(), r.pool.shares()), (200_000_000, 200_000_000));
+    assert_eq!(r.pool.position(&id(CAROL)).shares, 200_000_000);
+    assert_eq!(r.pool.position(&id(ALICE)).shares, 0);
+    assert!(r
+        .at(
+            T0 + 30,
+            Event::StartUnstake {
+                id: id(ALICE),
+                shares: None
+            }
+        )
+        .is_err());
+}
+
+#[test]
+fn test_events_only_on_a_test_chain() {
+    let mut r = Run::new(Params::SOLANA, &[(1, FAR)]);
+    assert!(r.at(T0, Event::Price { price: 1 }).is_err());
+    assert!(r
+        .at(
+            T0,
+            Event::TestAmba {
+                id: id(ALICE),
+                amount: 1
+            }
+        )
+        .is_err());
+    assert_eq!(r.pool.price(), None);
+    assert_eq!(r.pool.free(&id(ALICE)), 0);
+}
+
+/// Through the binary's own parsing path ([`Replay::feed_bytes`]), then the
+/// binary itself.
+#[test]
+fn a_short_log_through_the_service() {
+    let a = hex_id(0xaa);
+    let text = format!(
+        "1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR},2:{FAR}\n\
+         2 {T0} test_amba id={a} amount=400000000000\n\
+         3 {T0} price price=1000000000\n\
+         4 {T0} stake id={a} amount=300000000000\n\
+         5 {} unstake id={a}\n\
+         6 {} price price=1000000000\n",
+        T0 + 100,
+        T0 + 3_600
+    );
+    // Every line reads back as written.
+    for line in text.lines() {
+        assert_eq!(parse_line(line).unwrap().text(), line);
+    }
+    let mut replay = Replay::new();
+    let (used, result) = replay.feed_bytes(text.as_bytes());
+    assert_eq!((used, result), (text.len(), Ok(())));
+    // 300_000 over two markets.
+    assert_eq!(
+        rows_of(&replay),
+        vec![(1, 1, 0), (2, 1, 0), (1, 2, 150_000), (2, 2, 150_000)]
+    );
+    assert_eq!(replay.refused.len(), 1);
+    assert_eq!(
+        (replay.refused[0].pos, replay.refused[0].kind),
+        (5, "unstake")
+    );
+    let status = replay.status_json(&[]);
+    for want in [
+        "\"pos\":6,",
+        "\"capacity\":300000,",
+        "\"allocated\":0,",
+        "\"open\":[1,2]",
+        "\"line\":{\"n\":2,\"value\":150000}",
+        "\"stopped\":null",
+        "\"refused\":[{\"pos\":5,",
+        &format!("{{\"id\":\"{a}\",\"free\":100000000000,\"shares\":300000000000,"),
+    ] {
+        assert!(status.contains(want), "{want} in {status}");
+    }
+    // A partial line waits; two services on one log agree; another log not.
+    let mut other = Replay::new();
+    let (used, _) = other.feed_bytes(format!("{text}7 {} price pri", T0 + 3_600).as_bytes());
+    assert_eq!(used, text.len());
+    assert_eq!(other.fingerprint(), replay.fingerprint());
+    let mut third = Replay::new();
+    let (_, result) = third.feed_bytes(text.replace("300000000000", "300000000001").as_bytes());
+    assert!(result.is_ok());
+    assert_ne!(third.fingerprint(), replay.fingerprint());
+    // A line it can't parse stops it for good.
+    let (_, result) = other.feed_bytes(format!("7 {} price prize=1\n", T0 + 3_600).as_bytes());
+    assert!(result.is_err());
+    assert!(other
+        .feed(&format!("7 {} price price=1", T0 + 3_600))
+        .is_err());
+    assert!(other
+        .status_json(&[])
+        .contains("\"stopped\":\"line 7: price"));
+    // So do positions out of order and time going back.
+    for bad in [
+        format!("8 {} price price=1", T0 + 3_600),
+        format!("7 {} price price=1", T0 + 3_599),
+    ] {
+        let mut s = Replay::new();
+        assert!(s.feed_bytes(text.as_bytes()).1.is_ok());
+        assert!(s.feed(&bad).is_err(), "{bad}");
+    }
+    assert!(matches!(
+        parse_line(&format!("1 {T0} genesis {GENESIS_PARAMS} markets="))
+            .unwrap()
+            .record,
+        Record::Genesis(_)
+    ));
+    let shares_of = |s: &str| match parse_line(&format!("9 9 start_unstake id={a} shares={s}"))
+        .unwrap()
+        .record
+    {
+        Record::Event(Event::StartUnstake { shares, .. }) => shares,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(shares_of("max"), None);
+    assert_eq!(shares_of("18446744073709551615"), None, "u64::MAX is max");
+    assert_eq!(shares_of("5"), Some(5));
+    for bad in [
+        "9 9 start_unstake id=".to_string(),
+        format!("9 9 stake  id={a} amount=5"),
+        format!("9 9 stake id={a} amount=+5"),
+        format!("9 9 stake id={a} amount=5 amount=5"),
+        format!("9 9 stake id={a} amount=5 x=1"),
+        format!("9 9 stake id={a}"),
+    ] {
+        assert!(parse_line(&bad).is_err(), "{bad}");
+    }
+
+    // The binary: check, run, a restart, more lines, a line it can't parse.
+    let dir = std::env::temp_dir().join(format!("credit-svc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (log, ring, status) = (
+        dir.join("pool.log"),
+        dir.join("ring.bin"),
+        dir.join("status.json"),
+    );
+    std::fs::write(&log, &text).unwrap();
+    let bin = &service_binary();
+    let out = std::process::Command::new(bin)
+        .args(["check", "--log", log.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(printed.trim_end(), replay.status_json(&[]));
+    let run = || {
+        std::process::Command::new(bin)
+            .args(["run", "--me", "2", "--log"])
+            .arg(&log)
+            .arg("--ring")
+            .arg(&ring)
+            .arg("--status")
+            .arg(&status)
+            .status()
+            .unwrap()
+    };
+    assert!(run().success());
+    let bytes = std::fs::read(&ring).unwrap();
+    assert_eq!(
+        bytes.len(),
+        4 * 64,
+        "64 bytes a row, as tensor-oracle-svc run"
+    );
+    // Row 3: market 1, op 7, source 0, n 2, value 150_000, little-endian.
+    let mut row = [0u8; 64];
+    row[0..4].copy_from_slice(&1u32.to_le_bytes());
+    row[4] = 7;
+    row[8..16].copy_from_slice(&2u64.to_le_bytes());
+    row[16..24].copy_from_slice(&150_000u64.to_le_bytes());
+    assert_eq!(bytes[128..192], row);
+    let st = std::fs::read_to_string(&status).unwrap();
+    assert!(
+        st.starts_with("{\"me\":2,\"ringFile\":4,\"posted\":0,\"pos\":6,"),
+        "{st}"
+    );
+    // A restart appends nothing.
+    assert!(run().success());
+    assert_eq!(std::fs::read(&ring).unwrap(), bytes);
+    // Stale an hour later: both lines fall to 0, rows 5 and 6.
+    let more = format!("7 {} cancel_unstake id={a}\n", T0 + 3_600 + 3_601);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(more.as_bytes())
+        .unwrap();
+    assert!(run().success());
+    let grown = std::fs::read(&ring).unwrap();
+    assert_eq!(grown.len(), 6 * 64);
+    assert_eq!(grown[..256], bytes[..]);
+    // A line it can't parse: it stops (exit 2), the reason in its status.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"8 1 bogus\n")
+        .unwrap();
+    assert_eq!(run().code(), Some(2));
+    let st = std::fs::read_to_string(&status).unwrap();
+    assert!(
+        st.contains("\"stopped\":\"line 8: not a pool event"),
+        "{st}"
+    );
+    assert_eq!(std::fs::read(&ring).unwrap().len(), 6 * 64);
+    // A ring file that is not this log's: it stops.
+    std::fs::write(&ring, [1u8; 64]).unwrap();
+    std::fs::write(&log, &text).unwrap();
+    assert_eq!(run().code(), Some(2));
+    assert!(std::fs::read_to_string(&status)
+        .unwrap()
+        .contains("\"ringError\""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the built service is: as `tests/pipe.rs` finds its scanner (Cargo
+/// names it at run time or at compile time depending on its version and on a
+/// separate build directory, and `cargo clippy --all-targets` at neither).
+fn service_binary() -> std::path::PathBuf {
+    let name = "tensor-credit-svc";
+    let mut places: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_tensor-credit-svc") {
+        places.push(p.into());
+    }
+    if let Some(p) = option_env!("CARGO_BIN_EXE_tensor-credit-svc") {
+        places.push(p.into());
+    }
+    if let Some(d) = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .and_then(|d| d.parent())
+    {
+        places.push(d.join(name));
+    }
+    places
+        .into_iter()
+        .find(|p| p.is_file())
+        .expect("the tensor-credit-svc binary, built beside the tests")
+}
+
+// ------------------------------------------------- carryover and bridge AMBA
+// tensor/release/docs/bridge.md, section 5.2.
+
+/// A made-up unbonding carryover entry: staked 250,000.123456789 AMBA,
+/// unbonding since 2026-12-02 04:16:40 UTC (`unbond_ts`, the timer's start;
+/// ARSUBD01 logs its end).
+const UNBONDING_AMOUNT: u64 = 250_000_123_456_789;
+const UNBONDING_TS: u64 = 1_796_185_000;
+/// 2026-12-03 03:00:00 UTC: the pool's clock in these tests.
+const DEC3: u64 = 1_796_266_800;
+const WEEK: u64 = 604_800;
+
+fn carry(who: u8, total: u64, unbond_ts: u64) -> Event {
+    Event::Carryover {
+        id: id(who),
+        total,
+        unbond_ts,
+        slot: 7,
+        owner: None,
+    }
+}
+
+/// Back to the account's bridge AMBA cash (all zero bytes: stays there).
+fn withdraw(who: u8, amount: u64) -> Event {
+    Event::WithdrawAmba {
+        id: id(who),
+        amount,
+        destination: [0; 32],
+    }
+}
+
+/// A production pool (no test events) whose clock starts at `DEC3`.
+fn real_pool() -> Run {
+    let g = Genesis {
+        params: Params::SOLANA,
+        markets: vec![(1, DEC3 + 10_000_000)],
+        balances: Vec::new(),
+        stakes: Vec::new(),
+    };
+    Run {
+        pool: Pool::genesis(1, DEC3, &g).unwrap(),
+        pos: 1,
+    }
+}
+
+/// `ok` for a pool with vault AMBA: the ledger holds the supply.
+fn ok_flow(r: &mut Run, time: u64, event: Event) {
+    r.at(time, event)
+        .unwrap_or_else(|e| panic!("{event:?} at {time}: {e}"));
+    assert_eq!(r.pool.supply(), r.pool.total());
+}
+
+#[test]
+fn carryover_credits_once_and_stakes_on_a_real_chain() {
+    let mut r = real_pool();
+    // Accepted with test_price 0: real AMBA. An empty pool: one share an atom.
+    ok_flow(&mut r, DEC3, carry(ALICE, 3_000 * AMBA, 0));
+    let p = r.pool.position(&id(ALICE));
+    assert_eq!((p.shares, p.unbonding), (3_000 * u128::from(AMBA), 0));
+    assert_eq!(r.pool.amba(), 3_000 * AMBA);
+    assert_eq!(r.pool.free(&id(ALICE)), 0);
+    assert_eq!(r.pool.flow(&id(ALICE)).carried, 3_000 * AMBA);
+    assert_eq!(r.pool.minted(), 0, "carried AMBA is not test AMBA");
+    // A resend and a lower total add nothing (refusals).
+    let before = r.pool.clone();
+    assert!(r.at(DEC3 + 1, carry(ALICE, 3_000 * AMBA, 0)).is_err());
+    assert!(r.at(DEC3 + 2, carry(ALICE, 2_000 * AMBA, 0)).is_err());
+    assert_eq!(r.pool.position(&id(ALICE)), before.position(&id(ALICE)));
+    assert_eq!(r.pool.amba(), before.amba());
+    assert_eq!(r.pool.flow(&id(ALICE)), before.flow(&id(ALICE)));
+    // A higher total credits the difference: 500 AMBA, 500 * 10^9 shares
+    // (one share still one atom).
+    ok_flow(&mut r, DEC3 + 3, carry(ALICE, 3_500 * AMBA, 0));
+    assert_eq!(r.pool.position(&id(ALICE)).shares, 3_500 * u128::from(AMBA));
+    assert_eq!(r.pool.flow(&id(ALICE)).carried, 3_500 * AMBA);
+    let (c, b, o) = r.pool.flow_totals();
+    assert_eq!((c, b, o), (3_500 * u128::from(AMBA), 0, 0));
+}
+
+#[test]
+fn carryover_mints_shares_exactly_as_a_stake() {
+    // After a shortfall a share is worth less than an atom (shortfall_pool:
+    // amba 2_571_428_571 over 4 * 10^9 shares). 1 AMBA carried in gets
+    // floor(10^9 * 4 * 10^9 / 2_571_428_571) = floor(1_555_555_555.8) shares.
+    let mut carried = shortfall_pool();
+    ok_flow(&mut carried, T0 + 200, carry(CAROL, AMBA, 0));
+    assert_eq!(carried.pool.position(&id(CAROL)).shares, 1_555_555_555);
+    let mut staked = shortfall_pool();
+    staked.fund_and_stake(T0 + 200, CAROL, AMBA);
+    assert_eq!(
+        carried.pool.position(&id(CAROL)),
+        staked.pool.position(&id(CAROL))
+    );
+    assert_eq!(carried.pool.shares(), staked.pool.shares());
+    assert_eq!(carried.pool.amba(), staked.pool.amba());
+    // The capacity counts it as a stake's.
+    assert_eq!(carried.pool.capacity(), staked.pool.capacity());
+}
+
+#[test]
+fn carryover_after_a_wipe_out_starts_the_new_epoch_as_a_stake() {
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    r.fund_and_stake(T0, ALICE, 10);
+    r.price(T0, 1_000_000);
+    // d = 1 at 1 USDC atom an AMBA: 10^9 atoms needed, all 10 taken.
+    r.ok(
+        T0,
+        Event::Settled {
+            market: 1,
+            d: 1,
+            r: 1,
+            position: 5,
+        },
+    );
+    assert_eq!(r.pool.amba(), 0);
+    ok_flow(&mut r, T0 + 1, carry(BOB, 7, 0));
+    assert_eq!(r.pool.epoch(), 1);
+    assert_eq!(r.pool.position(&id(ALICE)).shares, 0);
+    assert_eq!(r.pool.position(&id(BOB)).shares, 7);
+}
+
+#[test]
+fn the_snapshots_unbonding_entry_keeps_its_solana_timer() {
+    let mut r = real_pool();
+    ok_flow(&mut r, DEC3, carry(ALICE, 1_000 * AMBA, 0));
+    ok_flow(
+        &mut r,
+        DEC3 + 10,
+        carry(DAVE, UNBONDING_AMOUNT, UNBONDING_TS),
+    );
+    let p = r.pool.position(&id(DAVE));
+    assert_eq!(p.shares, u128::from(UNBONDING_AMOUNT));
+    assert_eq!(p.unbonding, p.shares, "all of it unbonding");
+    assert_eq!(p.unbond_ts, UNBONDING_TS, "the Solana start, not the L1's");
+    // It backs no capacity: the active AMBA is Alice's alone.
+    assert_eq!(r.pool.active_amba(), 1_000 * AMBA);
+    // Its 7 days end at 2026-12-09 04:16:40 UTC = 1_796_789_800.
+    assert_eq!(UNBONDING_TS + WEEK, 1_796_789_800);
+    assert!(r
+        .at(UNBONDING_TS + WEEK - 1, Event::Unstake { id: id(DAVE) })
+        .is_err());
+    assert_eq!(r.pool.free(&id(DAVE)), 0);
+    ok_flow(&mut r, UNBONDING_TS + WEEK, Event::Unstake { id: id(DAVE) });
+    assert_eq!(r.pool.free(&id(DAVE)), UNBONDING_AMOUNT);
+    assert_eq!(r.pool.position(&id(DAVE)).shares, 0);
+    // Out to the carryover vault: all of it, once.
+    ok_flow(
+        &mut r,
+        UNBONDING_TS + WEEK,
+        withdraw(DAVE, UNBONDING_AMOUNT),
+    );
+    assert_eq!(r.pool.free(&id(DAVE)), 0);
+    assert_eq!(r.pool.flow(&id(DAVE)).out, UNBONDING_AMOUNT);
+    assert!(r.at(UNBONDING_TS + WEEK, withdraw(DAVE, 1)).is_err());
+}
+
+#[test]
+fn carried_unbonding_keeps_the_later_of_two_timers() {
+    let mut r = real_pool();
+    let t1 = DEC3 - 1_000;
+    ok_flow(&mut r, DEC3, carry(ALICE, 100, t1));
+    // Earlier start: kept t1 (the later).
+    ok_flow(&mut r, DEC3, carry(ALICE, 150, t1 - 500));
+    assert_eq!(r.pool.position(&id(ALICE)).unbond_ts, t1);
+    assert_eq!(r.pool.position(&id(ALICE)).unbonding, 150);
+    // Later start: the timer moves to it.
+    ok_flow(&mut r, DEC3, carry(ALICE, 170, t1 + 300));
+    assert_eq!(r.pool.position(&id(ALICE)).unbond_ts, t1 + 300);
+    assert_eq!(r.pool.position(&id(ALICE)).unbonding, 170);
+    // No timer: active shares, the unbonding ones untouched.
+    ok_flow(&mut r, DEC3, carry(ALICE, 200, 0));
+    let p = r.pool.position(&id(ALICE));
+    assert_eq!((p.shares, p.unbonding, p.unbond_ts), (200, 170, t1 + 300));
+    assert_eq!(r.pool.active_shares(), 30);
+    assert!(r
+        .at(t1 + 300 + WEEK - 1, Event::Unstake { id: id(ALICE) })
+        .is_err());
+    ok_flow(&mut r, t1 + 300 + WEEK, Event::Unstake { id: id(ALICE) });
+    assert_eq!(r.pool.free(&id(ALICE)), 170);
+}
+
+#[test]
+fn withdraw_amba_only_from_free_and_never_past_what_came_in() {
+    let mut r = real_pool();
+    let bridge = |total| Event::BridgeAmba { id: id(BOB), total };
+    ok_flow(&mut r, DEC3, bridge(100));
+    assert_eq!(r.pool.free(&id(BOB)), 100);
+    // A resend and a lower total add nothing.
+    assert!(r.at(DEC3, bridge(100)).is_err());
+    assert!(r.at(DEC3, bridge(90)).is_err());
+    assert_eq!(r.pool.free(&id(BOB)), 100);
+    ok_flow(
+        &mut r,
+        DEC3,
+        Event::Stake {
+            id: id(BOB),
+            amount: 60,
+        },
+    );
+    // Only free AMBA leaves: 40 of it.
+    assert!(r.at(DEC3, withdraw(BOB, 41)).is_err());
+    assert!(r.at(DEC3, withdraw(BOB, 0)).is_err());
+    ok_flow(&mut r, DEC3, withdraw(BOB, 40));
+    assert_eq!(r.pool.free(&id(BOB)), 0);
+    assert_eq!(r.pool.flow(&id(BOB)).out, 40);
+    // Carried and bridged count as one total in.
+    ok_flow(&mut r, DEC3, carry(BOB, 30, 0));
+    ok_flow(&mut r, DEC3, bridge(110));
+    assert_eq!(r.pool.free(&id(BOB)), 10);
+    assert!(r.at(DEC3, withdraw(BOB, 11)).is_err());
+    ok_flow(&mut r, DEC3, withdraw(BOB, 10));
+    // 60 + 30 staked; start, wait the week, unstake: 90 free.
+    ok_flow(
+        &mut r,
+        DEC3,
+        Event::StartUnstake {
+            id: id(BOB),
+            shares: None,
+        },
+    );
+    ok_flow(&mut r, DEC3 + WEEK, Event::Unstake { id: id(BOB) });
+    assert_eq!(r.pool.free(&id(BOB)), 90);
+    // In 140, out 50: 90 more at most, and that is what is free. A token
+    // account as the destination: the gateway's bridge withdrawal next (the
+    // pool's rule is the same).
+    let paid_out = Event::WithdrawAmba {
+        id: id(BOB),
+        amount: 60,
+        destination: [9; 32],
+    };
+    ok_flow(&mut r, DEC3 + WEEK, paid_out);
+    ok_flow(&mut r, DEC3 + WEEK, withdraw(BOB, 30));
+    assert_eq!(
+        r.pool.flow(&id(BOB)),
+        tensor_model::credit::Flow {
+            carried: 30,
+            bridged: 110,
+            out: 140,
+        }
+    );
+    assert_eq!(r.pool.supply(), 0);
+    assert_eq!(r.pool.total(), 0);
+}
+
+#[test]
+fn amba_from_no_vault_never_leaves() {
+    // Test AMBA (and a creditor's recovery, which the pool pays from staked
+    // AMBA) is free AMBA that came in from no vault: none of it leaves.
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    r.ok(
+        T0,
+        Event::TestAmba {
+            id: id(CAROL),
+            amount: 50,
+        },
+    );
+    assert!(r.at(T0, withdraw(CAROL, 1)).is_err());
+    assert_eq!(r.pool.free(&id(CAROL)), 50);
+    ok_flow(
+        &mut r,
+        T0,
+        Event::BridgeAmba {
+            id: id(CAROL),
+            total: 5,
+        },
+    );
+    assert!(r.at(T0, withdraw(CAROL, 6)).is_err());
+    ok_flow(&mut r, T0, withdraw(CAROL, 5));
+    assert_eq!(r.pool.free(&id(CAROL)), 50);
+}
+
+#[test]
+fn base58_addresses() {
+    assert_eq!(base58(&[0; 32]), "1".repeat(32));
+    assert_eq!(parse_address(&"1".repeat(32)), Ok([0; 32]));
+    for owner in [
+        "C1xaUAB3HLVv4R44YsefmVBa34fPF1ntrY5s3iTsNkB",
+        "4YB8zpSkshUdudGp4Y8eFkZj7QanCvAKsNoQfc87haSo",
+        "BPePhbRSwiNA4dqKoJNd2End5MALXBr78zriahGNcKUg",
+        "2XLGAUq7KioSjqYrrDdSKfoyVYfGgp48kaBqHAhiMs5X",
+    ] {
+        assert_eq!(base58(&parse_address(owner).unwrap()), owner);
+    }
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    assert_eq!(base58(&one), format!("{}2", "1".repeat(31)));
+    // Vectors from bridge.py's b58encode / b58decode (an independent coder).
+    let hex32 = |h: &str| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (k, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * k..2 * k + 2], 16).unwrap();
+        }
+        out
+    };
+    assert_eq!(
+        base58(&hex32(
+            "59b5f6903ddade125435a9aa0e6464d6761cedb04d68abc0a2f71fec74029332"
+        )),
+        "73CDReSu4QeFBR9efqzy4RBv5MhWDkgyNPnfU5Yr42xq"
+    );
+    assert_eq!(
+        parse_address("C1xaUAB3HLVv4R44YsefmVBa34fPF1ntrY5s3iTsNkB"),
+        Ok(hex32(
+            "02d278ed1d15e2d3183d2df0e4ff7f9eafb063f3f5a9ba0e4ae68524a961b34c"
+        ))
+    );
+    for bad in [
+        "".to_string(),
+        "0".repeat(32),                 // 0 is not in the alphabet
+        "1".repeat(31),                 // 31 bytes
+        format!("1{}", "z".repeat(43)), // more than 32 bytes
+        "C1xaUAB3HLVv4R44YsefmVBa34fPF1ntrY5s3iTsNkI".to_string(), // I
+    ] {
+        assert!(parse_address(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_new_lines_read_back_and_parse_strictly() {
+    let a = hex_id(0xaa);
+    let dest = "C1xaUAB3HLVv4R44YsefmVBa34fPF1ntrY5s3iTsNkB";
+    for line in [
+        format!("9 9 carryover id={a} total=123456789000000 unbond_ts=1796789800 slot=380000000"),
+        format!("9 9 bridge_amba id={a} total=5"),
+        format!("9 9 withdraw_amba id={a} amount=5 destination={dest}"),
+        format!(
+            "9 9 withdraw_amba id={a} amount=5 destination={}",
+            "1".repeat(32)
+        ),
+    ] {
+        assert_eq!(parse_line(&line).unwrap().text(), line);
+    }
+    match parse_line(&format!(
+        "9 9 withdraw_amba id={a} amount=5 destination={dest}"
+    ))
+    .unwrap()
+    .record
+    {
+        Record::Event(Event::WithdrawAmba { destination, .. }) => {
+            assert_eq!(base58(&destination), dest);
+        }
+        other => panic!("{other:?}"),
+    }
+    for bad in [
+        format!("9 9 carryover id={a} total=5 unbond_ts=0"),
+        format!("9 9 carryover id={a} total=5 unbond_ts=0 slot=1 x=1"),
+        format!("9 9 bridge_amba id={a} amount=5"),
+        format!("9 9 withdraw_amba id={a} amount=5"),
+        format!("9 9 withdraw_amba id={a} amount=5 source=bridge destination={dest}"),
+        format!("9 9 withdraw_amba id={a} amount=5 destination=wallet"),
+        format!("9 9 withdraw_amba id={a} amount=5 destination=1{dest}"),
+    ] {
+        assert!(parse_line(&bad).is_err(), "{bad}");
+    }
+}
+
+/// A log of every older kind of line keeps the fingerprint and status the
+/// pool had before the vaults' events existed: the golden is
+/// `tensor-credit-svc check` of this log built at 2cd2610e6 (before them),
+/// and the status the new build prints for it was byte-identical then.
+#[test]
+fn a_log_without_vault_events_keeps_its_fingerprint() {
+    let (a, b) = (hex_id(0xaa), hex_id(0xbb));
+    let f = 11_000_000;
+    let text = format!(
+        "1 {T0} genesis {GENESIS_PARAMS} markets=1:{f},2:{f}\n\
+         2 {T0} test_amba id={a} amount=400000000000\n\
+         3 {T0} price price=1000000000\n\
+         4 {T0} stake id={a} amount=300000000000\n\
+         5 1000100 unstake id={a}\n\
+         6 1003600 price price=1000000000\n\
+         7 1003600 test_amba id={b} amount=5000000000\n\
+         8 1003600 stake id={b} amount=5000000000\n\
+         9 1003700 lent market=1 lent=100000 position=40\n\
+         10 1003700 start_unstake id={b} shares=max\n\
+         11 1003800 cancel_unstake id={b}\n\
+         12 1003900 settled market=2 d=10 r=1000 position=50\n\
+         13 1003900 exit market=2 id={b} x=3 position=51\n\
+         14 1004000 start_unstake id={a} shares=1000\n"
+    );
+    let mut replay = Replay::new();
+    assert_eq!(replay.feed_bytes(text.as_bytes()).1, Ok(()));
+    assert_eq!(
+        replay
+            .fingerprint()
+            .map(|d| d.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        Some("297cfbea70828edb180c1da353b88a961bcdf1bf6398d907c37849c6e6184941".to_string())
+    );
+    let status = replay.status_json(&[]);
+    assert!(
+        !status.contains("flows") && !status.contains("carried"),
+        "{status}"
+    );
+    // One vault line changes it, and shows the flows.
+    let mut more = replay.clone();
+    assert!(more
+        .feed(&format!("15 1004000 bridge_amba id={a} total=1"))
+        .is_ok());
+    assert_ne!(more.fingerprint(), replay.fingerprint());
+    let status = more.status_json(&[]);
+    assert!(
+        status.contains("\"carried\":0,\"bridged\":1,\"out\":0}")
+            && status.contains("\"flows\":{\"carried\":0,\"bridged\":1,\"out\":0,"),
+        "{status}"
+    );
+}
+
+// --------------------------------------- carried stake from genesis, the feed
+// tensor/release/docs/bridge.md, section 5.2. The owner keys below are made up.
+
+const OWNER_A: &str = "C1xaUAB3HLVv4R44YsefmVBa34fPF1ntrY5s3iTsNkB";
+const OWNER_B: &str = "BPePhbRSwiNA4dqKoJNd2End5MALXBr78zriahGNcKUg";
+
+fn owner(b58: &str) -> [u8; 32] {
+    parse_address(b58).unwrap()
+}
+
+fn claim(who: u8, total: u64, from: &str) -> Event {
+    Event::Carryover {
+        id: id(who),
+        total,
+        unbond_ts: 0,
+        slot: 9,
+        owner: Some(owner(from)),
+    }
+}
+
+/// A pool whose genesis stakes A 100 atoms (active) and B 50 (unbonding from
+/// `UNBONDING_TS`), `params` its parameters.
+fn carried_pool(params: Params, a: u64, b: u64) -> Run {
+    let g = Genesis {
+        params,
+        markets: vec![(1, DEC3 + 10_000_000)],
+        balances: Vec::new(),
+        stakes: vec![(owner(OWNER_A), a, 0), (owner(OWNER_B), b, UNBONDING_TS)],
+    };
+    Run {
+        pool: Pool::genesis(1, DEC3, &g).unwrap(),
+        pos: 1,
+    }
+}
+
+#[test]
+fn the_placeholder_id_is_the_owners_hash() {
+    // sha256("amoeba/carryover/owner/v1" || owner), hashed here from the spec.
+    let mut bytes = b"amoeba/carryover/owner/v1".to_vec();
+    bytes.extend_from_slice(&owner(OWNER_A));
+    let want = tensor_model::order::sha256(&bytes);
+    assert_eq!(placeholder(&owner(OWNER_A)).0, want);
+    assert_ne!(placeholder(&owner(OWNER_A)), placeholder(&owner(OWNER_B)));
+    // The same from Python's hashlib (the gateway's side, carryover.placeholder).
+    assert_eq!(
+        hex_id_of(&placeholder(&owner(OWNER_A))),
+        "f25e0872c2597d46aa26c006573dac09c6a065159c378cdcf384f9f6226f8b27"
+    );
+}
+
+fn hex_id_of(id: &Id) -> String {
+    id.0.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn genesis_stake_counts_from_the_start_and_a_claim_moves_it() {
+    let mut r = carried_pool(Params::SOLANA, 100, 50);
+    let (pa, pb) = (placeholder(&owner(OWNER_A)), placeholder(&owner(OWNER_B)));
+    // An empty pool: one share an atom; B's are unbonding from its Solana start.
+    assert_eq!(r.pool.position(&pa).shares, 100);
+    let b = r.pool.position(&pb);
+    assert_eq!((b.shares, b.unbonding, b.unbond_ts), (50, 50, UNBONDING_TS));
+    assert_eq!(r.pool.amba(), 150);
+    assert_eq!(r.pool.active_amba(), 100, "unbonding stake backs nothing");
+    assert_eq!(r.pool.unclaimed(), (2, 150, 150));
+    assert_eq!(r.pool.minted(), 0);
+    assert_eq!(r.pool.supply(), r.pool.total());
+    // A claim of A to Alice whose staked part is not A's genesis stake: refused.
+    assert!(r.at(DEC3 + 1, claim(ALICE, 99, OWNER_A)).is_err());
+    // The right one moves the shares: nothing minted, the pool unchanged.
+    ok_flow(&mut r, DEC3 + 2, claim(ALICE, 100, OWNER_A));
+    assert_eq!(r.pool.position(&id(ALICE)).shares, 100);
+    assert_eq!(r.pool.position(&pa).shares, 0);
+    assert_eq!(r.pool.flow(&id(ALICE)).carried, 100);
+    assert_eq!(r.pool.flow(&pa).carried, 0);
+    assert_eq!((r.pool.amba(), r.pool.shares()), (150, 150));
+    assert_eq!(r.pool.unclaimed(), (1, 50, 50));
+    // Again (a resend, or another claim naming A): refused.
+    assert!(r.at(DEC3 + 3, claim(ALICE, 100, OWNER_A)).is_err());
+    assert!(r.at(DEC3 + 3, claim(BOB, 100, OWNER_A)).is_err());
+    // B's unbonding shares move with their timer: unstake at the timer's end.
+    ok_flow(&mut r, DEC3 + 4, claim(BOB, 50, OWNER_B));
+    let p = r.pool.position(&id(BOB));
+    assert_eq!((p.shares, p.unbonding, p.unbond_ts), (50, 50, UNBONDING_TS));
+    assert_eq!(r.pool.unclaimed(), (0, 0, 0));
+    assert!(r
+        .at(UNBONDING_TS + WEEK - 1, Event::Unstake { id: id(BOB) })
+        .is_err());
+    ok_flow(&mut r, UNBONDING_TS + WEEK, Event::Unstake { id: id(BOB) });
+    assert_eq!(r.pool.free(&id(BOB)), 50);
+    // It can leave: what came in to Bob is its carried 50.
+    ok_flow(&mut r, UNBONDING_TS + WEEK, withdraw(BOB, 50));
+    // A claim with no genesis owner mints as before.
+    ok_flow(&mut r, UNBONDING_TS + WEEK, carry(CAROL, 10, 0));
+    assert_eq!(r.pool.position(&id(CAROL)).shares, 10);
+}
+
+#[test]
+fn a_shortfall_before_the_claim_takes_from_the_placeholder_pro_rata() {
+    // Genesis: A 3 AMBA, B 0 (left out: only A). Bob stakes 1 AMBA. A
+    // shortfall of 10 USDC atoms at 7 USDC atoms an AMBA sets aside
+    // ceil(10 * 10^15 / 7_000_000) = 1_428_571_429 atoms of the 4 * 10^9:
+    // 2_571_428_571 stay, A's placeholder 3/4 of them (1_928_571_428),
+    // Bob's 1/4 (642_857_142), as shortfall_pool's Alice and Bob.
+    let g = Genesis {
+        params: test_params(),
+        markets: vec![(1, FAR)],
+        balances: Vec::new(),
+        stakes: vec![(owner(OWNER_A), 3 * AMBA, 0)],
+    };
+    let mut r = Run {
+        pool: Pool::genesis(1, T0, &g).unwrap(),
+        pos: 1,
+    };
+    // (ok_flow: the ledger holds the supply, the genesis stake counted in it.)
+    ok_flow(
+        &mut r,
+        T0,
+        Event::TestAmba {
+            id: id(BOB),
+            amount: AMBA,
+        },
+    );
+    ok_flow(
+        &mut r,
+        T0,
+        Event::Stake {
+            id: id(BOB),
+            amount: AMBA,
+        },
+    );
+    ok_flow(&mut r, T0, Event::Price { price: 7_000_000 });
+    ok_flow(
+        &mut r,
+        T0 + 100,
+        Event::Settled {
+            market: 1,
+            d: 10,
+            r: 1_000,
+            position: 50,
+        },
+    );
+    let pa = placeholder(&owner(OWNER_A));
+    assert_eq!(r.pool.amba_of(r.pool.position(&pa).shares), 1_928_571_428);
+    assert_eq!(r.pool.unclaimed().2, 1_928_571_428);
+    ok_flow(&mut r, T0 + 200, claim(ALICE, 3 * AMBA, OWNER_A));
+    assert_eq!(
+        r.pool.amba_of(r.pool.position(&id(ALICE)).shares),
+        1_928_571_428
+    );
+    assert_eq!(r.pool.position(&id(BOB)).shares, u128::from(AMBA));
+}
+
+#[test]
+fn fed_prices_only_with_the_feed_and_test_prices_only_on_a_test_chain() {
+    let fed = Event::FeedPrice {
+        price: 180_000_000,
+        slot: 400_000_000,
+    };
+    let mut r = carried_pool(
+        Params {
+            price_feed: true,
+            ..Params::SOLANA
+        },
+        100,
+        50,
+    );
+    assert!(r.at(DEC3, Event::Price { price: 1 }).is_err());
+    ok_flow(&mut r, DEC3, fed);
+    assert_eq!(r.pool.price().unwrap().last, 180_000_000);
+    let mut r = carried_pool(Params::SOLANA, 100, 50);
+    assert!(r.at(DEC3, fed).is_err());
+    assert_eq!(r.pool.price(), None);
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    assert!(r.at(T0, fed).is_err(), "a test chain takes no feed either");
+}
+
+#[test]
+fn the_genesis_stakes_feed_and_owner_read_back() {
+    let a = hex_id(0xaa);
+    let genesis = format!(
+        "1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR} stakes={OWNER_A}:100:0,{OWNER_B}:50:{UNBONDING_TS} \
+         price_feed=meteora"
+    );
+    for line in [
+        genesis.clone(),
+        "9 9 price price=180000000 source=meteora slot=400000000".to_string(),
+        format!("9 9 carryover id={a} total=100 unbond_ts=0 slot=5 owner={OWNER_A}"),
+    ] {
+        assert_eq!(parse_line(&line).unwrap().text(), line);
+    }
+    match parse_line(&genesis).unwrap().record {
+        Record::Genesis(g) => {
+            assert!(g.params.price_feed);
+            assert_eq!(g.stakes[1], (owner(OWNER_B), 50, UNBONDING_TS));
+        }
+        other => panic!("{other:?}"),
+    }
+    for bad in [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR} price_feed=pyth"),
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR} stakes={OWNER_A}:100"),
+        "9 9 price price=1 source=meteora".to_string(),
+        "9 9 price price=1 slot=4".to_string(),
+        "9 9 price price=1 source=pyth slot=4".to_string(),
+        format!("9 9 carryover id={a} total=100 unbond_ts=0 slot=5 owner=x"),
+    ] {
+        assert!(parse_line(&bad).is_err(), "{bad}");
+    }
+    // Through the replay: the status shows the unclaimed stake and the feed, and
+    // the placeholders name their owners; the fingerprint is not the plain
+    // genesis's.
+    let mut replay = Replay::new();
+    assert!(replay
+        .feed_bytes(
+            format!("{genesis}\n2 {T0} price price=180000000 source=meteora slot=1\n").as_bytes()
+        )
+        .1
+        .is_ok());
+    let status = replay.status_json(&[]);
+    for want in [
+        "\"unclaimed\":{\"owners\":2,\"shares\":150,\"amba\":150}",
+        "\"priceFeed\":\"meteora\"",
+        &format!("\"carryoverOwner\":\"{OWNER_A}\""),
+        "\"refused\":[]",
+    ] {
+        assert!(status.contains(want), "{want} in {status}");
+    }
+    let mut plain = Replay::new();
+    assert!(plain
+        .feed_bytes(format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR}\n").as_bytes())
+        .1
+        .is_ok());
+    assert_ne!(plain.fingerprint(), replay.fingerprint());
+}

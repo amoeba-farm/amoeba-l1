@@ -1,0 +1,11 @@
+[package]
+name = "tensor-view"
+description = "Read-only, after-the-fact reader of the L1's certified history for the view-only dev site. Not a validator, not part of the chain."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+sha2 = "0.10"
+tiny_http = "0.12"

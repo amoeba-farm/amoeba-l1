@@ -1,0 +1,49 @@
+{
+ "property": "P4 ack-gate",
+ "detail": "v0 m0 published PROP before its record was durable",
+ "config": {
+  "weights": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "byz": {},
+  "markets": 1,
+  "H": 2,
+  "Wm": 8,
+  "tenure": 1048576,
+  "schedule": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "pacemaker": "fixed",
+  "variants": [
+   "send_before_ack"
+  ],
+  "pm_clamp": true,
+  "sunset_rid": null,
+  "sunset_rule": "literal",
+  "halt_rule": "literal",
+  "readings": [
+   "qc_commit"
+  ],
+  "request_timer": false,
+  "starve_k": 3
+ },
+ "trace": [
+  [
+   "q",
+   "r0",
+   0
+  ],
+  [
+   "d",
+   "REQ:c>0:m0:r0"
+  ]
+ ],
+ "predicted": "P4 ack-gate",
+ "isolated": []
+}

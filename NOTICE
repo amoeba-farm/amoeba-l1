@@ -1,0 +1,59 @@
+Amoeba L1
+Copyright 2026 The Amoeba L1 authors
+
+This product is licensed under the Apache License, Version 2.0 (LICENSE).
+It includes, or is built with, the third-party software listed below. Each
+keeps its own licence; the full licence text travels with the code named.
+
+------------------------------------------------------------------------------
+Falcon (verification and signing arithmetic, imported into CUDA)
+  Files:    kernels/**/crypto/falcon_arithmetic.cuh,
+            kernels/**/crypto/falcon_sign_arithmetic.cuh
+  Origin:   https://github.com/algorand/falcon
+            commit 19f185792c39326bebc173b2a100c2c247423be3,
+            imported by scripts/import-falcon-verify.py and
+            scripts/import-falcon-sign.py (arithmetic unchanged)
+  Licence:  MIT. Copyright (c) 2017-2019 Falcon Project. The full licence
+            block is kept at the top of each file.
+
+Falcon reference library (falcon-reference.so, built, not vendored)
+  Built by: scripts/build-falcon-reference.sh from the same pinned commit,
+            unchanged
+  Licence:  MIT. Copyright (c) 2017-2019 Falcon Project.
+
+------------------------------------------------------------------------------
+orlp/ed25519 (SUPERCOP ref10 arrangement; field and group arithmetic)
+  Files:    kernels/**/crypto/ed25519_ref10.cuh
+  Origin:   https://github.com/orlp/ed25519
+            revision 7fa6712ef5d581a6981ec2b08ee623314cd1d1c4,
+            imported by scripts/import-ed25519-ref10.py
+  Licence:  zlib. Copyright (c) 2015 Orson Peters. This is an altered source
+            version: CUDA device annotations were added, field constants were
+            placed in constant memory and tables in global memory; no
+            arithmetic was changed. The full licence text is kept at the top
+            of the file.
+
+------------------------------------------------------------------------------
+TweetNaCl (Ed25519 arithmetic and SHA-512)
+  Files:    kernels/**/crypto/ed25519*.cuh (as marked in each file)
+  Origin:   https://tweetnacl.cr.yp.to/20140427/tweetnacl.c,
+            imported by scripts/import-ed25519.py
+  Licence:  Public domain.
+
+------------------------------------------------------------------------------
+Project Wycheproof (Ed25519 test vectors)
+  Files:    kernels/**/crypto/ed25519_vectors.cuh
+  Origin:   https://github.com/C2SP/wycheproof
+  Licence:  Apache License, Version 2.0 (kernels/**/crypto/LICENSE.wycheproof).
+
+------------------------------------------------------------------------------
+NVIDIA DOCA GPUNetIO (NOT included, NOT used by the production build)
+  The production kernels compile without NVIDIA DOCA (-DTC_GPUNETIO=0): no
+  DOCA header is included, built kernels contain no DOCA code, and the build
+  neither downloads nor checks the DOCA SDK. One source file the production
+  build never compiles, kernels/**/net/gpunetio.cuh, names NVIDIA DOCA 3.5
+  GPUNetIO device functions for a GPU-driven NIC path that is not part of
+  this release. Building that path needs NVIDIA's proprietary DOCA headers,
+  obtained separately under the NVIDIA DOCA License Agreement
+  (https://networking-docs.nvidia.com/doca/archive/3-5-0/doca-eula). This
+  repository does not contain them.

@@ -1,0 +1,5 @@
+# Format B with chunked levels, label b2 (tensor/release/docs/state-commitments.md): levels::vectors_b2(), NAME hex.
+MARKET_B2_DEEP 80d357158a45f27e3149bd479738a4ee9fb4be6d28ad6b3d53625d16fa8230ac
+MARKET_B2_GENESIS 3341cdaa441a107695148f312eb8e635b7a54a82c0a147a5fb6acf1fc25772ad
+MARKET_B2_TWO_ASKS 45df5700d2596c130c146331c48f9c5550449b71c68534dffd981cc2b577b3fe
+STATE_B2_DEEP 50ab2325e4fda6eac3c694542a60dd04d1937ed77bea5d273084834a1ac35b8c

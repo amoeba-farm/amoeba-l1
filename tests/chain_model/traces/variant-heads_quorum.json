@@ -1,0 +1,70 @@
+{
+ "property": "P9 quorum",
+ "detail": "v3 formed QC(v4 1834eb6a fast [0, 1, 2, 3, 4]) with weight 5 of 12",
+ "config": {
+  "weights": [
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   6
+  ],
+  "byz": {
+   "0": [
+    "equiv_prop",
+    "stale",
+    "vote_any"
+   ],
+   "1": [
+    "equiv_prop",
+    "stale",
+    "vote_any"
+   ],
+   "2": [
+    "equiv_prop",
+    "stale",
+    "vote_any"
+   ]
+  },
+  "markets": 1,
+  "H": 2,
+  "Wm": 8,
+  "tenure": 1048576,
+  "schedule": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6
+  ],
+  "pacemaker": "fixed",
+  "variants": [
+   "heads_quorum"
+  ],
+  "pm_clamp": true,
+  "sunset_rid": null,
+  "sunset_rule": "literal",
+  "halt_rule": "literal",
+  "readings": [
+   "qc_commit"
+  ],
+  "request_timer": false,
+  "starve_k": 3
+ },
+ "trace": [
+  [
+   "q",
+   "r5",
+   0
+  ],
+  [
+   "gst"
+  ]
+ ],
+ "predicted": "P9 quorum",
+ "isolated": []
+}

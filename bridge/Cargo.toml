@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["programs/bridge", "programs/carryover"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# The same versions and features as futures/Cargo.toml, so the SBF build
+# reuses the futures program's compiled dependencies (scripts/build-sbf.sh).
+[workspace.dependencies]
+borsh = "0.10.4"
+solana-program = "=2.3.0"
+solana-system-interface = { version = "1.0.0", features = ["bincode"] }
+spl-token = { version = "=7.0.0", features = ["no-entrypoint"] }
+solana-sdk-ids = "2.2.1"
+
+# As futures/Cargo.toml's: the profile is part of every crate's build hash.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+overflow-checks = true
+
+[workspace.lints.rust.unexpected_cfgs]
+level = "allow"
+check-cfg = ['cfg(target_os, values("solana"))']

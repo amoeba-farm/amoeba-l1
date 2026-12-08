@@ -1,0 +1,243 @@
+// Part of auth.cuh, included only from there (inside namespace tc::auth).
+// One executed event made final (record), a node's events, version tags, the transcript, the signature
+// checks (ScalarVerification), and the event's execution on the market (ScalarExecution).
+
+// One executed event becomes final in the state: its leaf joins the transcript,
+// the history root moves, and the result is kept in the recent ring. The slot's
+// identity fields were written by admission. A path that learns a trade's
+// outcome after admission (deferred matching) restores the parent's transcript
+// and calls this again, in stream order, with the real outcome.
+#if TC_FORMAT_B
+// Format B (plan I4, D9): the event's leaf is the hash its outcome carries. A
+// trade's was streamed by the matcher (tc.cuh apply_event, or a collective
+// matcher, from the request hash admission gave it). Any other event (grant,
+// revoke) has no fills and its head is (position, status CONTROL_STATUS, 0, 0,
+// filled = kind, rested = control, 0), written into result.trade so that the
+// receipt shows what the leaf binds; its leaf is format_b.cuh event_leaf over
+// that head. The leaf is kept as the result's history too: the node's event
+// root is built from the kept results (node_events). No running transcript.
+constexpr uint8_t CONTROL_STATUS = 2;
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& genesis, Result& result) {
+  (void)genesis;
+  // A collective window records its events after all were admitted (parallel/
+  // prefix.cuh), so the state may already be past this one.
+  if (!result.position || result.position > s.market.executed) return false;
+  auto& kept = s.receipts[(result.position-1) % H];
+#if TC_COLLATERAL
+  // A cash request's leaf was formed where it ran (tc::apply_event), as a trade's.
+  if (result.kind == TRADE || result.kind == CASH || result.kind == 7u /* settle::IMPORT_KIND */ || result.kind == 8u /* PLACEMENT_KIND */) {
+#elif TC_MAKER_SLOTS || TC_SETTLEMENT
+  // A placement point's and an import row's leaf were formed where they ran
+  // (apply_section; settle::finish_event): kept as given, as a trade's.
+  if (result.kind == TRADE || result.kind == 7u /* settle::IMPORT_KIND */ || result.kind == 8u /* PLACEMENT_KIND */) {
+#else
+  if (result.kind == TRADE) {
+#endif
+    if (result.trade.position != result.position) return false;
+  } else {
+    auto& o = result.trade;
+    o = {}; o.position = result.position; o.status = CONTROL_STATUS; o.filled = result.kind; o.rested = result.control;
+    if (!merkle::b::event_leaf(kept.request, nullptr, 0, &o, merkle::b::RUNTIME_LEAF, o.digest)) return false;
+  }
+  for (unsigned i = 0; i < 32; ++i) result.history[i] = s.history[i] = result.trade.digest[i];
+  kept.result = result;
+  return true;
+}
+// The event root of the node that ends at s.market.executed and follows a parent
+// at `parent_position` (plan I4): node_events over the leaves of positions
+// parent_position + 1 .. executed, read from the kept results. False when one of
+// them is not kept here (a node never holds more than H events: check_history).
+// `last`: the node's last position when it ends before the state does (a carried
+// tail, actor.cuh carry_tail); its leaves must still be kept here.
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool node_events(const State<R,S,H>& s, const Genesis<R>& genesis,
+                                                uint64_t parent_position, uint8_t* out, uint64_t last = UINT64_MAX) {
+#if TC_PROPOSAL_FRAGMENTS && TC_S5C_BOUND
+  // S5c: up to 16,384 leaves (K peaks hold 2^K - 1 leaves; eight below 256 as before).
+#if TC_HISTORY > 16384
+  // H 32,768: one more peak.
+  constexpr uint32_t PEAKS = H < 256 ? 8 : H == 256 ? 9 : H == 512 ? 10 : H == 1024 ? 11 : H == 2048 ? 12 :
+                             H == 4096 ? 13 : H == 8192 ? 14 : H == 16384 ? 15 : 16;
+  static_assert(H <= 32768 && (H < 256 || (1u << (PEAKS - 1)) == H), "the peaks cover a node's leaves");
+#else
+  constexpr uint32_t PEAKS = H < 256 ? 8 : H == 256 ? 9 : H == 512 ? 10 : H == 1024 ? 11 : H == 2048 ? 12 :
+                             H == 4096 ? 13 : H == 8192 ? 14 : 15;
+  static_assert(H <= 16384 && (H < 256 || (1u << (PEAKS - 1)) == H), "the peaks cover a node's leaves");
+#endif
+  merkle::Accumulator<PEAKS> fold; merkle::transcript_init(fold);
+#elif TC_PROPOSAL_FRAGMENTS
+  // S5b B: K peaks hold 2^K - 1 leaves; eight below 256 as before.
+  constexpr uint32_t PEAKS = H < 256 ? 8 : H == 256 ? 9 : H == 512 ? 10 : H == 1024 ? 11 : H == 2048 ? 12 : 13;
+  static_assert(H <= 4096 && (H < 256 || (1u << (PEAKS - 1)) == H), "the peaks cover a node's leaves");
+  merkle::Accumulator<PEAKS> fold; merkle::transcript_init(fold);
+#else
+  static_assert(H < 256, "eight peaks cover a node's leaves");
+  merkle::Accumulator<8> fold; merkle::transcript_init(fold);
+#endif
+  const uint64_t executed = last < s.market.executed ? last : s.market.executed;
+  if (parent_position > executed || executed - parent_position > H) return false;
+  uint8_t tree[32];
+#ifdef TC_BREAK_B_TREE_ORDER_FREE
+  // Broken build (tests/format_b_runtime_mutations.py): the leaves folded without order.
+  for (int i = 0; i < 32; ++i) tree[i] = 0;
+  for (uint64_t p = parent_position + 1; p <= executed; ++p) {
+    const Receipt* kept = receipt_at(s, p);
+    if (!kept) return false;
+    for (int i = 0; i < 32; ++i) tree[i] ^= kept->result.history[i];
+  }
+#else
+  for (uint64_t p = parent_position + 1; p <= executed; ++p) {
+    const Receipt* kept = receipt_at(s, p);
+#ifdef TC_BREAK_S4B_IMPORT_LEAF_OMITTED
+    if (kept && kept->result.kind == 7u) continue;  // Broken build (s4b mutations): an import row left out of the tree.
+#endif
+    if (!kept || !merkle::transcript_append(fold, kept->result.history)) return false;
+  }
+  merkle::transcript_tree(fold, tree);
+#endif
+#if defined(TC_BREAK_B_NODE_FIRST_UNBOUND)
+  merkle::b::node_events_root(genesis.id, s.market.market, 1, executed - parent_position, tree, out);
+#elif defined(TC_BREAK_B_NODE_COUNT_UNBOUND)
+  merkle::b::node_events_root(genesis.id, s.market.market, parent_position + 1, 0, tree, out);
+#else
+  merkle::b::node_events_root(genesis.id, s.market.market, parent_position + 1, executed - parent_position, tree, out);
+#endif
+  return true;
+}
+// The market's version tag for its kept trees (plan I13; commitment/market.cuh
+// Kept): H(D || base node id || serial), set where a state is based on a node:
+// a stored history entry (serial 0) and the leader's stream at the start of a
+// view (the actor's serial, bumped every time). Never committed. The kept trees
+// that followed the state still follow it under the new tag.
+TC_CONST char VERSION_DOMAIN[32] = "amoeba/tensor/kept-version/b1";
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ void set_version(State<R,S,H>& s, const uint8_t* node, uint64_t serial) {
+  const bool follows = merkle::kept_follows(s.kept, s.market);
+  Sha256 h; sha_init(&h); sha_update(&h, VERSION_DOMAIN, 32); sha_update(&h, node, 32);
+  uint8_t* tag = s.market.digest;
+  for (int i = 0; i < 8; ++i) tag[i] = uint8_t(serial >> (8 * i));
+  sha_update(&h, tag, 8); sha_final(&h, tag);
+  if (follows) merkle::kept_name(s.kept, s.market);
+}
+#if TC_SETTLEMENT
+// The closed and final roots bind the event root of the node a state belongs to
+// (settle_phase_root): the leaves after settle.base. A state re-tagged by
+// set_version (based on a node) keeps its base until its first event: then the
+// node built on it starts here (apply_with, apply_section). The leader's carried
+// stream sets both itself (actor.cuh base_stream). A node with no event after a
+// re-tag is not covered (see the S4 step 2 record, Not done).
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN void settle_rebase(State<R,S,H>& s) {
+  if (!merkle::equal32(s.settle.tag, s.market.digest)) { s.settle.base = s.market.executed; merkle::copy32(s.settle.tag, s.market.digest); }
+}
+#endif
+#else
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN bool record(State<R,S,H>& s, const Genesis<R>& genesis, Result& result) {
+  if (!result.position || s.transcript.size + 1 != result.position) return false;
+  auto& kept = s.receipts[(result.position-1) % H];
+  merkle::EventLeaf leaf = {};
+  for (unsigned i = 0; i < 32; ++i) leaf.request[i] = kept.request[i];
+  leaf.position = result.position; leaf.kind = result.kind; leaf.control = result.control; leaf.trade = result.trade;
+  uint8_t hash[32]; merkle::event_leaf(leaf, hash);
+  if (!merkle::transcript_append(s.transcript, hash)) return false;
+  merkle::transcript_root(s.transcript, genesis.id, s.market.market, s.history);
+  for (unsigned i = 0; i < 32; ++i) result.history[i] = s.history[i];
+  kept.result = result;
+  return true;
+}
+#endif
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN void restore_transcript(State<R,S,H>& s, const State<R,S,H>& parent) {
+  s.transcript = parent.transcript;
+  for (unsigned i = 0; i < 32; ++i) s.history[i] = parent.history[i];
+}
+// `table`: the prepared table of a session's key, where the caller has one (a
+// session of the state). Without one (a key named by a grant not admitted yet)
+// the key is checked as before.
+struct ScalarVerification {
+  TC_FN bool verify(bool root,const uint8_t* key,const uint8_t* bytes,uint32_t length,
+                    const Parsed& p,Scratch& scratch,const SessionTable* table=nullptr) {
+    (void)length;
+    if (root) return p.signature[1]==0 && crypto::falcon::verify(key,crypto::falcon::PUBLIC_BYTES,
+      bytes,p.signed_len,p.signature,p.signature_len,scratch.falcon);
+    // A session key was checked to be a valid key when its grant was admitted,
+    // and its table built from it then.
+    if (table) return crypto::ed25519::fast::verify_prepared<SESSION_TABLE>(key,32,*table,bytes,p.signed_len,
+      p.signature,p.signature_len,scratch.ed);
+    return crypto::ed25519::verify_valid_key(key,32,bytes,p.signed_len,p.signature,p.signature_len,scratch.ed);
+  }
+};
+// A session-signed request's signature under session `v` (the pool's and intake's checks; the execution tree's auth.cuh
+// has the same function). This tree holds no Falcon key: a session that is not Ed25519 is never valid here.
+TC_FN bool session_signature_valid(const Session& v, uint32_t slot, const uint8_t* bytes, const Parsed& p,
+                                   Scratch& scratch) {
+  (void)slot;
+  return session_ed25519(v) && p.signature_len == 64 &&
+         crypto::ed25519::verify_valid_key(v.key, 32, bytes, p.signed_len, p.signature, p.signature_len, scratch.ed);
+}
+#if TC_MAKER_SLOTS
+// apply_slot_trade with the kept trees following it, as merkle::apply_event_kept.
+#if TC_FORMAT_B
+// Format B: the request hash goes into the trade's leaf; trees named by (tag, executed).
+static __device__ __noinline__ void slots_apply_kept(slots::SlotMarket& s, merkle::Kept* k, slots::BankKept* b,
+                                                    const TxVector* tx, Outcome* out, const uint8_t* request) {
+  bool market = k && merkle::kept_follows(*k, s.market), bank = b && slots::bank_kept_follows(*b, s.market);
+  if (!market && !bank) { slots::apply_slot_trade(s, tx, out, nullptr, nullptr, request); return; }
+  Touched touched = {};
+  uint64_t written[slots::SLOT_BANK / 64] = {};
+  slots::apply_slot_trade(s, tx, out, &touched, written, request);
+  if (market) { merkle::kept_mark(*k, touched); merkle::kept_name(*k, s.market); }
+  if (bank) {
+    for (uint32_t slot = 0; slot < slots::SLOT_BANK; ++slot)
+      if ((written[slot / 64] >> (slot % 64)) & 1) slots::bank_kept_mark(*b, slot);
+    slots::bank_kept_name(*b, s.market);
+  }
+}
+#else
+static __device__ __noinline__ void slots_apply_kept(slots::SlotMarket& s, merkle::Kept* k, slots::BankKept* b,
+                                                    const TxVector* tx, Outcome* out) {
+  bool market = k && merkle::kept_follows(*k, s.market), bank = b && slots::bank_kept_follows(*b, s.market);
+  if (!market && !bank) { slots::apply_slot_trade(s, tx, out); return; }
+  Touched touched = {};
+  uint64_t written[slots::SLOT_BANK / 64] = {};
+  slots::apply_slot_trade(s, tx, out, &touched, written);
+  if (market) { merkle::kept_mark(*k, touched); merkle::copy32(k->digest, s.market.digest); }
+  if (bank) {
+    for (uint32_t slot = 0; slot < slots::SLOT_BANK; ++slot)
+      if ((written[slot / 64] >> (slot % 64)) & 1) slots::bank_kept_mark(*b, slot);
+    merkle::copy32(b->digest, s.market.digest);
+  }
+}
+#endif
+#endif
+// `kept`: the trees of the state being changed, told what the event wrote.
+// With none the event runs the same and the state's trees stop describing it.
+struct ScalarExecution {
+  merkle::Kept* kept = nullptr;
+#if TC_MAKER_SLOTS
+  // apply_event with the slot changes (slots::apply_slot_trade): last_fill, a filled
+  // slot quote leaves its record, the capacity rule, a cancel of a slot quote
+  // refused. `market` is the first member of its state's SlotMarket view. The
+  // kept trees (market and bank) are told what the event wrote.
+  slots::BankKept* bank_kept = nullptr;
+#if TC_FORMAT_B
+  TC_FN void apply(MarketState* market,const TxVector* tx,Outcome* outcome,const uint8_t* request) {
+    slots_apply_kept(*reinterpret_cast<slots::SlotMarket*>(market), kept, bank_kept, tx, outcome, request);
+  }
+#else
+  TC_FN void apply(MarketState* market,const TxVector* tx,Outcome* outcome) {
+    slots_apply_kept(*reinterpret_cast<slots::SlotMarket*>(market), kept, bank_kept, tx, outcome);
+  }
+#endif
+#else
+#if TC_FORMAT_B
+  TC_FN void apply(MarketState* market,const TxVector* tx,Outcome* outcome,const uint8_t* request) {
+    merkle::apply_event_kept(market,kept,tx,outcome,request);
+  }
+#else
+  TC_FN void apply(MarketState* market,const TxVector* tx,Outcome* outcome) { merkle::apply_event_kept(market,kept,tx,outcome); }
+#endif
+#endif
+};

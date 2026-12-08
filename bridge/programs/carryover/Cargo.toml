@@ -1,0 +1,23 @@
+[package]
+name = "amoeba-carryover"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Amoeba carryover v2: the retired futures stake pool's AMBA (mainnet program 6EkSbgEH...) claimed onto the L1 1:1 by each staker's Solana wallet and released by the L1's attesters"
+
+[lib]
+name = "amoeba_carryover"
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+borsh.workspace = true
+solana-program.workspace = true
+spl-token.workspace = true
+solana-sdk-ids.workspace = true
+
+[lints]
+workspace = true

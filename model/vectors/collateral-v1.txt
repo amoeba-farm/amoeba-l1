@@ -1,0 +1,1352 @@
+# Collateral rulebook vectors v1 (tensor/release/docs/markets.md).
+# terms: k value_per_tick lo_value. ev: event | status reason fills filled rested notional.
+# row: account net_lots collateral sent received B SB A SA free.
+terms 2000 200000 0
+case exact-cover 4 16
+genesis 0 1000000
+genesis 1 1046000
+genesis 2 998000
+genesis 3 1044000
+ev limit 2 0 500 1 | 1 15 0 0 0 0
+ev limit 0 0 500 1 | 0 0 0 0 1 0
+ev limit 3 1 500 1 | 1 15 0 0 0 0
+ev limit 1 1 500 1 | 0 0 1 1 0 500
+ev withdraw 0 1 | 1 15 0 0 0 0
+ev withdraw 2 998000 | 0 0 0 0 0 998000
+row 0 1 0 0 0 0 0 0 0 0
+row 1 -1 2046000 0 0 0 0 0 0 0
+row 2 0 0 998000 0 0 0 0 0 0
+row 3 0 1044000 0 0 0 0 0 0 1044000
+end 21ad7d427f1bddeac31e432a572653de79c95f627f92bef90edcc0fd30656ac9
+case both-sides 3 16
+genesis 0 1200000
+genesis 1 200000000
+ev limit 0 0 400 1 | 0 0 0 0 1 0
+ev limit 0 1 600 1 | 0 0 0 0 1 0
+ev limit 0 0 300 1 | 1 15 0 0 0 0
+ev cancel 0 0 400 1 | 0 0 0 0 1 0
+ev limit 0 0 300 1 | 0 0 0 0 1 0
+ev limit 1 0 600 1 | 0 0 1 1 0 600
+ev limit 1 1 300 1 | 0 0 1 1 0 300
+ev withdraw 0 1 | 0 0 0 0 0 1
+row 0 0 1799999 1 0 0 0 0 0 1799999
+row 1 0 199400000 0 0 0 0 0 0 199400000
+row 2 0 0 0 0 0 0 0 0 0
+end 0af37217df769e1cbb09b6970f6d5801d31466e8df3db7bb2f11f68847a3418b
+case inventory 3 16
+genesis 0 5000000
+genesis 1 2000000000
+ev limit 1 1 500 5 | 0 0 0 0 5 0
+ev limit 0 0 500 5 | 0 0 1 5 0 2500
+ev limit 0 1 600 7 | 0 0 0 0 7 0
+ev limit 1 0 600 7 | 0 0 1 7 0 4200
+ev withdraw 0 4308001 | 1 15 0 0 0 0
+ev withdraw 0 4308000 | 0 0 0 0 0 4308000
+row 0 -2 4092000 4308000 0 0 0 0 0 0
+row 1 2 1996600000 0 0 0 0 0 0 1996600000
+row 2 0 0 0 0 0 0 0 0 0
+end e75437910f00f1f5e4fbd6b0021678924076895ff5ead6da2c431f39a945280b
+case walk 4 3
+genesis 0 100000000
+genesis 1 100000000
+genesis 2 100000000
+ev limit 0 1 510 10 | 0 0 0 0 10 0
+ev limit 1 1 505 4 | 0 0 0 0 4 0
+ev limit 2 1 520 6 | 0 0 0 0 6 0
+ev limit 1 0 400 3 | 0 11 0 0 0 0
+ev limit 0 0 512 20 | 0 0 2 14 6 7120
+ev cancel 1 1 520 3 | 1 10 0 0 0 0
+ev cancel 2 1 520 3 | 0 0 0 0 6 0
+ev cancel 1 1 505 2 | 1 9 0 0 0 0
+ev limit 1 0 520 6 | 0 0 0 0 6 0
+ev limit 3 0 0 50 | 0 0 0 0 50 0
+ev limit 3 1 1023 50 | 0 11 0 0 0 0
+ev limit 3 1 1022 1 | 0 11 0 0 0 0
+row 0 4 95960000 0 0 6 3072 0 0 89816000
+row 1 -4 104040000 0 0 6 3120 0 0 95856000
+row 2 0 100000000 0 0 0 0 0 0 100000000
+row 3 0 0 0 0 50 0 0 0 0
+end c4ae0ca43b295d0a28cf02727bde208e760a75ecc2542e99c0556ff9fdda15ba
+case settle-inside 3 16
+genesis 0 20000000
+genesis 1 20000000
+genesis 2 7
+ev limit 0 0 300 10 | 0 0 0 0 10 0
+ev limit 1 1 290 4 | 0 0 1 4 0 1200
+ev limit 1 1 300 6 | 0 0 1 6 0 1800
+ev limit 0 0 200 3 | 0 0 0 0 3 0
+ev close | 0 0 0 0 1 3
+ev limit 0 0 200 3 | 1 14 0 0 0 0
+ev settle 77777777 | 0 0 0 0 0 0
+ev deposit 0 5 | 1 14 0 0 0 0
+ev withdraw 1 1 | 0 0 0 0 0 1
+ev settle 1 | 1 14 0 0 0 0
+row 0 0 21777770 0 0 0 0 0 0 21777770
+row 1 0 18222229 1 0 0 0 0 0 18222229
+row 2 0 7 0 0 0 0 0 0 7
+end 87fe9e770a8b3cf57e2bfe2a621e56ddf4caa2515a47eb1648e3cd142d540340
+case settle-cap 2 16
+genesis 0 2400000
+genesis 1 3738000
+ev limit 1 1 400 3 | 0 0 0 0 3 0
+ev limit 0 0 400 3 | 0 0 1 3 0 1200
+ev settle 9223372036854775807 | 0 0 0 0 0 0
+row 0 0 6138000 0 0 0 0 0 0 6138000
+row 1 0 0 0 0 0 0 0 0 0
+end 9ce4c73f182be0abe37f971e7ff431abfe840c96aa9072aa9cf9bf4f7af45440
+case deposits 2 16
+ev limit 0 0 10 1 | 1 15 0 0 0 0
+ev deposit 0 20000 | 0 0 0 0 0 20000
+ev deposit 0 20000 | 0 0 0 0 0 0
+ev deposit 0 3 | 0 0 0 0 0 0
+ev limit 0 0 10 1 | 0 0 0 0 1 0
+ev deposit 1 4611686018427387904 | 1 15 0 0 0 0
+ev withdraw 0 0 | 1 8 0 0 0 0
+row 0 0 20000 0 20000 1 10 0 0 0
+row 1 0 0 0 0 0 0 0 0 0
+end 62ef0204debecf495c6477ff56fec1972f9feafcf5863d2ddbb6af20ea37eee4
+case random-a 6 24
+genesis 0 37826000
+genesis 1 29290000
+genesis 2 48578000
+genesis 3 53160000
+genesis 4 35376000
+genesis 5 20164000
+ev withdraw 0 37826000 | 0 0 0 0 0 37826000
+ev limit 4 1 491 22 | 0 0 0 0 22 0
+ev withdraw 4 11968000 | 0 0 0 0 0 11968000
+ev limit 5 0 493 10 | 0 0 1 10 0 4910
+ev limit 0 0 482 5 | 1 15 0 0 0 0
+ev withdraw 2 9936577 | 0 0 0 0 0 9936577
+ev limit 0 1 498 13 | 1 15 0 0 0 0
+ev withdraw 5 2078905 | 0 0 0 0 0 2078905
+ev limit 0 1 500 25 | 1 15 0 0 0 0
+ev limit 0 0 512 13 | 1 15 0 0 0 0
+ev withdraw 2 15849182 | 0 0 0 0 0 15849182
+ev limit 4 1 490 240 | 1 15 0 0 0 0
+ev cancel 5 1 491 2 | 1 10 0 0 0 0
+ev withdraw 1 11979844 | 0 0 0 0 0 11979844
+ev limit 1 1 492 4 | 0 0 0 0 4 0
+ev cancel 4 1 491 2 | 0 0 0 0 12 0
+ev limit 1 0 483 17 | 0 0 0 0 17 0
+ev limit 1 1 503 10 | 0 0 0 0 10 0
+ev limit 0 0 490 17 | 1 15 0 0 0 0
+ev limit 4 1 514 14 | 1 15 0 0 0 0
+ev cancel 1 0 483 17 | 0 0 0 0 17 0
+ev limit 5 1 502 16 | 0 0 0 0 16 0
+ev cancel 5 1 502 22 | 0 0 0 0 16 0
+ev limit 0 0 491 54 | 1 15 0 0 0 0
+ev cancel 1 1 503 18 | 0 0 0 0 10 0
+ev limit 0 1 482 7 | 1 15 0 0 0 0
+ev limit 3 1 495 18 | 0 0 0 0 18 0
+ev limit 5 1 483 134 | 1 15 0 0 0 0
+ev cancel 3 1 495 27 | 0 0 0 0 18 0
+ev limit 4 1 515 22 | 1 15 0 0 0 0
+ev cancel 1 1 492 15 | 0 0 0 0 4 0
+ev limit 0 1 498 328 | 1 15 0 0 0 0
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev cancel 2 0 500 1 | 1 9 0 0 0 0
+ev limit 1 0 518 22 | 1 15 0 0 0 0
+ev limit 1 0 490 14 | 0 0 0 0 14 0
+ev limit 4 1 514 5 | 0 0 0 0 5 0
+ev deposit 3 32420795 | 0 0 0 0 0 32420795
+ev cancel 2 1 514 37 | 1 10 0 0 0 0
+ev limit 3 0 517 30 | 0 0 1 5 25 2570
+ev limit 3 1 504 21 | 0 0 1 21 0 10857
+ev limit 1 0 493 18 | 1 15 0 0 0 0
+ev limit 2 1 484 9 | 0 0 2 9 0 4518
+ev limit 2 1 490 17 | 1 15 0 0 0 0
+ev cancel 1 0 490 36 | 0 0 0 0 9 0
+ev limit 0 0 514 19 | 1 15 0 0 0 0
+ev limit 0 1 502 26 | 1 15 0 0 0 0
+ev limit 1 1 480 13 | 0 0 0 0 13 0
+ev limit 4 0 490 17 | 0 0 1 13 4 6240
+ev limit 2 0 491 4 | 0 0 0 0 4 0
+ev limit 5 1 513 3 | 0 0 0 0 3 0
+ev limit 2 0 515 20 | 0 0 1 3 17 1539
+ev limit 5 1 519 24 | 0 0 0 0 24 0
+ev limit 0 0 505 7 | 1 15 0 0 0 0
+ev limit 5 0 510 4 | 0 0 0 0 4 0
+ev limit 2 1 499 19 | 0 0 2 19 0 9775
+ev withdraw 2 14422241 | 0 0 0 0 0 14422241
+ev cancel 4 0 490 49 | 0 0 0 0 4 0
+ev withdraw 0 32681 | 1 15 0 0 0 0
+ev cancel 2 0 491 50 | 0 0 0 0 4 0
+ev deposit 1 4670992 | 0 0 0 0 0 4670992
+ev limit 5 0 514 19 | 1 15 0 0 0 0
+ev limit 2 1 502 16 | 1 15 0 0 0 0
+ev limit 4 0 490 10 | 0 0 0 0 10 0
+ev limit 1 1 480 30 | 1 15 0 0 0 0
+ev limit 3 1 505 6 | 0 0 1 2 4 1020
+ev limit 1 0 482 3 | 0 0 0 0 3 0
+ev limit 4 1 513 17 | 0 0 0 0 17 0
+ev limit 2 0 497 129 | 1 15 0 0 0 0
+ev limit 3 0 490 1 | 0 0 0 0 1 0
+ev cancel 1 0 482 67 | 0 0 0 0 3 0
+ev withdraw 0 1 | 1 15 0 0 0 0
+ev limit 3 0 504 1 | 0 0 0 0 1 0
+ev cancel 4 1 513 68 | 0 0 0 0 17 0
+ev limit 3 0 507 23 | 0 0 1 4 19 2020
+ev withdraw 1 13193148 | 0 0 0 0 0 13193148
+ev deposit 4 35475232 | 0 0 0 0 0 35475232
+ev limit 5 0 483 4 | 0 0 0 0 4 0
+ev withdraw 1 120600 | 1 15 0 0 0 0
+ev cancel 3 0 507 75 | 0 0 0 0 19 0
+ev limit 4 0 486 7 | 0 0 0 0 7 0
+ev cancel 3 0 490 70 | 0 0 0 0 1 0
+ev cancel 4 0 490 64 | 0 0 0 0 10 0
+ev cancel 3 0 504 73 | 0 0 0 0 1 0
+ev limit 2 1 498 21 | 1 15 0 0 0 0
+ev cancel 4 0 486 81 | 0 0 0 0 7 0
+ev deposit 4 66886834 | 0 0 0 0 0 31411602
+ev limit 0 0 491 26 | 1 15 0 0 0 0
+ev cancel 5 0 483 78 | 0 0 0 0 4 0
+ev limit 2 0 488 6 | 0 0 0 0 6 0
+ev cancel 5 1 519 53 | 0 0 0 0 24 0
+ev limit 5 1 517 1 | 0 0 0 0 1 0
+ev limit 1 1 490 307 | 1 15 0 0 0 0
+ev limit 3 1 490 195 | 1 15 0 0 0 0
+ev limit 4 1 495 5 | 0 0 0 0 5 0
+ev limit 5 0 508 9 | 1 15 0 0 0 0
+ev limit 0 0 503 15 | 1 15 0 0 0 0
+ev limit 5 0 498 9 | 1 15 0 0 0 0
+ev limit 4 1 487 17 | 0 0 1 6 11 2928
+ev limit 2 0 500 21 | 1 15 0 0 0 0
+ev limit 2 0 491 17 | 1 15 0 0 0 0
+ev cancel 5 1 517 92 | 0 0 0 0 1 0
+ev limit 2 0 509 16 | 1 15 0 0 0 0
+ev limit 2 0 480 21 | 1 15 0 0 0 0
+ev limit 2 0 513 27 | 1 15 0 0 0 0
+ev limit 0 1 487 8 | 1 15 0 0 0 0
+ev cancel 4 1 487 99 | 0 0 0 0 11 0
+ev withdraw 4 76982834 | 0 0 0 0 0 76982834
+ev limit 4 0 489 12 | 0 0 0 0 12 0
+ev withdraw 5 490444 | 0 0 0 0 0 490444
+ev limit 3 0 488 30 | 0 0 0 0 30 0
+ev deposit 5 32075798 | 0 0 0 0 0 32075798
+ev cancel 4 1 495 95 | 0 0 0 0 5 0
+ev limit 1 0 496 2 | 0 0 0 0 2 0
+ev cancel 1 0 496 114 | 0 0 0 0 2 0
+ev withdraw 2 2927900 | 0 0 0 0 0 2927900
+ev cancel 4 0 489 109 | 0 0 0 0 12 0
+ev cancel 3 0 488 111 | 0 0 0 0 30 0
+ev withdraw 3 7528699 | 0 0 0 0 0 7528699
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev limit 0 1 491 1 | 1 15 0 0 0 0
+ev withdraw 2 3492100 | 0 0 0 0 0 3492100
+ev withdraw 3 70816096 | 0 0 0 0 0 70816096
+ev limit 5 0 506 28 | 0 0 0 0 28 0
+ev limit 4 1 486 16 | 1 15 0 0 0 0
+ev cancel 3 0 506 125 | 1 10 0 0 0 0
+ev limit 0 0 486 16 | 1 15 0 0 0 0
+ev cancel 5 0 506 125 | 0 0 0 0 28 0
+ev limit 0 1 510 6 | 1 15 0 0 0 0
+ev limit 0 1 492 10 | 1 15 0 0 0 0
+ev limit 0 1 514 30 | 1 15 0 0 0 0
+ev withdraw 3 1 | 1 15 0 0 0 0
+ev limit 3 0 488 29 | 1 15 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 2 0 517 28 | 1 15 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 1 0 485 19 | 1 15 0 0 0 0
+ev withdraw 4 1771321 | 0 0 0 0 0 1771321
+ev limit 0 0 493 20 | 1 15 0 0 0 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev limit 2 0 516 5 | 1 15 0 0 0 0
+ev limit 0 1 510 17 | 1 15 0 0 0 0
+ev limit 5 1 481 28 | 0 0 0 0 28 0
+ev withdraw 3 1 | 1 15 0 0 0 0
+ev limit 2 1 506 12 | 1 15 0 0 0 0
+ev limit 2 0 482 278 | 1 15 0 0 0 0
+ev limit 3 0 494 10 | 1 15 0 0 0 0
+ev limit 5 1 481 2 | 0 0 0 0 2 0
+ev limit 3 1 501 15 | 1 15 0 0 0 0
+ev limit 2 1 510 10 | 1 15 0 0 0 0
+ev deposit 5 64804309 | 0 0 0 0 0 32728511
+ev withdraw 4 3508679 | 0 0 0 0 0 3508679
+ev limit 2 0 517 2 | 0 0 1 2 0 962
+ev limit 5 1 509 7 | 0 0 0 0 7 0
+ev limit 1 0 494 4 | 0 0 1 4 0 1924
+ev limit 1 1 519 11 | 1 15 0 0 0 0
+ev limit 0 1 516 339 | 1 15 0 0 0 0
+ev limit 5 0 509 16 | 0 0 1 16 0 7696
+ev cancel 5 1 509 155 | 0 0 0 0 7 0
+ev limit 0 1 480 12 | 1 15 0 0 0 0
+ev limit 1 0 503 252 | 1 15 0 0 0 0
+ev limit 4 1 519 4 | 1 15 0 0 0 0
+ev limit 5 1 487 6 | 0 0 0 0 6 0
+ev limit 4 0 494 7 | 0 0 2 7 0 3367
+ev cancel 5 1 481 149 | 0 0 0 0 1 0
+ev limit 3 1 488 5 | 0 0 0 0 5 0
+ev limit 1 1 489 12 | 1 15 0 0 0 0
+ev limit 3 0 490 18 | 1 15 0 0 0 0
+ev cancel 5 1 487 164 | 0 0 0 0 6 0
+ev limit 0 1 516 194 | 1 15 0 0 0 0
+ev cancel 3 1 488 167 | 0 0 0 0 5 0
+ev limit 2 1 481 29 | 1 15 0 0 0 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev limit 3 1 510 28 | 1 15 0 0 0 0
+ev deposit 3 38905639 | 0 0 0 0 0 6484844
+ev limit 3 0 485 2 | 0 0 0 0 2 0
+ev limit 5 1 505 29 | 0 0 0 0 29 0
+ev limit 3 0 517 16 | 1 15 0 0 0 0
+ev cancel 5 1 505 178 | 0 0 0 0 29 0
+ev withdraw 5 79990960 | 0 0 0 0 0 79990960
+ev cancel 3 0 485 177 | 0 0 0 0 2 0
+ev deposit 2 5647413 | 0 0 0 0 0 5647413
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 507 26 | 1 15 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev deposit 1 21293197 | 0 0 0 0 0 16622205
+ev limit 4 1 487 21 | 1 15 0 0 0 0
+ev limit 2 1 493 18 | 1 15 0 0 0 0
+ev limit 0 1 482 237 | 1 15 0 0 0 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev limit 0 0 489 9 | 1 15 0 0 0 0
+ev cancel 1 0 500 1 | 1 9 0 0 0 0
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev cancel 2 0 500 1 | 1 9 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 519 24 | 1 15 0 0 0 0
+ev deposit 4 69087896 | 0 0 0 0 0 2201062
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev limit 1 0 494 9 | 0 0 0 0 9 0
+ev cancel 1 0 494 202 | 0 0 0 0 9 0
+ev limit 3 0 511 28 | 1 15 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 1 1 493 4 | 0 0 0 0 4 0
+ev limit 0 0 507 30 | 1 15 0 0 0 0
+ev deposit 4 107505742 | 0 0 0 0 0 38417846
+ev cancel 1 1 493 206 | 0 0 0 0 4 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 508 15 | 1 15 0 0 0 0
+ev limit 5 0 488 26 | 1 15 0 0 0 0
+ev withdraw 2 7815413 | 0 0 0 0 0 7815413
+ev limit 0 0 500 283 | 1 15 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 3 0 508 27 | 1 15 0 0 0 0
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev limit 4 1 516 8 | 0 0 0 0 8 0
+ev deposit 5 89598973 | 0 0 0 0 0 24794664
+ev limit 3 0 493 19 | 1 15 0 0 0 0
+ev limit 1 1 488 15 | 0 0 0 0 15 0
+ev limit 0 0 515 27 | 1 15 0 0 0 0
+ev limit 0 1 482 40 | 1 15 0 0 0 0
+ev limit 0 0 505 12 | 1 15 0 0 0 0
+ev limit 4 0 492 4 | 0 0 1 4 0 1952
+ev limit 3 1 495 14 | 0 0 0 0 14 0
+ev cancel 4 1 516 218 | 0 0 0 0 8 0
+ev cancel 3 1 495 226 | 0 0 0 0 14 0
+ev limit 1 1 514 8 | 1 15 0 0 0 0
+ev withdraw 0 156321 | 1 15 0 0 0 0
+ev cancel 1 1 488 221 | 0 0 0 0 11 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev cancel 1 0 500 1 | 1 9 0 0 0 0
+ev limit 3 0 515 27 | 1 15 0 0 0 0
+ev limit 4 1 492 13 | 0 0 0 0 13 0
+ev limit 3 0 485 42 | 1 15 0 0 0 0
+ev deposit 1 55233326 | 0 0 0 0 0 33940129
+ev cancel 4 1 492 235 | 0 0 0 0 13 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev limit 2 0 510 30 | 1 15 0 0 0 0
+ev limit 5 1 507 322 | 1 15 0 0 0 0
+ev withdraw 5 3259723 | 0 0 0 0 0 3259723
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 3 0 505 21 | 1 15 0 0 0 0
+ev limit 0 1 506 25 | 1 15 0 0 0 0
+ev limit 5 0 517 21 | 0 0 0 0 21 0
+ev deposit 0 10060234 | 0 0 0 0 0 10060234
+ev cancel 5 0 517 248 | 0 0 0 0 21 0
+ev limit 1 1 508 19 | 0 0 0 0 19 0
+ev limit 0 1 481 12 | 1 15 0 0 0 0
+ev limit 2 1 492 1 | 1 15 0 0 0 0
+ev withdraw 4 46348908 | 0 0 0 0 0 46348908
+ev deposit 1 56195996 | 0 0 0 0 0 962670
+ev cancel 1 1 508 251 | 0 0 0 0 19 0
+ev limit 3 1 511 6 | 0 0 0 0 6 0
+ev withdraw 5 6681512 | 0 0 0 0 0 6681512
+ev limit 5 0 485 15 | 0 0 0 0 15 0
+ev cancel 5 0 485 259 | 0 0 0 0 15 0
+ev withdraw 3 1950527 | 0 0 0 0 0 1950527
+ev cancel 3 1 511 257 | 0 0 0 0 6 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev withdraw 3 1938494 | 0 0 0 0 0 1938494
+ev limit 5 1 499 14 | 0 0 0 0 14 0
+ev cancel 5 1 499 265 | 0 0 0 0 14 0
+ev limit 1 0 509 24 | 0 0 0 0 24 0
+ev limit 1 1 493 11 | 0 0 1 11 0 5599
+ev limit 2 0 514 5 | 1 15 0 0 0 0
+ev limit 3 1 504 13 | 0 0 1 13 0 6617
+ev limit 3 0 482 8 | 0 0 0 0 8 0
+ev cancel 3 0 482 271 | 0 0 0 0 8 0
+ev limit 1 1 511 321 | 1 15 0 0 0 0
+ev limit 1 1 500 15 | 0 0 0 0 15 0
+ev cancel 1 1 500 274 | 0 0 0 0 15 0
+ev limit 2 1 483 5 | 1 15 0 0 0 0
+ev limit 5 0 489 207 | 1 15 0 0 0 0
+ev limit 5 1 484 29 | 1 15 0 0 0 0
+ev limit 0 1 513 17 | 1 15 0 0 0 0
+ev limit 1 1 491 22 | 0 0 0 0 22 0
+ev withdraw 5 4311539 | 0 0 0 0 0 4311539
+ev deposit 1 94651592 | 0 0 0 0 0 38455596
+ev withdraw 1 32799392 | 0 0 0 0 0 32799392
+ev limit 3 1 488 4 | 1 15 0 0 0 0
+ev limit 2 0 485 16 | 1 15 0 0 0 0
+ev limit 1 1 490 9 | 0 0 0 0 9 0
+ev limit 5 1 482 4 | 0 0 0 0 4 0
+ev cancel 1 1 491 280 | 0 0 0 0 22 0
+ev limit 2 0 510 30 | 1 15 0 0 0 0
+ev withdraw 0 3022131 | 0 0 0 0 0 3022131
+ev cancel 5 1 482 287 | 0 0 0 0 4 0
+ev limit 1 0 489 25 | 0 0 0 0 25 0
+ev limit 3 0 508 36 | 1 15 0 0 0 0
+ev cancel 1 0 489 292 | 0 0 0 0 25 0
+ev cancel 1 1 490 286 | 0 0 0 0 9 0
+ev withdraw 2 118249 | 1 15 0 0 0 0
+ev withdraw 2 1 | 1 15 0 0 0 0
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev limit 2 1 494 10 | 1 15 0 0 0 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev withdraw 3 509847 | 0 0 0 0 0 509847
+ev limit 5 0 497 10 | 0 0 0 0 10 0
+ev cancel 5 0 497 302 | 0 0 0 0 10 0
+ev limit 1 0 499 16 | 0 0 0 0 16 0
+ev cancel 1 0 499 304 | 0 0 0 0 16 0
+ev limit 1 0 498 9 | 0 0 0 0 9 0
+ev limit 1 1 487 18 | 0 0 1 9 9 4482
+ev cancel 1 1 487 307 | 0 0 0 0 9 0
+ev limit 2 0 510 6 | 1 15 0 0 0 0
+ev withdraw 3 541105 | 0 0 0 0 0 541105
+ev withdraw 5 10541890 | 0 0 0 0 0 10541890
+ev limit 4 1 513 30 | 1 15 0 0 0 0
+ev limit 1 1 508 9 | 0 0 0 0 9 0
+ev limit 3 0 516 27 | 1 15 0 0 0 0
+ev limit 0 0 493 23 | 1 15 0 0 0 0
+ev limit 1 0 513 15 | 0 0 1 9 6 4572
+ev withdraw 1 54215208 | 0 0 0 0 0 54215208
+ev cancel 1 0 513 316 | 0 0 0 0 6 0
+ev cancel 2 0 500 1 | 1 9 0 0 0 0
+ev withdraw 5 1 | 1 15 0 0 0 0
+ev cancel 4 0 500 1 | 1 9 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 0 1 481 278 | 1 15 0 0 0 0
+ev limit 0 1 480 29 | 1 15 0 0 0 0
+ev limit 4 1 513 24 | 1 15 0 0 0 0
+ev deposit 2 42919143 | 0 0 0 0 0 37271730
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev cancel 1 0 500 1 | 1 9 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev limit 2 1 486 9 | 0 0 0 0 9 0
+ev limit 3 0 486 27 | 1 15 0 0 0 0
+ev limit 5 0 509 19 | 1 15 0 0 0 0
+ev cancel 2 1 486 330 | 0 0 0 0 9 0
+ev limit 4 0 511 5 | 1 15 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev withdraw 0 7038103 | 0 0 0 0 0 7038103
+ev limit 2 0 492 10 | 0 0 0 0 10 0
+ev limit 3 1 508 4 | 1 15 0 0 0 0
+ev cancel 2 0 492 337 | 0 0 0 0 10 0
+ev limit 1 0 508 27 | 1 15 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev withdraw 4 10120 | 1 15 0 0 0 0
+ev limit 5 1 498 4 | 1 15 0 0 0 0
+ev cancel 1 0 500 1 | 1 9 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 490 18 | 1 15 0 0 0 0
+ev limit 3 0 496 30 | 1 15 0 0 0 0
+ev limit 4 0 513 9 | 1 15 0 0 0 0
+ev withdraw 3 109321 | 0 0 0 0 0 109321
+ev limit 4 0 511 28 | 1 15 0 0 0 0
+ev cancel 3 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 483 14 | 1 15 0 0 0 0
+ev deposit 4 110430609 | 0 0 0 0 0 2924867
+ev limit 2 1 512 23 | 0 0 0 0 23 0
+ev limit 0 1 499 319 | 1 15 0 0 0 0
+ev limit 2 1 510 1 | 0 0 0 0 1 0
+ev limit 3 1 503 19 | 1 15 0 0 0 0
+ev deposit 4 148656851 | 0 0 0 0 0 38226242
+ev limit 2 0 502 3 | 0 0 0 0 3 0
+ev limit 4 0 514 24 | 0 0 2 24 0 12286
+ev cancel 2 0 502 360 | 0 0 0 0 3 0
+ev cancel 5 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 513 23 | 1 15 0 0 0 0
+ev cancel 1 0 500 1 | 1 9 0 0 0 0
+ev limit 5 1 510 11 | 1 15 0 0 0 0
+ev limit 0 0 509 28 | 1 15 0 0 0 0
+ev withdraw 0 125815 | 1 15 0 0 0 0
+ev limit 3 1 482 7 | 1 15 0 0 0 0
+ev cancel 0 0 500 1 | 1 9 0 0 0 0
+ev limit 4 0 493 12 | 0 0 0 0 12 0
+ev limit 3 0 481 16 | 1 15 0 0 0 0
+ev limit 0 1 505 21 | 1 15 0 0 0 0
+ev limit 2 1 511 24 | 1 15 0 0 0 0
+ev limit 2 1 515 12 | 0 0 0 0 12 0
+ev limit 3 0 505 107 | 1 15 0 0 0 0
+ev limit 1 1 499 24 | 1 15 0 0 0 0
+ev limit 0 1 485 259 | 1 15 0 0 0 0
+ev cancel 2 1 515 375 | 0 0 0 0 12 0
+ev limit 0 1 508 3 | 1 15 0 0 0 0
+ev limit 1 1 488 13 | 0 0 1 12 1 5916
+ev limit 5 1 496 23 | 1 15 0 0 0 0
+ev cancel 1 1 488 381 | 0 0 0 0 1 0
+ev limit 5 0 503 17 | 1 15 0 0 0 0
+ev limit 4 1 485 19 | 0 0 0 0 19 0
+ev limit 4 0 483 21 | 1 15 0 0 0 0
+ev limit 4 0 505 8 | 0 0 1 8 0 3880
+ev limit 0 1 498 28 | 1 15 0 0 0 0
+ev limit 0 1 508 19 | 1 15 0 0 0 0
+ev cancel 4 1 485 385 | 0 0 0 0 11 0
+ev limit 4 0 496 30 | 1 15 0 0 0 0
+ev limit 2 0 494 16 | 0 0 0 0 16 0
+ev cancel 2 0 494 392 | 0 0 0 0 16 0
+ev limit 3 1 513 17 | 1 15 0 0 0 0
+ev deposit 1 119946725 | 0 0 0 0 0 25295133
+ev deposit 0 34208125 | 0 0 0 0 0 24147891
+ev withdraw 3 147709 | 0 0 0 0 0 147709
+ev limit 0 0 487 9 | 0 0 0 0 9 0
+ev limit 0 1 503 21 | 0 0 0 0 21 0
+ev limit 2 0 489 6 | 0 0 0 0 6 0
+ev settle 100123457 | 0 0 0 0 3 36
+row 0 0 24147891 47886234 34208125 0 0 0 0 24147891
+row 1 0 36274495 112187592 119946725 0 0 0 0 36274495
+row 2 0 37814114 54443413 42919143 0 0 0 0 37814114
+row 3 0 8514437 83541798 38905639 0 0 0 0 8514437
+row 4 0 43795235 140579742 148656851 0 0 0 0 43795235
+row 5 0 2089532 107354973 89598973 0 0 0 0 2089532
+end 630e731df074abf778379d20a4d281fa9467c411bb36754e481a3acaf43f9515
+case random-b 6 24
+genesis 0 20846000
+genesis 1 25814000
+genesis 2 48996000
+genesis 3 3674000
+genesis 4 2308000
+genesis 5 8160000
+ev deposit 1 33850386 | 0 0 0 0 0 33850386
+ev cancel 0 0 30 1 | 1 9 0 0 0 0
+ev limit 4 1 48 26 | 1 15 0 0 0 0
+ev cancel 4 0 30 1 | 1 9 0 0 0 0
+ev withdraw 3 1494949 | 0 0 0 0 0 1494949
+ev limit 0 0 35 13 | 0 0 0 0 13 0
+ev limit 4 1 46 27 | 1 15 0 0 0 0
+ev limit 0 1 46 22 | 1 15 0 0 0 0
+ev limit 1 0 40 23 | 0 0 0 0 23 0
+ev cancel 0 0 35 6 | 0 0 0 0 13 0
+ev withdraw 5 2854489 | 0 0 0 0 0 2854489
+ev deposit 5 2759602 | 0 0 0 0 0 2759602
+ev limit 2 1 38 23 | 0 0 1 23 0 920
+ev cancel 4 0 30 1 | 1 9 0 0 0 0
+ev deposit 3 37932587 | 0 0 0 0 0 37932587
+ev limit 1 1 10 4 | 0 0 0 0 4 0
+ev withdraw 4 1103468 | 0 0 0 0 0 1103468
+ev cancel 1 1 10 16 | 0 0 0 0 4 0
+ev deposit 4 17258903 | 0 0 0 0 0 17258903
+ev deposit 2 31157762 | 0 0 0 0 0 31157762
+ev cancel 0 0 30 1 | 1 9 0 0 0 0
+ev limit 3 0 26 26 | 0 0 0 0 26 0
+ev limit 2 1 16 106 | 1 15 0 0 0 0
+ev cancel 3 0 26 22 | 0 0 0 0 26 0
+ev limit 4 1 29 28 | 1 15 0 0 0 0
+ev limit 1 1 33 6 | 0 0 0 0 6 0
+ev limit 4 0 15 6 | 0 0 0 0 6 0
+ev limit 3 0 14 5 | 0 0 0 0 5 0
+ev limit 3 0 39 29 | 0 0 1 6 23 198
+ev limit 3 0 11 22 | 0 0 0 0 22 0
+ev limit 2 0 13 7 | 0 0 0 0 7 0
+ev cancel 0 0 15 27 | 1 10 0 0 0 0
+ev limit 1 1 32 5 | 0 0 1 5 0 195
+ev cancel 4 0 15 27 | 0 0 0 0 6 0
+ev limit 1 1 38 28 | 0 0 1 18 10 702
+ev cancel 3 0 11 30 | 0 0 0 0 22 0
+ev limit 4 1 38 2 | 0 0 0 0 2 0
+ev limit 0 1 26 20 | 1 15 0 0 0 0
+ev limit 4 1 19 15 | 1 15 0 0 0 0
+ev limit 4 0 48 29 | 0 0 2 12 17 456
+ev cancel 4 0 48 40 | 0 0 0 0 17 0
+ev cancel 2 0 13 31 | 0 0 0 0 7 0
+ev limit 2 0 45 18 | 0 0 0 0 18 0
+ev cancel 3 0 14 28 | 0 0 0 0 5 0
+ev cancel 2 0 45 43 | 0 0 0 0 18 0
+ev limit 2 1 17 3 | 0 0 0 0 3 0
+ev limit 0 0 40 28 | 0 0 1 3 25 51
+ev cancel 0 0 40 47 | 0 0 0 0 25 0
+ev withdraw 3 37921638 | 0 0 0 0 0 37921638
+ev cancel 2 0 30 1 | 1 9 0 0 0 0
+ev cancel 2 0 30 1 | 1 9 0 0 0 0
+ev cancel 0 0 30 1 | 1 9 0 0 0 0
+ev limit 4 1 18 6 | 0 0 0 0 6 0
+ev cancel 4 1 18 53 | 0 0 0 0 6 0
+ev limit 2 0 15 24 | 0 0 0 0 24 0
+ev cancel 2 0 15 55 | 0 0 0 0 24 0
+ev limit 0 0 16 17 | 0 0 0 0 17 0
+ev limit 0 0 39 19 | 0 0 0 0 19 0
+ev limit 3 1 31 6 | 0 0 1 6 0 234
+ev limit 1 0 28 1 | 0 0 0 0 1 0
+ev limit 3 1 49 4 | 0 0 0 0 4 0
+ev limit 4 0 12 28 | 0 0 0 0 28 0
+ev withdraw 3 91210 | 0 0 0 0 0 91210
+ev cancel 0 0 39 58 | 0 0 0 0 13 0
+ev limit 0 1 45 7 | 0 0 0 0 7 0
+ev withdraw 4 17031435 | 0 0 0 0 0 17031435
+ev deposit 4 47731496 | 0 0 0 0 0 30472593
+ev cancel 3 1 49 61 | 0 0 0 0 4 0
+ev limit 2 0 20 26 | 0 0 0 0 26 0
+ev limit 1 1 16 5 | 0 0 2 5 0 108
+ev limit 4 1 44 15 | 0 0 0 0 15 0
+ev limit 2 1 22 16 | 0 0 0 0 16 0
+ev limit 0 1 27 338 | 1 15 0 0 0 0
+ev limit 2 1 49 5 | 1 15 0 0 0 0
+ev limit 2 1 21 2 | 0 0 0 0 2 0
+ev limit 4 1 30 22 | 1 15 0 0 0 0
+ev limit 0 1 14 18 | 1 15 0 0 0 0
+ev cancel 2 0 16 57 | 1 10 0 0 0 0
+ev cancel 2 0 20 69 | 0 0 0 0 22 0
+ev limit 2 0 43 17 | 0 0 2 17 0 372
+ev cancel 4 0 12 62 | 0 0 0 0 28 0
+ev limit 0 1 48 24 | 1 15 0 0 0 0
+ev limit 0 0 15 16 | 0 0 0 0 16 0
+ev cancel 0 1 45 65 | 0 0 0 0 7 0
+ev cancel 4 1 44 71 | 0 0 0 0 15 0
+ev cancel 5 0 15 83 | 1 10 0 0 0 0
+ev withdraw 2 15422624 | 0 0 0 0 0 15422624
+ev deposit 1 69624323 | 0 0 0 0 0 35773937
+ev limit 5 1 19 389 | 1 15 0 0 0 0
+ev limit 5 1 29 2 | 0 0 0 0 2 0
+ev cancel 0 0 16 57 | 0 0 0 0 17 0
+ev limit 3 1 41 12 | 0 0 0 0 12 0
+ev limit 2 1 15 351 | 1 15 0 0 0 0
+ev withdraw 3 70108 | 0 0 0 0 0 70108
+ev cancel 2 1 22 72 | 0 0 0 0 1 0
+ev limit 5 1 26 20 | 1 15 0 0 0 0
+ev limit 0 0 35 379 | 1 15 0 0 0 0
+ev withdraw 3 176845 | 0 0 0 0 0 176845
+ev limit 5 1 43 10 | 1 15 0 0 0 0
+ev cancel 3 1 41 92 | 0 0 0 0 12 0
+ev limit 0 1 21 30 | 1 15 0 0 0 0
+ev cancel 0 0 15 83 | 0 0 0 0 16 0
+ev withdraw 1 55788323 | 0 0 0 0 0 55788323
+ev limit 2 1 36 26 | 1 15 0 0 0 0
+ev cancel 5 1 29 90 | 0 0 0 0 2 0
+ev limit 2 0 32 14 | 0 0 0 0 14 0
+ev cancel 2 0 32 106 | 0 0 0 0 14 0
+ev withdraw 0 20276000 | 0 0 0 0 0 20276000
+ev limit 4 1 32 7 | 0 0 0 0 7 0
+ev cancel 4 1 32 109 | 0 0 0 0 7 0
+ev limit 0 0 42 4 | 1 15 0 0 0 0
+ev cancel 1 0 30 1 | 1 9 0 0 0 0
+ev limit 2 1 20 7 | 0 0 0 0 7 0
+ev limit 1 1 45 237 | 1 15 0 0 0 0
+ev cancel 2 1 20 113 | 0 0 0 0 7 0
+ev deposit 5 31488621 | 0 0 0 0 0 28729019
+ev limit 2 0 11 30 | 0 0 0 0 30 0
+ev limit 4 1 48 18 | 0 0 0 0 18 0
+ev limit 1 0 46 26 | 0 0 0 0 26 0
+ev limit 5 1 41 18 | 0 0 1 18 0 828
+ev cancel 4 1 48 118 | 0 0 0 0 18 0
+ev limit 5 1 48 18 | 1 15 0 0 0 0
+ev cancel 1 0 46 119 | 0 0 0 0 8 0
+ev limit 1 1 24 18 | 1 15 0 0 0 0
+ev limit 3 1 41 20 | 0 0 0 0 20 0
+ev withdraw 5 713826 | 0 0 0 0 0 713826
+ev cancel 3 1 41 125 | 0 0 0 0 20 0
+ev limit 2 0 30 15 | 0 0 0 0 15 0
+ev limit 5 1 13 29 | 1 15 0 0 0 0
+ev limit 1 0 49 30 | 0 0 0 0 30 0
+ev deposit 2 40924695 | 0 0 0 0 0 9766933
+ev limit 1 1 27 29 | 0 0 1 29 0 1421
+ev limit 3 1 25 5 | 0 0 2 5 0 169
+ev limit 2 1 18 27 | 0 0 1 11 16 330
+ev limit 2 0 35 30 | 0 0 1 16 14 288
+ev cancel 2 0 11 117 | 0 0 0 0 30 0
+ev cancel 2 0 35 135 | 0 0 0 0 14 0
+ev limit 1 1 39 2 | 0 0 0 0 2 0
+ev cancel 1 1 39 138 | 0 0 0 0 2 0
+ev limit 3 0 48 24 | 1 15 0 0 0 0
+ev limit 1 1 33 11 | 0 0 0 0 11 0
+ev limit 0 0 35 13 | 1 15 0 0 0 0
+ev cancel 1 1 33 141 | 0 0 0 0 11 0
+ev cancel 4 0 30 1 | 1 9 0 0 0 0
+ev deposit 5 47931376 | 0 0 0 0 0 16442755
+ev cancel 5 0 30 1 | 1 9 0 0 0 0
+ev cancel 2 0 30 1 | 1 9 0 0 0 0
+ev cancel 2 0 30 1 | 1 9 0 0 0 0
+ev limit 2 1 27 22 | 1 15 0 0 0 0
+ev limit 5 1 28 3 | 0 0 0 0 3 0
+ev cancel 5 1 28 150 | 0 0 0 0 3 0
+ev limit 2 1 21 15 | 0 0 0 0 15 0
+ev withdraw 1 15881476 | 0 0 0 0 0 15881476
+ev limit 2 1 37 3 | 0 0 0 0 3 0
+ev deposit 5 48569825 | 0 0 0 0 0 638449
+ev limit 5 0 25 268 | 0 0 1 15 253 315
+ev cancel 3 0 25 156 | 1 10 0 0 0 0
+ev limit 4 1 36 322 | 1 15 0 0 0 0
+ev limit 4 1 16 28 | 1 15 0 0 0 0
+ev withdraw 4 31144593 | 0 0 0 0 0 31144593
+ev cancel 5 0 25 156 | 0 0 0 0 253 0
+ev limit 0 1 18 3 | 0 0 0 0 3 0
+ev limit 0 0 33 26 | 1 15 0 0 0 0
+ev limit 5 1 28 20 | 0 0 0 0 20 0
+ev limit 2 1 20 15 | 1 15 0 0 0 0
+ev withdraw 4 135082 | 1 15 0 0 0 0
+ev limit 4 0 12 10 | 1 15 0 0 0 0
+ev limit 1 1 32 138 | 1 15 0 0 0 0
+ev cancel 0 1 18 162 | 0 0 0 0 3 0
+ev cancel 5 1 28 164 | 0 0 0 0 20 0
+ev limit 2 1 26 23 | 1 15 0 0 0 0
+ev cancel 2 1 37 154 | 0 0 0 0 3 0
+ev cancel 2 0 30 1 | 1 9 0 0 0 0
+ev cancel 2 0 30 1 | 1 9 0 0 0 0
+ev withdraw 3 243097 | 0 0 0 0 0 243097
+ev limit 5 1 32 22 | 0 0 0 0 22 0
+ev cancel 5 1 32 176 | 0 0 0 0 22 0
+ev limit 5 0 19 20 | 0 0 0 0 20 0
+ev limit 0 0 26 7 | 1 15 0 0 0 0
+ev withdraw 0 159761 | 1 15 0 0 0 0
+ev cancel 5 0 19 178 | 0 0 0 0 20 0
+ev limit 5 0 19 6 | 0 0 0 0 6 0
+ev cancel 5 0 19 182 | 0 0 0 0 6 0
+ev limit 0 0 38 16 | 1 15 0 0 0 0
+ev limit 1 0 41 22 | 0 0 0 0 22 0
+ev limit 0 0 14 5 | 1 15 0 0 0 0
+ev limit 3 0 28 9 | 1 15 0 0 0 0
+ev limit 0 1 35 22 | 1 15 0 0 0 0
+ev limit 4 1 32 28 | 1 15 0 0 0 0
+ev cancel 1 0 41 185 | 0 0 0 0 22 0
+ev limit 0 1 33 26 | 1 15 0 0 0 0
+ev limit 0 0 39 4 | 1 15 0 0 0 0
+ev deposit 0 38748745 | 0 0 0 0 0 38748745
+ev cancel 5 0 30 1 | 1 9 0 0 0 0
+ev limit 2 0 24 21 | 0 0 0 0 21 0
+ev limit 1 0 41 3 | 0 0 0 0 3 0
+ev limit 0 1 33 17 | 0 0 1 3 14 123
+ev withdraw 3 224740 | 0 0 0 0 0 224740
+ev limit 1 0 47 12 | 0 0 1 12 0 396
+ev limit 5 1 46 15 | 0 0 0 0 15 0
+ev withdraw 5 6102133 | 0 0 0 0 0 6102133
+ev withdraw 1 2234600 | 0 0 0 0 0 2234600
+ev cancel 2 1 46 200 | 1 10 0 0 0 0
+ev limit 3 0 40 18 | 1 15 0 0 0 0
+ev cancel 2 0 24 195 | 0 0 0 0 21 0
+ev cancel 0 1 33 197 | 0 0 0 0 2 0
+ev limit 4 1 25 16 | 1 15 0 0 0 0
+ev limit 1 0 10 15 | 0 0 0 0 15 0
+ev cancel 1 0 10 208 | 0 0 0 0 15 0
+ev limit 3 1 38 27 | 1 15 0 0 0 0
+ev limit 4 0 15 10 | 1 15 0 0 0 0
+ev limit 5 1 29 11 | 1 15 0 0 0 0
+ev cancel 5 1 46 200 | 0 0 0 0 15 0
+ev limit 2 1 47 13 | 1 15 0 0 0 0
+ev limit 4 1 34 14 | 1 15 0 0 0 0
+ev limit 0 0 45 148 | 0 0 0 0 148 0
+ev cancel 0 0 45 216 | 0 0 0 0 148 0
+ev cancel 1 0 30 1 | 1 9 0 0 0 0
+ev limit 5 1 42 20 | 0 0 0 0 20 0
+ev limit 0 1 15 28 | 1 15 0 0 0 0
+ev limit 3 1 14 28 | 1 15 0 0 0 0
+ev limit 0 1 41 243 | 1 15 0 0 0 0
+ev limit 4 1 33 19 | 1 15 0 0 0 0
+ev withdraw 3 54565 | 1 15 0 0 0 0
+ev cancel 3 1 42 219 | 1 10 0 0 0 0
+ev cancel 1 1 42 219 | 1 10 0 0 0 0
+ev withdraw 0 27510745 | 0 0 0 0 0 27510745
+ev limit 2 0 25 28 | 0 0 0 0 28 0
+ev deposit 5 69614577 | 0 0 0 0 0 21044752
+ev cancel 2 0 25 228 | 0 0 0 0 28 0
+ev limit 1 1 46 10 | 0 0 0 0 10 0
+ev withdraw 0 1 | 1 15 0 0 0 0
+ev withdraw 4 190482 | 1 15 0 0 0 0
+ev withdraw 0 1 | 1 15 0 0 0 0
+ev deposit 4 87417206 | 0 0 0 0 0 39685710
+ev deposit 0 58903269 | 0 0 0 0 0 20154524
+ev limit 5 1 37 3 | 0 0 0 0 3 0
+ev cancel 5 1 42 219 | 0 0 0 0 20 0
+ev limit 1 0 22 4 | 0 0 0 0 4 0
+ev cancel 1 0 22 239 | 0 0 0 0 4 0
+ev cancel 1 1 46 231 | 0 0 0 0 10 0
+ev limit 5 1 48 10 | 0 0 0 0 10 0
+ev limit 2 1 25 20 | 1 15 0 0 0 0
+ev withdraw 4 3664158 | 0 0 0 0 0 3664158
+ev limit 5 0 27 14 | 0 0 0 0 14 0
+ev limit 4 0 15 10 | 0 0 0 0 10 0
+ev limit 4 0 27 1 | 0 0 0 0 1 0
+ev limit 0 1 15 17 | 1 15 0 0 0 0
+ev limit 5 0 48 5 | 0 0 2 5 0 207
+ev limit 5 1 40 29 | 1 15 0 0 0 0
+ev cancel 5 1 48 242 | 0 0 0 0 8 0
+ev limit 2 1 46 5 | 1 15 0 0 0 0
+ev limit 4 1 30 16 | 0 0 0 0 16 0
+ev limit 1 1 26 26 | 1 15 0 0 0 0
+ev limit 1 1 32 28 | 1 15 0 0 0 0
+ev limit 1 0 49 5 | 0 0 1 5 0 150
+ev limit 3 1 33 16 | 0 0 0 0 16 0
+ev limit 0 1 29 1 | 0 0 0 0 1 0
+ev limit 5 1 17 16 | 0 0 2 15 1 405
+ev limit 4 0 31 27 | 0 0 3 13 14 376
+ev limit 5 1 17 67 | 1 15 0 0 0 0
+ev cancel 4 0 31 260 | 0 0 0 0 14 0
+ev limit 3 1 27 27 | 1 15 0 0 0 0
+ev limit 5 0 31 17 | 0 0 0 0 17 0
+ev cancel 4 0 15 246 | 0 0 0 0 10 0
+ev limit 4 1 31 153 | 1 15 0 0 0 0
+ev limit 5 1 26 15 | 0 0 1 15 0 465
+ev withdraw 4 1454145 | 0 0 0 0 0 1454145
+ev cancel 3 1 33 257 | 0 0 0 0 16 0
+ev limit 4 1 25 29 | 1 15 0 0 0 0
+ev limit 3 1 27 7 | 0 0 1 2 5 62
+ev limit 1 1 46 29 | 0 0 0 0 29 0
+ev limit 3 1 20 23 | 1 15 0 0 0 0
+ev limit 0 0 15 28 | 0 0 0 0 28 0
+ev limit 4 1 22 7 | 0 0 0 0 7 0
+ev limit 3 0 13 24 | 1 15 0 0 0 0
+ev limit 5 1 48 271 | 1 15 0 0 0 0
+ev withdraw 5 14818703 | 0 0 0 0 0 14818703
+ev deposit 1 99618145 | 0 0 0 0 0 29993822
+ev limit 0 1 23 17 | 1 15 0 0 0 0
+ev cancel 4 1 22 275 | 0 0 0 0 7 0
+ev cancel 1 1 46 272 | 0 0 0 0 29 0
+ev limit 5 1 22 3 | 0 0 0 0 3 0
+ev withdraw 3 124000 | 0 0 0 0 0 124000
+ev cancel 0 0 15 274 | 0 0 0 0 28 0
+ev limit 1 0 34 13 | 0 0 2 8 5 201
+ev withdraw 4 34721407 | 0 0 0 0 0 34721407
+ev cancel 1 0 34 286 | 0 0 0 0 5 0
+ev limit 0 1 48 126 | 1 15 0 0 0 0
+ev limit 3 0 49 3 | 1 15 0 0 0 0
+ev limit 0 1 16 22 | 1 15 0 0 0 0
+ev deposit 2 73566641 | 0 0 0 0 0 32641946
+ev limit 1 0 25 26 | 0 0 0 0 26 0
+ev cancel 1 0 25 293 | 0 0 0 0 26 0
+ev limit 2 0 27 25 | 0 0 0 0 25 0
+ev limit 2 0 16 14 | 0 0 0 0 14 0
+ev limit 4 0 44 14 | 1 15 0 0 0 0
+ev cancel 2 0 16 296 | 0 0 0 0 14 0
+ev limit 4 1 31 10 | 1 15 0 0 0 0
+ev limit 3 0 32 28 | 1 15 0 0 0 0
+ev cancel 5 0 27 295 | 1 10 0 0 0 0
+ev limit 3 1 36 17 | 1 15 0 0 0 0
+ev cancel 2 0 27 295 | 0 0 0 0 25 0
+ev limit 4 0 21 327 | 1 15 0 0 0 0
+ev limit 2 1 21 28 | 1 15 0 0 0 0
+ev limit 1 0 36 17 | 0 0 0 0 17 0
+ev limit 4 0 19 22 | 1 15 0 0 0 0
+ev cancel 1 0 36 306 | 0 0 0 0 17 0
+ev withdraw 3 301099 | 1 15 0 0 0 0
+ev deposit 2 77804990 | 0 0 0 0 0 4238349
+ev withdraw 1 49303746 | 0 0 0 0 0 49303746
+ev withdraw 3 270000 | 0 0 0 0 0 270000
+ev withdraw 3 50868 | 1 15 0 0 0 0
+ev limit 4 0 39 12 | 1 15 0 0 0 0
+ev limit 2 1 41 23 | 0 0 0 0 23 0
+ev limit 5 0 48 8 | 0 0 1 8 0 328
+ev limit 2 1 23 21 | 1 15 0 0 0 0
+ev limit 5 1 19 8 | 0 0 0 0 8 0
+ev limit 1 0 41 25 | 1 15 0 0 0 0
+ev limit 0 0 18 21 | 0 0 0 0 21 0
+ev limit 3 1 15 23 | 1 15 0 0 0 0
+ev limit 2 0 21 13 | 0 0 1 8 5 152
+ev limit 0 1 14 19 | 0 0 2 19 0 357
+ev limit 1 0 40 15 | 1 15 0 0 0 0
+ev limit 4 0 30 13 | 1 15 0 0 0 0
+ev deposit 4 93721040 | 0 0 0 0 0 6303834
+ev limit 1 1 13 18 | 0 0 1 7 11 126
+ev withdraw 2 26944366 | 0 0 0 0 0 26944366
+ev limit 0 1 49 26 | 1 15 0 0 0 0
+ev limit 0 0 45 13 | 0 0 2 13 0 225
+ev limit 5 0 35 15 | 0 0 0 0 15 0
+ev limit 5 0 36 21 | 0 0 0 0 21 0
+ev limit 4 0 25 24 | 0 0 0 0 24 0
+ev limit 3 0 20 18 | 1 15 0 0 0 0
+ev cancel 4 0 25 333 | 0 0 0 0 24 0
+ev cancel 2 1 41 315 | 0 0 0 0 13 0
+ev cancel 5 0 35 331 | 0 0 0 0 15 0
+ev limit 0 0 18 6 | 0 0 0 0 6 0
+ev cancel 0 0 18 338 | 0 0 0 0 6 0
+ev limit 3 0 10 20 | 1 15 0 0 0 0
+ev cancel 5 0 36 332 | 0 0 0 0 21 0
+ev limit 0 0 18 23 | 0 0 0 0 23 0
+ev limit 2 0 44 5 | 0 0 0 0 5 0
+ev limit 3 0 34 87 | 1 15 0 0 0 0
+ev limit 3 1 13 29 | 1 15 0 0 0 0
+ev cancel 2 0 44 343 | 0 0 0 0 5 0
+ev limit 5 1 16 8 | 0 0 1 8 0 144
+ev cancel 0 0 18 342 | 0 0 0 0 15 0
+ev limit 3 1 16 2 | 0 0 0 0 2 0
+ev limit 0 0 31 316 | 0 0 1 2 314 32
+ev limit 4 0 14 99 | 0 0 0 0 99 0
+ev cancel 4 0 14 351 | 0 0 0 0 99 0
+ev cancel 0 0 31 350 | 0 0 0 0 314 0
+ev limit 2 0 21 9 | 0 0 0 0 9 0
+ev withdraw 4 6303834 | 0 0 0 0 0 6303834
+ev deposit 0 71367360 | 0 0 0 0 0 12464091
+ev limit 5 0 24 29 | 0 0 0 0 29 0
+ev cancel 2 0 21 354 | 0 0 0 0 9 0
+ev limit 4 0 47 5 | 1 15 0 0 0 0
+ev withdraw 2 25532000 | 0 0 0 0 0 25532000
+ev cancel 5 0 24 357 | 0 0 0 0 29 0
+ev limit 2 1 36 6 | 1 15 0 0 0 0
+ev deposit 0 91431711 | 0 0 0 0 0 20064351
+ev limit 1 0 46 18 | 1 15 0 0 0 0
+ev cancel 0 0 30 1 | 1 9 0 0 0 0
+ev cancel 4 0 30 1 | 1 9 0 0 0 0
+ev limit 3 0 12 1 | 0 0 0 0 1 0
+ev limit 3 0 30 24 | 1 15 0 0 0 0
+ev limit 0 1 12 1 | 0 0 1 1 0 12
+ev cancel 0 0 30 1 | 1 9 0 0 0 0
+ev limit 2 0 46 27 | 0 0 0 0 27 0
+ev deposit 1 109848518 | 0 0 0 0 0 10230373
+ev limit 0 1 16 20 | 0 0 1 20 0 920
+ev withdraw 2 4707315 | 0 0 0 0 0 4707315
+ev limit 1 0 39 29 | 0 0 0 0 29 0
+ev limit 5 1 44 3 | 0 0 1 3 0 138
+ev limit 5 0 10 8 | 0 0 0 0 8 0
+ev withdraw 5 19837426 | 0 0 0 0 0 19837426
+ev limit 3 1 35 7 | 0 0 2 7 0 301
+ev limit 1 0 16 50 | 0 0 0 0 50 0
+ev limit 3 0 25 29 | 1 15 0 0 0 0
+ev limit 2 1 15 13 | 0 0 1 13 0 507
+ev cancel 1 0 39 375 | 0 0 0 0 13 0
+ev deposit 0 102159424 | 0 0 0 0 0 10727713
+ev limit 0 1 40 13 | 0 0 0 0 13 0
+ev withdraw 3 16997 | 0 0 0 0 0 16997
+ev withdraw 1 3040023 | 0 0 0 0 0 3040023
+ev limit 3 1 49 23 | 1 15 0 0 0 0
+ev limit 1 1 36 26 | 0 0 0 0 26 0
+ev limit 3 1 37 381 | 1 15 0 0 0 0
+ev cancel 1 0 10 377 | 1 10 0 0 0 0
+ev limit 4 0 23 16 | 1 15 0 0 0 0
+ev cancel 0 1 40 385 | 0 0 0 0 13 0
+ev withdraw 1 4880350 | 0 0 0 0 0 4880350
+ev cancel 1 0 16 380 | 0 0 0 0 50 0
+ev cancel 0 0 10 377 | 1 10 0 0 0 0
+ev deposit 4 111121738 | 0 0 0 0 0 17400698
+ev cancel 1 1 36 389 | 0 0 0 0 26 0
+ev limit 0 1 39 70 | 1 15 0 0 0 0
+ev limit 0 0 44 24 | 0 0 0 0 24 0
+ev settle 6123457 | 0 0 0 0 2 32
+row 0 0 76580977 47786745 102159424 0 0 0 0 76580977
+row 1 0 3130850 131128518 109848518 0 0 0 0 3130850
+row 2 0 54222941 72606305 77804990 0 0 0 0 54222941
+row 3 0 808705 40633584 37932587 0 0 0 0 808705
+row 4 0 17890570 95423040 111121738 0 0 0 0 17890570
+row 5 0 33741022 44326577 69614577 0 0 0 0 33741022
+end c4ab730069b64bdb796e0856723f159af61769fb3850860f15ab7855d0eb2b70
+case random-c 6 24
+genesis 0 47590000
+genesis 1 56042000
+genesis 2 49112000
+genesis 3 31054000
+genesis 4 14414000
+genesis 5 44496000
+ev limit 3 1 993 5 | 0 0 0 0 5 0
+ev limit 4 0 972 83 | 1 15 0 0 0 0
+ev withdraw 0 12671218 | 0 0 0 0 0 12671218
+ev limit 2 1 990 18 | 0 0 0 0 18 0
+ev limit 3 0 984 11 | 0 0 0 0 11 0
+ev cancel 3 1 993 1 | 0 0 0 0 5 0
+ev limit 3 1 983 16 | 0 0 1 11 5 10824
+ev limit 2 1 1007 11 | 0 0 0 0 11 0
+ev limit 3 1 975 23 | 0 0 0 0 23 0
+ev withdraw 1 25880221 | 0 0 0 0 0 25880221
+ev limit 3 1 979 139 | 0 0 0 0 139 0
+ev withdraw 5 44496000 | 0 0 0 0 0 44496000
+ev cancel 3 1 979 11 | 0 0 0 0 139 0
+ev withdraw 5 100464 | 1 15 0 0 0 0
+ev withdraw 2 18333181 | 0 0 0 0 0 18333181
+ev cancel 3 1 975 9 | 0 0 0 0 23 0
+ev withdraw 5 74516 | 1 15 0 0 0 0
+ev limit 3 0 997 8 | 0 0 2 8 0 7885
+ev cancel 2 1 990 4 | 0 0 0 0 15 0
+ev limit 4 0 992 5 | 0 0 0 0 5 0
+ev cancel 2 1 1007 8 | 0 0 0 0 11 0
+ev deposit 5 306338 | 0 0 0 0 0 306338
+ev cancel 4 0 992 20 | 0 0 0 0 5 0
+ev withdraw 1 30161779 | 0 0 0 0 0 30161779
+ev limit 2 0 1001 26 | 1 15 0 0 0 0
+ev deposit 2 14610642 | 0 0 0 0 0 14610642
+ev limit 5 0 976 29 | 1 15 0 0 0 0
+ev limit 5 0 983 27 | 1 15 0 0 0 0
+ev limit 3 1 975 18 | 0 0 0 0 18 0
+ev cancel 3 1 975 29 | 0 0 0 0 18 0
+ev limit 4 1 985 21 | 0 0 0 0 21 0
+ev withdraw 1 103196 | 1 15 0 0 0 0
+ev limit 3 0 1003 13 | 1 15 0 0 0 0
+ev limit 0 1 980 29 | 0 0 0 0 29 0
+ev cancel 4 1 985 31 | 0 0 0 0 21 0
+ev limit 0 0 998 145 | 1 15 0 0 0 0
+ev withdraw 3 2642908 | 0 0 0 0 0 2642908
+ev limit 3 0 1005 6 | 0 0 1 6 0 5880
+ev cancel 5 1 980 34 | 1 10 0 0 0 0
+ev cancel 0 1 980 34 | 0 0 0 0 23 0
+ev limit 0 1 979 20 | 0 0 0 0 20 0
+ev cancel 0 1 979 41 | 0 0 0 0 20 0
+ev cancel 1 0 990 1 | 1 9 0 0 0 0
+ev limit 1 1 976 20 | 1 15 0 0 0 0
+ev withdraw 2 8232426 | 0 0 0 0 0 8232426
+ev limit 3 0 982 7 | 1 15 0 0 0 0
+ev limit 2 1 991 276 | 0 0 0 0 276 0
+ev limit 3 1 995 10 | 0 0 0 0 10 0
+ev limit 3 0 1004 12 | 1 15 0 0 0 0
+ev limit 1 0 997 198 | 1 15 0 0 0 0
+ev limit 2 0 1000 23 | 0 0 1 23 0 22793
+ev limit 5 0 988 4 | 1 15 0 0 0 0
+ev limit 4 1 972 23 | 0 0 0 0 23 0
+ev cancel 4 1 972 53 | 0 0 0 0 23 0
+ev cancel 2 1 991 47 | 0 0 0 0 253 0
+ev withdraw 4 14414000 | 0 0 0 0 0 14414000
+ev limit 4 0 1002 16 | 1 15 0 0 0 0
+ev withdraw 1 165918 | 1 15 0 0 0 0
+ev limit 3 0 977 17 | 1 15 0 0 0 0
+ev cancel 3 1 995 48 | 0 0 0 0 10 0
+ev limit 2 0 1003 23 | 1 15 0 0 0 0
+ev limit 2 0 1006 16 | 0 0 0 0 16 0
+ev cancel 2 0 1006 62 | 0 0 0 0 16 0
+ev limit 1 1 984 10 | 1 15 0 0 0 0
+ev limit 4 1 995 19 | 1 15 0 0 0 0
+ev limit 2 0 1007 27 | 1 15 0 0 0 0
+ev cancel 3 0 990 1 | 1 9 0 0 0 0
+ev cancel 4 0 990 1 | 1 9 0 0 0 0
+ev limit 2 1 988 5 | 0 0 0 0 5 0
+ev withdraw 0 14631463 | 0 0 0 0 0 14631463
+ev limit 1 1 992 19 | 1 15 0 0 0 0
+ev limit 4 0 997 19 | 1 15 0 0 0 0
+ev limit 2 1 997 1 | 0 0 0 0 1 0
+ev limit 2 1 999 18 | 0 0 0 0 18 0
+ev cancel 2 1 997 73 | 0 0 0 0 1 0
+ev withdraw 4 1 | 1 15 0 0 0 0
+ev limit 5 1 1007 5 | 0 0 0 0 5 0
+ev withdraw 5 146338 | 0 0 0 0 0 146338
+ev limit 3 1 974 27 | 0 0 0 0 27 0
+ev limit 5 0 991 13 | 1 15 0 0 0 0
+ev cancel 0 1 1007 77 | 1 10 0 0 0 0
+ev withdraw 5 1 | 1 15 0 0 0 0
+ev withdraw 2 35745035 | 0 0 0 0 0 35745035
+ev limit 4 0 976 14 | 1 15 0 0 0 0
+ev limit 5 0 1005 6 | 1 15 0 0 0 0
+ev cancel 3 1 974 79 | 0 0 0 0 27 0
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev cancel 5 1 988 69 | 1 10 0 0 0 0
+ev withdraw 3 3875405 | 0 0 0 0 0 3875405
+ev limit 1 0 1000 10 | 1 15 0 0 0 0
+ev limit 2 1 976 10 | 1 15 0 0 0 0
+ev limit 4 0 994 13 | 1 15 0 0 0 0
+ev limit 2 1 1002 6 | 1 15 0 0 0 0
+ev withdraw 0 2922683 | 0 0 0 0 0 2922683
+ev limit 5 1 978 14 | 1 15 0 0 0 0
+ev limit 2 0 979 4 | 1 15 0 0 0 0
+ev limit 5 0 985 20 | 1 15 0 0 0 0
+ev limit 2 1 981 26 | 1 15 0 0 0 0
+ev limit 1 0 998 14 | 1 15 0 0 0 0
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev cancel 2 1 999 74 | 0 0 0 0 18 0
+ev limit 0 1 973 16 | 0 0 0 0 16 0
+ev limit 2 1 994 26 | 1 15 0 0 0 0
+ev cancel 5 1 1007 77 | 0 0 0 0 5 0
+ev limit 3 0 992 26 | 1 15 0 0 0 0
+ev limit 1 0 1000 6 | 1 15 0 0 0 0
+ev limit 0 1 975 5 | 0 0 0 0 5 0
+ev limit 3 0 1007 25 | 1 15 0 0 0 0
+ev limit 3 1 999 2 | 0 0 0 0 2 0
+ev limit 5 0 1009 27 | 1 15 0 0 0 0
+ev cancel 0 1 973 102 | 0 0 0 0 16 0
+ev cancel 2 1 988 69 | 0 0 0 0 5 0
+ev cancel 0 1 975 107 | 0 0 0 0 5 0
+ev cancel 3 1 999 109 | 0 0 0 0 2 0
+ev withdraw 2 432999 | 0 0 0 0 0 432999
+ev cancel 4 0 990 1 | 1 9 0 0 0 0
+ev limit 2 0 1001 30 | 1 15 0 0 0 0
+ev limit 5 1 990 10 | 1 15 0 0 0 0
+ev cancel 5 0 990 1 | 1 9 0 0 0 0
+ev cancel 5 0 990 1 | 1 9 0 0 0 0
+ev withdraw 3 2592865 | 0 0 0 0 0 2592865
+ev withdraw 1 1883 | 1 15 0 0 0 0
+ev limit 2 1 971 20 | 1 15 0 0 0 0
+ev cancel 3 0 990 1 | 1 9 0 0 0 0
+ev limit 5 0 980 20 | 1 15 0 0 0 0
+ev cancel 4 0 990 1 | 1 9 0 0 0 0
+ev limit 1 1 992 25 | 1 15 0 0 0 0
+ev limit 5 0 1003 8 | 1 15 0 0 0 0
+ev limit 4 0 981 4 | 1 15 0 0 0 0
+ev cancel 5 0 990 1 | 1 9 0 0 0 0
+ev limit 4 1 972 16 | 1 15 0 0 0 0
+ev limit 0 0 983 21 | 1 15 0 0 0 0
+ev cancel 2 0 990 1 | 1 9 0 0 0 0
+ev limit 2 0 977 7 | 1 15 0 0 0 0
+ev limit 3 0 1001 18 | 1 15 0 0 0 0
+ev cancel 4 0 990 1 | 1 9 0 0 0 0
+ev cancel 2 0 990 1 | 1 9 0 0 0 0
+ev cancel 0 0 990 1 | 1 9 0 0 0 0
+ev limit 0 0 1001 18 | 1 15 0 0 0 0
+ev limit 4 0 988 14 | 1 15 0 0 0 0
+ev limit 1 0 987 113 | 1 15 0 0 0 0
+ev withdraw 0 4921982 | 0 0 0 0 0 4921982
+ev limit 4 0 972 28 | 1 15 0 0 0 0
+ev cancel 3 0 990 1 | 1 9 0 0 0 0
+ev limit 2 0 1007 17 | 1 15 0 0 0 0
+ev limit 0 1 1009 23 | 0 0 0 0 23 0
+ev cancel 0 1 1009 146 | 0 0 0 0 23 0
+ev cancel 2 0 990 1 | 1 9 0 0 0 0
+ev limit 5 0 976 9 | 1 15 0 0 0 0
+ev cancel 5 0 990 1 | 1 9 0 0 0 0
+ev limit 3 0 985 29 | 1 15 0 0 0 0
+ev limit 2 0 995 27 | 1 15 0 0 0 0
+ev cancel 4 0 990 1 | 1 9 0 0 0 0
+ev limit 0 1 1002 27 | 0 0 0 0 27 0
+ev limit 2 1 1004 16 | 0 0 0 0 16 0
+ev deposit 2 24146257 | 0 0 0 0 0 9535615
+ev cancel 2 1 1002 154 | 1 10 0 0 0 0
+ev limit 4 1 979 25 | 1 15 0 0 0 0
+ev cancel 2 1 1004 155 | 0 0 0 0 16 0
+ev cancel 0 1 1002 154 | 0 0 0 0 27 0
+ev limit 3 0 994 26 | 1 15 0 0 0 0
+ev limit 5 1 1004 6 | 1 15 0 0 0 0
+ev limit 1 0 973 25 | 1 15 0 0 0 0
+ev limit 2 0 972 6 | 0 0 0 0 6 0
+ev limit 3 1 996 18 | 0 0 0 0 18 0
+ev withdraw 2 157155 | 0 0 0 0 0 157155
+ev cancel 3 1 996 165 | 0 0 0 0 18 0
+ev limit 0 1 1006 21 | 0 0 0 0 21 0
+ev limit 5 1 988 20 | 1 15 0 0 0 0
+ev limit 4 0 1006 6 | 1 15 0 0 0 0
+ev cancel 2 0 972 164 | 0 0 0 0 6 0
+ev deposit 4 33162662 | 0 0 0 0 0 33162662
+ev limit 4 1 1008 29 | 0 0 0 0 29 0
+ev limit 3 1 996 26 | 0 0 0 0 26 0
+ev withdraw 3 529020 | 0 0 0 0 0 529020
+ev limit 4 1 1009 272 | 0 0 0 0 272 0
+ev cancel 0 1 1006 168 | 0 0 0 0 21 0
+ev withdraw 0 11926654 | 0 0 0 0 0 11926654
+ev cancel 1 1 996 174 | 1 10 0 0 0 0
+ev withdraw 2 1242720 | 0 0 0 0 0 1242720
+ev deposit 5 27131494 | 0 0 0 0 0 26825156
+ev withdraw 0 5407 | 1 15 0 0 0 0
+ev limit 3 0 987 19 | 1 15 0 0 0 0
+ev limit 4 1 997 19 | 0 0 0 0 19 0
+ev limit 1 0 1008 28 | 1 15 0 0 0 0
+ev limit 2 0 975 2 | 0 0 0 0 2 0
+ev limit 1 0 994 215 | 1 15 0 0 0 0
+ev limit 2 0 979 6 | 1 15 0 0 0 0
+ev limit 0 1 974 15 | 1 15 0 0 0 0
+ev withdraw 2 1820319 | 0 0 0 0 0 1820319
+ev limit 5 0 998 20 | 1 15 0 0 0 0
+ev limit 1 1 976 19 | 1 15 0 0 0 0
+ev limit 2 1 984 174 | 1 15 0 0 0 0
+ev cancel 4 1 1009 176 | 0 0 0 0 272 0
+ev limit 2 1 1004 4 | 0 0 0 0 4 0
+ev limit 2 0 981 21 | 1 15 0 0 0 0
+ev limit 2 1 984 26 | 0 0 0 0 26 0
+ev limit 5 0 1007 15 | 1 15 0 0 0 0
+ev limit 5 1 988 7 | 0 0 0 0 7 0
+ev cancel 2 0 975 186 | 0 0 0 0 2 0
+ev limit 5 0 980 22 | 1 15 0 0 0 0
+ev withdraw 4 31304662 | 0 0 0 0 0 31304662
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev cancel 4 1 997 184 | 0 0 0 0 19 0
+ev limit 1 1 973 360 | 1 15 0 0 0 0
+ev limit 1 1 980 29 | 1 15 0 0 0 0
+ev limit 3 1 1005 20 | 0 0 0 0 20 0
+ev limit 1 0 971 30 | 1 15 0 0 0 0
+ev limit 5 1 1002 27 | 0 0 0 0 27 0
+ev limit 3 0 975 26 | 1 15 0 0 0 0
+ev limit 2 1 977 2 | 0 0 0 0 2 0
+ev limit 5 0 998 15 | 1 15 0 0 0 0
+ev limit 2 0 1001 30 | 0 0 3 30 0 29514
+ev cancel 5 1 988 199 | 0 0 0 0 5 0
+ev limit 1 0 990 10 | 1 15 0 0 0 0
+ev deposit 0 7421836 | 0 0 0 0 0 7421836
+ev limit 5 0 994 145 | 1 15 0 0 0 0
+ev limit 3 0 1002 15 | 0 0 1 15 0 14940
+ev cancel 5 1 1002 209 | 0 0 0 0 27 0
+ev cancel 3 1 1005 207 | 0 0 0 0 20 0
+ev limit 3 1 982 13 | 0 0 0 0 13 0
+ev limit 2 1 1000 21 | 0 0 0 0 21 0
+ev limit 5 0 994 20 | 1 15 0 0 0 0
+ev limit 5 1 1000 1 | 0 0 0 0 1 0
+ev cancel 2 1 1004 195 | 0 0 0 0 4 0
+ev limit 1 1 974 26 | 1 15 0 0 0 0
+ev limit 3 1 983 10 | 0 0 0 0 10 0
+ev limit 3 1 986 22 | 0 0 0 0 22 0
+ev limit 4 1 991 9 | 0 0 0 0 9 0
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev limit 1 1 995 24 | 1 15 0 0 0 0
+ev limit 5 0 997 14 | 0 0 2 14 0 13749
+ev limit 4 0 979 28 | 1 15 0 0 0 0
+ev withdraw 0 7421836 | 0 0 0 0 0 7421836
+ev deposit 4 52137213 | 0 0 0 0 0 18974551
+ev cancel 2 1 1000 222 | 0 0 0 0 21 0
+ev withdraw 5 1291216 | 0 0 0 0 0 1291216
+ev limit 1 1 991 24 | 1 15 0 0 0 0
+ev deposit 0 33369154 | 0 0 0 0 0 25947318
+ev limit 3 0 981 21 | 1 15 0 0 0 0
+ev limit 1 0 1001 28 | 1 15 0 0 0 0
+ev limit 5 0 982 22 | 1 15 0 0 0 0
+ev withdraw 3 18039802 | 0 0 0 0 0 18039802
+ev deposit 3 28088924 | 0 0 0 0 0 28088924
+ev limit 3 0 1005 18 | 0 0 2 18 0 17721
+ev limit 2 0 992 19 | 1 15 0 0 0 0
+ev limit 5 1 1008 12 | 0 0 0 0 12 0
+ev limit 5 1 1001 11 | 0 0 0 0 11 0
+ev cancel 4 1 1008 173 | 0 0 0 0 29 0
+ev limit 0 1 984 21 | 0 0 0 0 21 0
+ev limit 5 1 991 4 | 0 0 0 0 4 0
+ev limit 2 0 975 18 | 1 15 0 0 0 0
+ev cancel 3 1 996 174 | 0 0 0 0 11 0
+ev limit 0 1 1008 26 | 0 0 0 0 26 0
+ev limit 2 1 979 25 | 0 0 0 0 25 0
+ev cancel 5 1 1000 224 | 0 0 0 0 1 0
+ev limit 0 0 999 6 | 0 0 1 6 0 5874
+ev withdraw 3 11429187 | 0 0 0 0 0 11429187
+ev limit 3 1 978 10 | 0 0 0 0 10 0
+ev limit 2 0 977 20 | 1 15 0 0 0 0
+ev limit 2 0 995 271 | 1 15 0 0 0 0
+ev limit 3 1 972 30 | 0 0 0 0 30 0
+ev limit 1 0 973 26 | 1 15 0 0 0 0
+ev limit 1 1 972 15 | 1 15 0 0 0 0
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev limit 2 1 1006 29 | 0 0 0 0 29 0
+ev limit 1 1 989 198 | 1 15 0 0 0 0
+ev limit 3 0 983 12 | 0 0 1 12 0 11664
+ev limit 5 0 1005 9 | 1 15 0 0 0 0
+ev limit 3 1 980 4 | 0 0 0 0 4 0
+ev limit 0 1 977 3 | 0 0 0 0 3 0
+ev limit 3 0 985 19 | 0 0 2 19 0 18473
+ev cancel 0 1 984 250 | 0 0 0 0 21 0
+ev cancel 4 1 991 229 | 0 0 0 0 9 0
+ev limit 3 0 1007 26 | 1 15 0 0 0 0
+ev limit 5 1 1009 21 | 0 0 0 0 21 0
+ev cancel 2 1 1006 266 | 0 0 0 0 29 0
+ev limit 3 1 987 21 | 0 0 0 0 21 0
+ev limit 0 1 995 3 | 0 0 0 0 3 0
+ev cancel 0 1 980 270 | 1 10 0 0 0 0
+ev cancel 2 1 979 255 | 0 0 0 0 19 0
+ev limit 2 1 993 244 | 1 15 0 0 0 0
+ev limit 5 1 1001 20 | 0 0 0 0 20 0
+ev withdraw 1 1 | 1 15 0 0 0 0
+ev limit 3 0 993 10 | 0 0 2 10 0 9778
+ev cancel 1 1 1009 276 | 1 10 0 0 0 0
+ev limit 2 1 1004 13 | 0 0 0 0 13 0
+ev limit 4 0 986 19 | 1 15 0 0 0 0
+ev cancel 3 1 978 259 | 0 0 0 0 2 0
+ev limit 0 1 981 9 | 0 0 0 0 9 0
+ev limit 3 1 978 20 | 0 0 0 0 20 0
+ev limit 4 0 998 1 | 0 0 1 1 0 978
+ev limit 5 0 998 25 | 1 15 0 0 0 0
+ev limit 1 0 987 25 | 1 15 0 0 0 0
+ev limit 4 0 1008 28 | 1 15 0 0 0 0
+ev limit 1 1 977 6 | 1 15 0 0 0 0
+ev limit 0 1 992 18 | 0 0 0 0 18 0
+ev deposit 0 64668575 | 0 0 0 0 0 31299421
+ev limit 4 0 1003 24 | 1 15 0 0 0 0
+ev withdraw 3 7591771 | 0 0 0 0 0 7591771
+ev limit 5 1 977 2 | 0 0 0 0 2 0
+ev cancel 5 1 1008 247 | 0 0 0 0 12 0
+ev limit 2 0 987 12 | 1 15 0 0 0 0
+ev cancel 3 1 986 228 | 0 0 0 0 13 0
+ev limit 0 0 983 24 | 0 0 3 24 0 23476
+ev limit 1 0 976 20 | 1 15 0 0 0 0
+ev cancel 0 1 995 279 | 0 0 0 0 3 0
+ev limit 4 0 985 22 | 1 15 0 0 0 0
+ev withdraw 0 5998525 | 0 0 0 0 0 5998525
+ev deposit 1 5582247 | 0 0 0 0 0 5582247
+ev limit 5 0 1001 10 | 1 15 0 0 0 0
+ev limit 5 0 970 22 | 1 15 0 0 0 0
+ev cancel 0 1 981 290 | 0 0 0 0 9 0
+ev limit 3 1 978 16 | 0 0 0 0 16 0
+ev cancel 3 1 978 314 | 0 0 0 0 16 0
+ev cancel 5 1 1001 248 | 0 0 0 0 11 0
+ev limit 5 0 993 4 | 1 15 0 0 0 0
+ev cancel 5 1 1009 276 | 0 0 0 0 21 0
+ev deposit 3 57154165 | 0 0 0 0 0 29065241
+ev limit 0 1 981 17 | 0 0 0 0 17 0
+ev limit 2 0 985 7 | 0 0 2 7 0 6866
+ev cancel 1 1 1004 287 | 1 10 0 0 0 0
+ev limit 3 0 1007 119 | 1 15 0 0 0 0
+ev withdraw 1 1149416 | 0 0 0 0 0 1149416
+ev limit 4 1 1005 18 | 0 0 0 0 18 0
+ev limit 2 0 993 17 | 1 15 0 0 0 0
+ev cancel 0 1 1008 254 | 0 0 0 0 26 0
+ev limit 2 1 987 27 | 0 0 0 0 27 0
+ev deposit 0 98921746 | 0 0 0 0 0 34253171
+ev cancel 3 1 987 278 | 0 0 0 0 21 0
+ev cancel 4 1 1005 325 | 0 0 0 0 18 0
+ev limit 2 1 995 21 | 0 0 0 0 21 0
+ev limit 3 0 997 9 | 0 0 1 9 0 8829
+ev limit 5 1 993 28 | 0 0 0 0 28 0
+ev limit 1 1 976 23 | 0 0 0 0 23 0
+ev cancel 2 1 1004 287 | 0 0 0 0 13 0
+ev cancel 0 1 992 297 | 0 0 0 0 18 0
+ev limit 2 1 996 15 | 0 0 0 0 15 0
+ev deposit 3 87401315 | 0 0 0 0 0 30247150
+ev withdraw 5 77610 | 0 0 0 0 0 77610
+ev cancel 2 1 996 338 | 0 0 0 0 15 0
+ev limit 5 0 988 20 | 1 15 0 0 0 0
+ev limit 1 1 988 15 | 0 0 0 0 15 0
+ev cancel 2 1 987 328 | 0 0 0 0 27 0
+ev cancel 0 1 981 320 | 0 0 0 0 2 0
+ev cancel 5 1 1001 283 | 0 0 0 0 20 0
+ev limit 0 1 1008 5 | 0 0 0 0 5 0
+ev cancel 5 1 991 251 | 0 0 0 0 4 0
+ev withdraw 2 1140427 | 0 0 0 0 0 1140427
+ev withdraw 5 5978330 | 0 0 0 0 0 5978330
+ev limit 1 1 979 6 | 0 0 0 0 6 0
+ev cancel 1 1 976 335 | 0 0 0 0 23 0
+ev limit 3 0 971 11 | 0 0 0 0 11 0
+ev limit 2 1 1005 328 | 1 15 0 0 0 0
+ev limit 1 1 1005 3 | 0 0 0 0 3 0
+ev limit 5 1 983 10 | 0 0 0 0 10 0
+ev cancel 3 0 971 353 | 0 0 0 0 11 0
+ev limit 3 1 998 1 | 0 0 0 0 1 0
+ev limit 5 0 1004 29 | 1 15 0 0 0 0
+ev cancel 1 1 1005 355 | 0 0 0 0 3 0
+ev limit 4 1 973 6 | 0 0 0 0 6 0
+ev cancel 0 1 1008 347 | 0 0 0 0 5 0
+ev limit 0 1 978 23 | 0 0 0 0 23 0
+ev withdraw 1 2854831 | 0 0 0 0 0 2854831
+ev limit 1 1 981 23 | 1 15 0 0 0 0
+ev withdraw 4 18876551 | 0 0 0 0 0 18876551
+ev limit 5 0 979 6 | 1 15 0 0 0 0
+ev withdraw 5 134738 | 1 15 0 0 0 0
+ev limit 4 0 996 4 | 0 0 1 4 0 3892
+ev withdraw 0 1862353 | 0 0 0 0 0 1862353
+ev limit 2 1 997 10 | 0 0 0 0 10 0
+ev limit 3 1 995 5 | 0 0 0 0 5 0
+ev limit 2 1 997 1 | 0 0 0 0 1 0
+ev limit 2 1 992 352 | 1 15 0 0 0 0
+ev limit 2 1 1005 25 | 0 0 0 0 25 0
+ev limit 0 1 976 12 | 0 0 0 0 12 0
+ev limit 3 0 985 26 | 0 0 3 26 0 25394
+ev limit 3 0 979 364 | 1 15 0 0 0 0
+ev limit 4 0 984 11 | 1 15 0 0 0 0
+ev limit 3 1 1007 28 | 0 0 0 0 28 0
+ev withdraw 3 18944555 | 0 0 0 0 0 18944555
+ev limit 5 1 992 5 | 0 0 0 0 5 0
+ev cancel 3 1 1007 380 | 0 0 0 0 28 0
+ev limit 0 1 970 11 | 0 0 0 0 11 0
+ev cancel 0 1 970 384 | 0 0 0 0 11 0
+ev limit 4 1 1002 28 | 0 0 0 0 28 0
+ev cancel 5 1 983 356 | 0 0 0 0 10 0
+ev limit 5 0 997 152 | 1 15 0 0 0 0
+ev limit 3 0 1009 2 | 0 0 1 2 0 1956
+ev cancel 3 1 998 358 | 0 0 0 0 1 0
+ev limit 5 0 993 222 | 1 15 0 0 0 0
+ev cancel 3 1 1005 375 | 1 10 0 0 0 0
+ev limit 1 1 970 21 | 1 15 0 0 0 0
+ev withdraw 1 156290 | 1 15 0 0 0 0
+ev limit 3 0 978 94 | 1 15 0 0 0 0
+ev limit 5 1 985 23 | 0 0 0 0 23 0
+ev limit 0 1 998 1 | 0 0 0 0 1 0
+ev limit 3 0 993 7 | 0 0 1 7 0 6846
+ev limit 0 1 988 26 | 0 0 0 0 26 0
+ev limit 3 0 1000 16 | 1 15 0 0 0 0
+ev settle 198123457 | 0 0 0 0 14 196
+row 0 0 83513714 62356714 98921746 0 0 0 0 83513714
+row 1 0 1578000 60046247 5582247 0 0 0 0 1578000
+row 2 0 6157995 67104262 24146257 0 0 0 0 6157995
+row 3 0 53318014 65645513 87401315 0 0 0 0 53318014
+row 4 0 1910766 64595213 52137213 0 0 0 0 1910766
+row 5 0 19812340 51989494 27131494 0 0 0 0 19812340
+end 867af520d8ab238b68831bc53a5b02a98fbb51d15b8f1da7eaa7e0764f77d9d3

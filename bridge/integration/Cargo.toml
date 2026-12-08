@@ -1,0 +1,27 @@
+[package]
+name = "amoeba-bridge-integration"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "In-process (LiteSVM) tests of the amoeba_bridge and amoeba_carryover SBF programs (target/deploy, scripts/build-sbf.sh, scripts/build-carryover.sh)"
+
+[workspace]
+
+[dependencies]
+
+# The same versions as futures/integration (its Cargo.lock, copied here).
+[dev-dependencies]
+amoeba-bridge = { path = "../programs/bridge", features = ["no-entrypoint"] }
+amoeba-carryover = { path = "../programs/carryover", features = ["no-entrypoint"] }
+litesvm = "=0.7.1"
+bincode = "1"
+borsh = "0.10.4"
+solana-program = "=2.3.0"
+solana-sdk-ids = "2.2.1"
+solana-keypair = "2"
+solana-signer = "2"
+solana-transaction = "2"
+solana-transaction-error = "2"
+solana-account = "2"
+solana-system-interface = { version = "1.0.0", features = ["bincode"] }
+spl-token = { version = "=7.0.0", features = ["no-entrypoint"] }

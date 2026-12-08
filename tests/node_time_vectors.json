@@ -1,0 +1,326 @@
+{
+ "carry_verdicts": [
+  {
+   "carries_import": false,
+   "node_time": 15000,
+   "phase": 0,
+   "record_n": 0,
+   "rows": [
+    [
+     3,
+     0,
+     1000,
+     10000
+    ]
+   ],
+   "verdict": "OK"
+  },
+  {
+   "carries_import": false,
+   "node_time": 15001,
+   "phase": 0,
+   "record_n": 0,
+   "rows": [
+    [
+     3,
+     0,
+     1000,
+     10000
+    ]
+   ],
+   "verdict": "REFUSE_OVERDUE"
+  },
+  {
+   "carries_import": true,
+   "node_time": 15001,
+   "phase": 0,
+   "record_n": 0,
+   "rows": [
+    [
+     3,
+     0,
+     1000,
+     10000
+    ]
+   ],
+   "verdict": "OK"
+  },
+  {
+   "carries_import": false,
+   "node_time": 99999,
+   "phase": 1,
+   "record_n": 2,
+   "rows": [
+    [
+     3,
+     0,
+     1000,
+     10000
+    ]
+   ],
+   "verdict": "OK"
+  },
+  {
+   "carries_import": false,
+   "node_time": 25001,
+   "phase": 1,
+   "record_n": 2,
+   "rows": [
+    [
+     4,
+     2,
+     20000,
+     0
+    ]
+   ],
+   "verdict": "REFUSE_OVERDUE"
+  },
+  {
+   "carries_import": false,
+   "node_time": 25001,
+   "phase": 1,
+   "record_n": 3,
+   "rows": [
+    [
+     4,
+     2,
+     20000,
+     0
+    ]
+   ],
+   "verdict": "OK"
+  },
+  {
+   "carries_import": false,
+   "node_time": 25001,
+   "phase": 0,
+   "record_n": 2,
+   "rows": [
+    [
+     4,
+     2,
+     20000,
+     0
+    ]
+   ],
+   "verdict": "OK"
+  },
+  {
+   "carries_import": false,
+   "node_time": 25001,
+   "phase": 2,
+   "record_n": 2,
+   "rows": [
+    [
+     4,
+     2,
+     20000,
+     0
+    ]
+   ],
+   "verdict": "OK"
+  }
+ ],
+ "inputs": {
+  "events": "2222222222222222222222222222222222222222222222222222222222222222",
+  "genesis": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+  "market": 7,
+  "parent": "1111111111111111111111111111111111111111111111111111111111111111",
+  "position": 41,
+  "state": "3333333333333333333333333333333333333333333333333333333333333333",
+  "view": 3
+ },
+ "node_ids": [
+  {
+   "id": "c9ba4b855649f3d2a0290b5a3c98764f8c66cddfe77650433257f0b4fdb0c91a",
+   "slots": null,
+   "sunset": 0,
+   "time": 0
+  },
+  {
+   "id": "24938eacc82c4b199bd1238b7bbfae82171792882cedaa88a7ae2df145dff5e7",
+   "slots": null,
+   "sunset": 1,
+   "time": 0
+  },
+  {
+   "id": "827cb78ba111933df23ef15b11bd31ce01a8c36d25a00717fe14673396649358",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 0,
+   "time": 0
+  },
+  {
+   "id": "91918f915b12eafb3596cef512453d6245c5f7e61c2c561b32f3e0c1ef74358d",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 1,
+   "time": 0
+  },
+  {
+   "id": "835e820fd474d0bcf68a94070fa7816f093ded26bf408ecd97f1dd9f24711f7e",
+   "slots": null,
+   "sunset": 0,
+   "time": 1
+  },
+  {
+   "id": "ef6079843cb255c3a49536d5054b8ea9344ec2b1196aad13a5a639f4a26baa2b",
+   "slots": null,
+   "sunset": 1,
+   "time": 1
+  },
+  {
+   "id": "155932a9b23b546e55eec5c4fbfadb6abb02227559a530558901c006a1327e33",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 0,
+   "time": 1
+  },
+  {
+   "id": "963fa3c2e4af0b97eb73888515694912c6e2f7cb5304afcf3b5923a2dec00502",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 1,
+   "time": 1
+  },
+  {
+   "id": "d1bdffd219ab9efffee2acf938ab38e2a3e1185144ab15bd12395f349b02233d",
+   "slots": null,
+   "sunset": 0,
+   "time": 1763400000000
+  },
+  {
+   "id": "b44a025620a00db4b0838310a32bd4ae4d04964dfc17a9ab4cab2a31113a67cb",
+   "slots": null,
+   "sunset": 1,
+   "time": 1763400000000
+  },
+  {
+   "id": "42df255966df698e53b05350ea91240ac869446ccb95859b941120d56f2ea5e0",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 0,
+   "time": 1763400000000
+  },
+  {
+   "id": "fc516c686b1fd585aa7dc079c476fc47ff76f9b2b2e623752de46975a5ee28b7",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 1,
+   "time": 1763400000000
+  },
+  {
+   "id": "c95abd4953e44428f5ac7c593b6ad121e3a1158177c48ffd9518a722ee50a87c",
+   "slots": null,
+   "sunset": 0,
+   "time": 18446744073709551615
+  },
+  {
+   "id": "cc144a40337f06a1641329aaaf00bc173f85c842c1cbb1ac0243a4292f781c31",
+   "slots": null,
+   "sunset": 1,
+   "time": 18446744073709551615
+  },
+  {
+   "id": "df453df299c4a23cc4174db14c16b61ad354c1c531c8b7ea1e9672e97203fd44",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 0,
+   "time": 18446744073709551615
+  },
+  {
+   "id": "19dbbe353e62c843e193c1200dbc913da83e48e2e60e84a6c1c4dcaf06d39d94",
+   "slots": "4444444444444444444444444444444444444444444444444444444444444444",
+   "sunset": 1,
+   "time": 18446744073709551615
+  }
+ ],
+ "params": {
+  "carry_allowance_ms": 5000,
+  "tolerance_ms": 500,
+  "transit_ms": 1000
+ },
+ "time_verdicts": [
+  {
+   "arrival_ms": 1000,
+   "fresh": true,
+   "now_ms": 1000,
+   "parent_t": 1000,
+   "t": 1000,
+   "verdict": "OK"
+  },
+  {
+   "arrival_ms": 1000,
+   "fresh": true,
+   "now_ms": 1000,
+   "parent_t": 1000,
+   "t": 999,
+   "verdict": "REFUSE_BELOW_PARENT"
+  },
+  {
+   "arrival_ms": 1000000000,
+   "fresh": false,
+   "now_ms": 0,
+   "parent_t": 1000,
+   "t": 999,
+   "verdict": "REFUSE_BELOW_PARENT"
+  },
+  {
+   "arrival_ms": 1000,
+   "fresh": false,
+   "now_ms": 1000,
+   "parent_t": 900,
+   "t": 1000,
+   "verdict": "NO_CLOCK"
+  },
+  {
+   "arrival_ms": 99999,
+   "fresh": false,
+   "now_ms": 0,
+   "parent_t": 900,
+   "t": 1000,
+   "verdict": "NO_CLOCK"
+  },
+  {
+   "arrival_ms": 2500,
+   "fresh": true,
+   "now_ms": 1000,
+   "parent_t": 900,
+   "t": 1000,
+   "verdict": "OK"
+  },
+  {
+   "arrival_ms": 2501,
+   "fresh": true,
+   "now_ms": 1000,
+   "parent_t": 900,
+   "t": 1000,
+   "verdict": "REFUSE_LATE"
+  },
+  {
+   "arrival_ms": 2501,
+   "fresh": true,
+   "now_ms": 0,
+   "parent_t": 900,
+   "t": 1000,
+   "verdict": "REFUSE_LATE"
+  },
+  {
+   "arrival_ms": 1000,
+   "fresh": true,
+   "now_ms": 1000,
+   "parent_t": 900,
+   "t": 1500,
+   "verdict": "OK"
+  },
+  {
+   "arrival_ms": 1000,
+   "fresh": true,
+   "now_ms": 1000,
+   "parent_t": 900,
+   "t": 1501,
+   "verdict": "HOLD_EARLY"
+  },
+  {
+   "arrival_ms": 1000,
+   "fresh": true,
+   "now_ms": 1001,
+   "parent_t": 900,
+   "t": 1501,
+   "verdict": "OK"
+  }
+ ]
+}

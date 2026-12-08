@@ -1,0 +1,51 @@
+"""Deliberately broken rules. Each entry names, BEFORE it is run, the property
+that must catch it. `explore.hunt` searches seeds until a violation appears,
+and the runner fails if the property that fired differs from the prediction or
+if nothing fires."""
+from .model import Config
+
+BYZ_ALL = {"vote_any", "equiv_prop", "stale"}
+
+VARIANTS = [
+    dict(name="lock_lower",
+         what="the safe-node rule accepts a justify one view below the lock, and the lock may move down",
+         predicted="P1 safety",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, variants={"lock_lower"}, byz={0: BYZ_ALL}),
+         scenario="byz stale fork lock_lower"),
+    dict(name="two_chain",
+         what="commit z when y is its direct child (two consecutive certificates instead of three)",
+         predicted="P1 safety",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, variants={"two_chain"}, byz={0: BYZ_ALL}),
+         scenario="byz stale fork two_chain"),
+    dict(name="send_before_ack",
+         what="a vote (and every other gated output) is sent when its record is staged, before the acknowledgement",
+         predicted="P4 ack-gate",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, variants={"send_before_ack"})),
+    dict(name="delay_handoff",
+         what="the leader may keep its term past the tenure (its next node keeps the term)",
+         predicted="P7 tenure",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, tenure=3, variants={"delay_handoff"})),
+    dict(name="heads_quorum",
+         what="a quorum is counted by heads (more than 2N/3 signers) instead of weight",
+         predicted="P9 quorum",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, weights=[1, 1, 1, 1, 1, 1, 6],
+                            variants={"heads_quorum"}, byz={0: BYZ_ALL, 1: BYZ_ALL, 2: BYZ_ALL})),
+    dict(name="shared_ack",
+         what="the shared flush acknowledges no market while any market's acknowledgements are withheld",
+         predicted="L3 isolation",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, markets=2, variants={"shared_ack"}),
+         isolated=((0, 1),)),
+    dict(name="no_wm",
+         what="the leader keeps executing past Wm",
+         predicted="P6 wm",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, variants={"no_wm"}), nreq=20),
+    dict(name="no_decision",
+         what="a quiet market's leader never broadcasts the decision",
+         predicted="L1 progress",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, variants={"no_decision"}),
+         scenario="quiet, no decision broadcast"),
+    dict(name="ckpt_volatile",
+         what="the checkpoint signer reads the in-memory committed node, before its record is durable",
+         predicted="P11 ckpt-durable",
+         cfg=lambda: Config(pacemaker="fixed", pm_clamp=True, variants={"ckpt_volatile"})),
+]

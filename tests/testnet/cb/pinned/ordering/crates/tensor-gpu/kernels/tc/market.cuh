@@ -1,0 +1,257 @@
+// Part of tc.cuh, included only from there (inside namespace tc).
+// The market: init, touched accounts, best prices and order links, the market's state and the collateral.
+
+TC_FN void market_init(MarketState* m, uint32_t market) {
+  // "amoeba/tensor/v0/market-stream" padded with NULs to 32 bytes.
+  const char domain[32] = "amoeba/tensor/v0/market-stream";
+  Sha256 h;
+  sha_init(&h);
+  sha_update(&h, domain, 32);
+  sha_update(&h, &market, 4);
+  sha_final(&h, m->digest);
+  m->executed = 0;
+  m->market = market;
+  m->live = 0;
+  m->best_bid = NIL;
+  m->best_ask = NIL;
+  m->pad = 0;
+  for (uint32_t s = 0; s < 2; s++) {
+    for (uint32_t p = 0; p < TICKS; p++) {
+      m->levels[s][p].head = NIL;
+      m->levels[s][p].tail = NIL;
+    }
+  }
+  for (uint32_t i = 0; i < ORDERS; i++) {
+    Order* o = &m->orders[i];
+    o->position = 0;
+    o->account = 0;
+    o->remaining = 0;
+    o->prev = NIL;
+    o->next = i + 1 < ORDERS ? i + 1 : NIL;
+  }
+  m->free_head = 0;
+  for (uint32_t i = 0; i < ACCOUNTS; i++) {
+#if TC_COLLATERAL
+    m->accounts[i] = {};
+    m->agg[i] = {};
+#else
+    m->accounts[i].net_lots = 0;
+    m->accounts[i].cash_ticks = 0;
+#endif
+    m->preflight.projected[i] = {};
+    m->preflight.touched[i] = m->preflight.marked[i] = 0;
+  }
+#if TC_COLLATERAL
+  m->total_collateral = 0;
+  m->test_faucet = 0;
+  m->co_pad = 0;
+#endif
+}
+
+TC_FN void wrote_account(Touched* t, uint32_t account) {
+  if (t) t->accounts[account / 64] |= uint64_t(1) << (account % 64);
+}
+TC_FN void wrote_level(Touched* t, uint32_t side, uint32_t price) {
+  if (t) t->levels[side][price / 64] |= uint64_t(1) << (price % 64);
+}
+
+TC_FN void refresh_best(MarketState* m, uint32_t side) {
+  if (side == BID) {
+    uint32_t p = m->best_bid;
+    while (p != NIL && m->levels[BID][p].head == NIL) p = p == 0 ? NIL : p - 1;
+    m->best_bid = p;
+  } else {
+    uint32_t p = m->best_ask;
+    while (p != NIL && m->levels[ASK][p].head == NIL) p = p + 1 == TICKS ? NIL : p + 1;
+    m->best_ask = p;
+  }
+}
+
+TC_FN void unlink_order(MarketState* m, uint32_t side, uint32_t price, uint32_t slot) {
+  Level* lv = &m->levels[side][price];
+  Order* o = &m->orders[slot];
+  if (o->prev != NIL) m->orders[o->prev].next = o->next; else lv->head = o->next;
+  if (o->next != NIL) m->orders[o->next].prev = o->prev; else lv->tail = o->prev;
+  o->next = m->free_head;
+  m->free_head = slot;
+  m->live--;
+  if (lv->head == NIL) refresh_best(m, side);
+}
+
+TC_FN bool checked_add(int64_t a, int64_t b, int64_t& result) {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+  result = a + b;
+  return true;
+}
+
+#if !TC_COLLATERAL
+// (With collateral the overflow preflight is co_admits below, spec section 10.2.)
+TC_FN bool project_balance(MarketState* m, uint32_t account, int64_t lots,
+                           int64_t cash, uint32_t& touched) {
+  auto& p = m->preflight;
+  if (!p.marked[account]) {
+    p.marked[account] = 1;
+    p.touched[touched++] = account;
+    p.projected[account] = m->accounts[account];
+  }
+  auto& b = p.projected[account];
+  int64_t next_lots, next_cash;
+  if (!checked_add(b.net_lots, lots, next_lots) ||
+      !checked_add(b.cash_ticks, cash, next_cash)) return false;
+  b = {next_lots, next_cash};
+  return true;
+}
+
+// Read the exact price/FIFO walk before modifying it. One GPU thread owns this
+// market throughout preflight and execution. An unrepresentable later fill
+// rejects the whole event, including earlier fills and its resting remainder.
+// The current u32 quantity and price domain bound per-event deltas below i64.
+static_assert(uint64_t(UINT32_MAX) * (TICKS - 1) <= INT64_MAX, "widen preflight deltas");
+TC_FN bool preflight_limit(MarketState* m, const TxVector* tx) {
+  uint32_t opp = tx->side ^ 1, remaining = tx->qty, touched = 0;
+  uint32_t price = opp == ASK ? m->best_ask : m->best_bid;
+  bool good = true;
+  while (remaining && price != NIL && (tx->side == BID ? price <= tx->price : price >= tx->price)) {
+    for (uint32_t slot = m->levels[opp][price].head; slot != NIL && remaining;
+         slot = m->orders[slot].next) {
+      const auto& order = m->orders[slot];
+      uint32_t take = remaining < order.remaining ? remaining : order.remaining;
+      // Existing self-trades have zero net balance effect. Do not manufacture
+      // an overflowing intermediate by debiting and crediting the same object.
+      if (order.account != tx->account) {
+        int64_t lots = tx->side == BID ? int64_t(take) : -int64_t(take);
+        int64_t cash = lots * int64_t(price);
+        if (!project_balance(m, tx->account, lots, -cash, touched) ||
+            !project_balance(m, order.account, -lots, cash, touched)) {
+          good = false;
+          break;
+        }
+      }
+      remaining -= take;
+    }
+    if (!good) break;
+    price = opp == ASK ? (price + 1 == TICKS ? NIL : price + 1) : (price == 0 ? NIL : price - 1);
+  }
+  for (uint32_t i = 0; i < touched; ++i) m->preflight.marked[m->preflight.touched[i]] = 0;
+  return good;
+}
+
+#endif
+#if TC_COLLATERAL
+// ---- Collateral ----------------------
+// free = collateral - k * (lock + reserve), exact in 128 bits (spec section 2):
+// lock = T * max(0, -n); reserve = max(0, -bid_gain, -ask_gain).
+TC_FN __int128 co_free(int64_t net_lots, int64_t collateral, const CoAgg& g) {
+  __int128 n = net_lots;
+  __int128 shortl = n < 0 ? -n : 0, longl = n > 0 ? n : 0;
+  __int128 b = (__int128)g.bid_lots < shortl ? (__int128)g.bid_lots : shortl;
+  __int128 bid_gain = CO_TOP * b - g.bid_cost;
+#ifdef TC_BREAK_CO_NET_SIDES
+  bid_gain += g.ask_cost;  // Broken build: the asks' proceeds offset the bids' cost (rulebook NetBothSides).
+#endif
+  __int128 over = (__int128)g.ask_lots - longl;
+  __int128 ask_gain = (__int128)g.ask_cost - CO_TOP * (over > 0 ? over : 0);
+  __int128 reserve = 0;
+  if (-bid_gain > reserve) reserve = -bid_gain;
+  if (-ask_gain > reserve) reserve = -ask_gain;
+  return (__int128)collateral - (__int128)CO_K * (CO_TOP * shortl + reserve);
+}
+TC_FN __int128 co_free_of(const MarketState* m, uint32_t account) {
+  return co_free(m->accounts[account].net_lots, m->accounts[account].collateral, m->agg[account]);
+}
+// A resting order's lots join (lots > 0) or leave (lots < 0) its owner's sums.
+TC_FN void co_agg_add(CoAgg& g, uint32_t side, int64_t lots, int64_t price) {
+  if (side == BID) { g.bid_lots += lots; g.bid_cost += lots * price; }
+  else { g.ask_lots += lots; g.ask_cost += lots * price; }
+}
+// The taker's after-state, read-only (spec section 3.3): what the walk would
+// fill (self-trades included) and whether the remainder could rest
+// (`capacity`: live orders at most; ORDERS on the chain). OK, COLLATERAL_SHORT,
+// or ARITHMETIC_OVERFLOW for an after-state outside i64 (a defence: spec 6.2).
+// Makers need no check (spec 3.1). Same walk as preflight_limit.
+TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capacity) {
+  uint32_t opp = tx->side ^ 1, remaining = tx->qty, freed = 0;
+  uint32_t price = opp == ASK ? m->best_ask : m->best_bid;
+  __int128 dl = 0, dc = 0;
+  int64_t self_lots = 0, self_cost = 0;
+  while (remaining && price != NIL && (tx->side == BID ? price <= tx->price : price >= tx->price)) {
+    for (uint32_t slot = m->levels[opp][price].head; slot != NIL && remaining; slot = m->orders[slot].next) {
+      const Order& o = m->orders[slot];
+      uint32_t take = remaining < o.remaining ? remaining : o.remaining;
+      if (o.account == tx->account) {
+        self_lots += take;
+        self_cost += (int64_t)take * price;
+      } else {
+        __int128 lots = tx->side == BID ? (__int128)take : -(__int128)take;
+        dl += lots;
+        dc -= lots * price * CO_K;
+      }
+      if (take == o.remaining) freed++;
+      remaining -= take;
+    }
+    price = opp == ASK ? (price + 1 == TICKS ? NIL : price + 1) : (price == 0 ? NIL : price - 1);
+  }
+  CoAgg g = m->agg[tx->account];
+  if (opp == BID) { g.bid_lots -= self_lots; g.bid_cost -= self_cost; }
+  else { g.ask_lots -= self_lots; g.ask_cost -= self_cost; }
+  if (remaining && m->live - freed < capacity) co_agg_add(g, tx->side, remaining, tx->price);
+  const Balance& a = m->accounts[tx->account];
+  __int128 n = (__int128)a.net_lots + dl, c = (__int128)a.collateral + dc;
+  if (n > INT64_MAX || n < INT64_MIN || c > INT64_MAX || c < INT64_MIN) return ARITHMETIC_OVERFLOW;
+#ifdef TC_BREAK_CO_CHECK_MAKER
+  // Broken build: the check applied to the first maker the order meets, not the taker.
+  {
+    uint32_t first = opp == ASK ? m->best_ask : m->best_bid;
+    if (first != NIL && (tx->side == BID ? first <= tx->price : first >= tx->price)) {
+      uint32_t mk = m->orders[m->levels[opp][first].head].account;
+      return co_free_of(m, mk) >= 0 ? OK : COLLATERAL_SHORT;
+    }
+    return OK;
+  }
+#endif
+  return co_free(int64_t(n), int64_t(c), g) >= 0 ? OK : COLLATERAL_SHORT;
+}
+// The sums recomputed from the book (recovery and checks: a state that came
+// from anywhere but the market's own rules). One thread.
+TC_FN void co_rebuild(MarketState* m) {
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) m->agg[a] = {};
+  for (uint32_t side = 0; side < 2; ++side)
+    for (uint32_t p = 0; p < TICKS; ++p) {
+      uint32_t steps = 0;
+      for (uint32_t at = m->levels[side][p].head; at != NIL && steps < ORDERS; at = m->orders[at].next, ++steps) {
+        const Order& o = m->orders[at];
+        if (o.account < ACCOUNTS) co_agg_add(m->agg[o.account], side, o.remaining, p);
+      }
+    }
+}
+// Whether the kept sums equal a recomputation from the book. One thread.
+// `scratch`: ACCOUNTS entries of GPU memory (not the stack: the compiler hazard).
+// The kept sums are copied there, every resting order is taken out of its
+// owner's, and every account must end at zero.
+TC_FN bool co_sums_match(const MarketState* m, CoAgg* scratch) {
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) scratch[a] = m->agg[a];
+  for (uint32_t side = 0; side < 2; ++side)
+    for (uint32_t p = 0; p < TICKS; ++p) {
+      uint32_t steps = 0;
+      for (uint32_t at = m->levels[side][p].head; at != NIL && steps < ORDERS; at = m->orders[at].next, ++steps) {
+        const Order& o = m->orders[at];
+        if (o.account >= ACCOUNTS) return false;
+        co_agg_add(scratch[o.account], side, -(int64_t)o.remaining, p);
+      }
+    }
+  for (uint32_t a = 0; a < ACCOUNTS; ++a)
+    if (scratch[a].bid_lots || scratch[a].bid_cost || scratch[a].ask_lots || scratch[a].ask_cost) return false;
+  return true;
+}
+// Every state the chain keeps satisfies: for every account, free >= 0 (I1),
+// collateral >= 0, and the rows' collateral sums to total_collateral (I2).
+TC_FN bool co_invariants(const MarketState* m) {
+  __int128 total = 0;
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) {
+    if (m->accounts[a].collateral < 0 || co_free_of(m, a) < 0) return false;
+    total += m->accounts[a].collateral;
+  }
+  return total == (__int128)m->total_collateral;
+}
+#endif
+

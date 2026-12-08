@@ -1,0 +1,27 @@
+# The CPU reference model of the staking list and the oracle list
+# (../release/docs/oracle.md). It is its own workspace:
+# it takes the oracle's shared arithmetic from oracle/crates/heads, and the
+# rest of tensor/ depends on nothing outside tensor/.
+[workspace]
+
+[package]
+name = "tensor-model"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "CPU reference model of the Amoeba L1's staking list and oracle list: a statement of the rules to check an implementation against, not an execution path"
+
+[dependencies]
+ameba-oracle-heads = { path = "../heads" }
+blake3 = "1.8"
+ed25519-dalek = "2.2"
+borsh = "0.10.4"
+sha2 = "0.10"
+# Users' calls as JSON (src/user_json.rs): the gateway's encoder and the services' status.
+serde_json = "1"
+
+# The note signature checks (pipe.rs) in test builds: optimised, or the tests take minutes.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3

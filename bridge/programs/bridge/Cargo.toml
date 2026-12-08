@@ -1,0 +1,24 @@
+[package]
+name = "amoeba-bridge"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Amoeba bridge: Solana custody of USDC and AMBA that backs the Amoeba L1 1:1 (deposits counted per L1 account, releases signed by the L1's attesters)"
+
+[lib]
+name = "amoeba_bridge"
+crate-type = ["cdylib", "lib"]
+
+[features]
+no-entrypoint = []
+
+[dependencies]
+borsh.workspace = true
+solana-program.workspace = true
+solana-system-interface.workspace = true
+spl-token.workspace = true
+solana-sdk-ids.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,135 @@
+{
+ "property": "P7 tenure",
+ "detail": "v0 voted b7365e93 (term 0) whose parent 75a449c5 exhausted the tenure (pos 3, start 0, tenure 3)",
+ "config": {
+  "weights": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "byz": {},
+  "markets": 1,
+  "H": 2,
+  "Wm": 8,
+  "tenure": 3,
+  "schedule": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "pacemaker": "fixed",
+  "variants": [
+   "delay_handoff"
+  ],
+  "pm_clamp": true,
+  "sunset_rid": null,
+  "sunset_rule": "literal",
+  "halt_rule": "literal",
+  "readings": [
+   "qc_commit"
+  ],
+  "request_timer": false,
+  "starve_k": 3
+ },
+ "trace": [
+  [
+   "q",
+   "r0",
+   0
+  ],
+  [
+   "d",
+   "REQ:c>0:m0:r0"
+  ],
+  [
+   "q",
+   "r1",
+   0
+  ],
+  [
+   "d",
+   "REQ:c>0:m0:r1"
+  ],
+  [
+   "f",
+   0
+  ],
+  [
+   "d",
+   "VOTE:0>0:m0:1:11c4bc2c:0:fast"
+  ],
+  [
+   "d",
+   "PROP:0>1:m0:1:11c4bc2c"
+  ],
+  [
+   "d",
+   "PROP:0>2:m0:1:11c4bc2c"
+  ],
+  [
+   "f",
+   2
+  ],
+  [
+   "q",
+   "r2",
+   0
+  ],
+  [
+   "d",
+   "VOTE:2>0:m0:1:11c4bc2c:2:fast"
+  ],
+  [
+   "d",
+   "REQ:c>0:m0:r2"
+  ],
+  [
+   "f",
+   1
+  ],
+  [
+   "d",
+   "VOTE:1>0:m0:1:11c4bc2c:1:fast"
+  ],
+  [
+   "f",
+   0
+  ],
+  [
+   "d",
+   "PROP:0>3:m0:2:75a449c5"
+  ],
+  [
+   "d",
+   "PROP:0>2:m0:2:75a449c5"
+  ],
+  [
+   "f",
+   2
+  ],
+  [
+   "d",
+   "VOTE:0>0:m0:2:75a449c5:0:fast"
+  ],
+  [
+   "d",
+   "VOTE:2>0:m0:2:75a449c5:2:fast"
+  ],
+  [
+   "f",
+   3
+  ],
+  [
+   "d",
+   "VOTE:3>0:m0:2:75a449c5:3:fast"
+  ],
+  [
+   "f",
+   0
+  ]
+ ],
+ "predicted": "P7 tenure",
+ "isolated": []
+}
