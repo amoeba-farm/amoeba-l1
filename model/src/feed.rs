@@ -121,11 +121,27 @@ pub enum Scenario {
 }
 
 /// The sources a scenario posts: [`HEADS`], or one (the reporter's) when live.
+/// With a board definition ([`Config::board`]), its sources: [`heads_for`].
 pub fn heads_of(scenario: Scenario) -> u32 {
     if scenario == Scenario::Live {
         1
     } else {
         HEADS
+    }
+}
+
+/// The sources a configuration posts: its board definition's, else [`heads_of`].
+pub fn heads_for(cfg: &Config) -> u32 {
+    cfg.board
+        .as_ref()
+        .map_or(heads_of(cfg.scenario), |b| b.sources.len() as u32)
+}
+
+/// Source `h`'s spec under a configuration: its board definition's, else the scenario's.
+fn spec_in(cfg: &Config, h: u32) -> [u8; 32] {
+    match &cfg.board {
+        Some(b) => b.sources[h as usize].spec_hash(),
+        None => spec_for(cfg.scenario, &cfg.product, h),
     }
 }
 
@@ -202,6 +218,9 @@ pub struct Config {
     /// TEST ONLY (stand-in runs of users' calls, `crate::user`): market-chain accounts 1..=N with this much oracle
     /// cash and this much AMBA in the genesis, (N, cash, amba). None in production: users fund their own.
     pub test_users: Option<(u32, u64, u64)>,
+    /// LIVE: the board as a definition (`crate::board`, `tensor/model/boards/`): its items, components, parameters
+    /// and sources instead of the one-item, one-source live board. Its product is [`Config::product`].
+    pub board: Option<crate::board::BoardDef>,
 }
 
 impl Config {
@@ -224,6 +243,7 @@ impl Config {
             start_level: 500_000,
             base: BASE,
             test_users: None,
+            board: None,
         }
     }
 
@@ -361,7 +381,7 @@ pub fn genesis(cfg: &Config) -> Genesis {
         balances.push((account(&format!("validator-{i}")), 2_000_000));
         balances.push((account(&format!("delegator-{i}")), 2_000_000));
     }
-    let heads = heads_of(cfg.scenario);
+    let heads = heads_for(cfg);
     for h in 0..heads {
         balances.push((account(&format!("proposer-{h}")), 10_000));
     }
@@ -379,16 +399,20 @@ pub fn genesis(cfg: &Config) -> Genesis {
         }
         MarketTerms::Given(lo, vpt, k) => (lo, vpt, k),
     };
-    let mut cash = vec![
-        (account("fetcher"), 1_000_000),
-        (account("challenger"), 1_000_000),
-    ];
-    for h in 0..heads {
-        let p = match cfg.profile {
-            Profile::Equal => account(&format!("proposer-{h}")),
-            Profile::Reference { .. } => reference::user(999 - h as usize),
-        };
-        cash.push((p, 1_000_000));
+    // A board definition makes up no money: a locked board's house claims carry no bond (`claimBond` 0) and an open
+    // board has no house sources at all; USDC reaches the oracle list only through OP_ORACLE_IN. The built-in boards
+    // (tests, the fake feed) keep their genesis cash for the house's bonds and the rogue print's challenge.
+    let mut cash = vec![];
+    if cfg.board.is_none() {
+        cash.push((account("fetcher"), 1_000_000));
+        cash.push((account("challenger"), 1_000_000));
+        for h in 0..heads {
+            let p = match cfg.profile {
+                Profile::Equal => account(&format!("proposer-{h}")),
+                Profile::Reference { .. } => reference::user(999 - h as usize),
+            };
+            cash.push((p, 1_000_000));
+        }
     }
     if let Some((n, user_cash, user_amba)) = cfg.test_users {
         for a in 1..=n {
@@ -397,6 +421,60 @@ pub fn genesis(cfg: &Config) -> Genesis {
             balances.push((id, user_amba));
         }
     }
+    let setup = if let Some(b) = &cfg.board {
+        assert_eq!(
+            b.product_id(),
+            product,
+            "the board definition is for the configuration's product"
+        );
+        // A quarter's board is its quarter's contract: it may start ahead of the quarter (heads, sources and claims
+        // open from the listing, while trading waits for the quarter to start: source submission and calls for heads
+        // run early), and its period, the quarter's, is opened at the genesis (the calendar opens no earlier one on it).
+        assert!(
+            cfg.t0 < b.expiry() && expiry == b.expiry(),
+            "the {} board runs until its expiry {}",
+            b.quarter_name(),
+            b.expiry()
+        );
+        let mut calls = b.setup();
+        calls.push(Call::CreateQuarterPeriod {
+            product,
+            planned_listing_ts: cfg.t0,
+            expiry_ts: b.expiry(),
+        });
+        calls
+    } else {
+        default_setup(cfg, product, heads)
+    };
+    Genesis {
+        time: cfg.t0,
+        balances,
+        validators,
+        cash,
+        stakers: StakersParams {
+            vote: VoteParams::TEST,
+            vote_secs: 3_600,
+            boards: vec![AutoBoard {
+                product,
+                base: cfg.base,
+                target: 1,
+            }],
+        },
+        setup,
+        markets: vec![Market {
+            market: cfg.market,
+            product,
+            expiry,
+            lo_value,
+            value_per_tick,
+            k,
+        }],
+        lock,
+    }
+}
+
+/// The one-item board of the scenarios without a definition.
+fn default_setup(cfg: &Config, product: [u8; 32], heads: u32) -> Vec<Call> {
     let mut setup = vec![Call::InitBoard {
         product,
         params: params(cfg.scenario),
@@ -427,31 +505,7 @@ pub fn genesis(cfg: &Config) -> Genesis {
             bytes: spec_bytes_for(cfg.scenario, &product, h),
         });
     }
-    Genesis {
-        time: cfg.t0,
-        balances,
-        validators,
-        cash,
-        stakers: StakersParams {
-            vote: VoteParams::TEST,
-            vote_secs: 3_600,
-            boards: vec![AutoBoard {
-                product,
-                base: cfg.base,
-                target: 1,
-            }],
-        },
-        setup,
-        markets: vec![Market {
-            market: cfg.market,
-            product,
-            expiry,
-            lo_value,
-            value_per_tick,
-            k,
-        }],
-        lock,
-    }
+    setup
 }
 
 /// The test network's log.
@@ -559,7 +613,11 @@ pub fn test_log(cfg: &Config) -> Res<Log> {
     };
 
     // ---- the sources: staked, pointed, posted.
-    let heads = heads_of(cfg.scenario);
+    let heads = heads_for(cfg);
+    assert!(
+        cfg.board.is_none() || cfg.scenario == Scenario::Live,
+        "a board definition is live: its values come from the reporter"
+    );
     let mut events = vec![];
     for h in 0..heads {
         let p = proposer(h);
@@ -570,25 +628,33 @@ pub fn test_log(cfg: &Config) -> Res<Log> {
                 target: Target::Source(Source {
                     product,
                     head: h,
-                    spec: spec_for(cfg.scenario, &product, h),
+                    spec: spec_in(cfg, h),
                 }),
                 amount: 1_000,
             },
         ));
     }
-    s.stake(events)?;
-    let posts = (0..heads)
+    // An open quarter's board has no house sources: nothing to stake or post (the users' heads come later).
+    if !events.is_empty() {
+        s.stake(events)?;
+    }
+    let posts: Vec<_> = (0..heads)
         .map(|h| {
             (
                 vec![proposer(h)],
                 Call::PostHead {
                     product,
                     expected_head: h,
-                    component: h as u8,
+                    component: cfg
+                        .board
+                        .as_ref()
+                        .map_or(h as u8, |b| b.sources[h as usize].component()),
                     access_class: 0,
                     amount: 1_000,
-                    spec: spec_for(cfg.scenario, &product, h),
-                    name: if cfg.scenario == Scenario::Live {
+                    spec: spec_in(cfg, h),
+                    name: if let Some(b) = &cfg.board {
+                        b.sources[h as usize].name.clone()
+                    } else if cfg.scenario == Scenario::Live {
                         format!("{} index feed {h}", ticker(&product))
                     } else {
                         format!("{} test source {h}", ticker(&product))
@@ -597,7 +663,9 @@ pub fn test_log(cfg: &Config) -> Res<Log> {
             )
         })
         .collect();
-    s.oracle(60, posts)?;
+    if !posts.is_empty() {
+        s.oracle(60, posts)?;
+    }
     if cfg.scenario == Scenario::Live {
         // The values come live (the reporter, through the leader's inbox); so does the time (its pokes).
         return Ok(s.log);

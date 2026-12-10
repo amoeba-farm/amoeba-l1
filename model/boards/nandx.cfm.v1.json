@@ -1,0 +1,767 @@
+{
+  "schema": "amoeba.l1.board.v1",
+  "product": "NANDX",
+  "quarter": "2026-Q4",
+  "locked": true,
+  "title": "NANDX 2026-Q4 on CFM (MemoryMarket) Latest prints, as the Solana markets ran",
+  "provenance": {
+    "generator": "tensor/model/boards/from_cfm_registry.py",
+    "registry": "oracle/governance/cfm_parent_proxy_registry.v1.json",
+    "registrySha256": "a9ccce1a990fc93024a9ed989dec9638614928dea716add5df3bcbc31964ac4a",
+    "solanaLaunch": "ship/releases/2026-10-16-futures-product/cfm-prints-evidence.json"
+  },
+  "params": {
+    "note": "Solana mainnet Heads parameters (futures/ops/fixtures/heads-mainnet-params.proposed.json) in base units (USDC 6 decimals), except claimBond 0 (a locked board: the house's bootstrap claims carry no bond), minLiveSources 1 (one CFM source per row at the start; raise it as users add sources) and the AMBA amounts (floorPost, floorActivate, minSettleWeight), which stay at the L1 staking list's test scale until real AMBA reaches it (the owner's decision).",
+    "slashRateBps": 1000,
+    "maxStrikes": 2,
+    "proposerSlashBps": 10000,
+    "prizeCutBps": 2000,
+    "baseFillPrize": 5000000,
+    "fillPrizeSlopePpb": 0,
+    "baseUpdatePrize": 1000000,
+    "updatePrizeSlopePpb": 0,
+    "claimBond": 0,
+    "challengeBond": 5000000,
+    "challengeWindowSecs": 86400,
+    "challengeExtensionSecs": 21600,
+    "headTtlSecs": 1209600,
+    "cooldownSecs": 1209600,
+    "minDelegators": 1,
+    "minLiveSources": 1,
+    "minSettleWeight": 1,
+    "alphaBps": 0,
+    "floorPost": 100,
+    "betaBps": 5000,
+    "floorActivate": 100
+  },
+  "items": [
+    {
+      "key": "N01",
+      "bucketId": "ae347f6b43befd4619b67674867bda22cfcd5932095c81a15230aefc891c2199",
+      "weightBps": 300,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N01\",\"cfm_series_id\":100231,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 256GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100231:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N01 Channel SSD 256GB PCIe 3.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N01 Channel SSD 256GB PCIe 3.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N02",
+      "bucketId": "0c4a2bbf35d63b370fe1b3e4fef1ed43b96b53c76e2169e53c51b0bfe9cdf57a",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N02\",\"cfm_series_id\":100232,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 512GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100232:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N02 Channel SSD 512GB PCIe 3.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N02 Channel SSD 512GB PCIe 3.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N03",
+      "bucketId": "de5b8bb343e5cfe853efcc5f49552f9a96af031cd6e15f7c6936a47c7b6189e9",
+      "weightBps": 600,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N03\",\"cfm_series_id\":100233,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 1TB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100233:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N03 Channel SSD 1TB PCIe 3.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N03 Channel SSD 1TB PCIe 3.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N04",
+      "bucketId": "878fd3324de8227565f2cbd33ea0c4dcf973749cb678247ceaca458232d4f7dc",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N04\",\"cfm_series_id\":100243,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 512GB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100243:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N04 Channel SSD 512GB PCIe 4.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N04 Channel SSD 512GB PCIe 4.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N05",
+      "bucketId": "52ed9bcd32e1c4630d82334d3b48209f81a892421611590c5c3e047bd568e961",
+      "weightBps": 700,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N05\",\"cfm_series_id\":100244,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 1TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100244:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N05 Channel SSD 1TB PCIe 4.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N05 Channel SSD 1TB PCIe 4.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N06",
+      "bucketId": "40a6c6b01f758d51c7bebf212f7d503d5bce9a40fe2a9588b12db63327156de3",
+      "weightBps": 400,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N06\",\"cfm_series_id\":100245,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 2TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100245:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N06 Channel SSD 2TB PCIe 4.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N06 Channel SSD 2TB PCIe 4.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N07",
+      "bucketId": "adb677ee1cda09566180263e68c6595e50aaa88c7d9e8c376acf9806596bd74a",
+      "weightBps": 250,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N07\",\"cfm_series_id\":100172,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 256GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100172:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N07 OEM SSD 256GB PCIe 3.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N07 OEM SSD 256GB PCIe 3.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N08",
+      "bucketId": "e80d5e78a9d603f83c994cebd62a6bc3b9e5ee6c60f5d8e596907c902596d672",
+      "weightBps": 400,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N08\",\"cfm_series_id\":100173,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 512GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100173:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N08 OEM SSD 512GB PCIe 3.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N08 OEM SSD 512GB PCIe 3.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N09",
+      "bucketId": "ec712a7850db3a6eda843c2818cf51c800677a1ae3531416910b4ea0d0e018fc",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N09\",\"cfm_series_id\":100250,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 1TB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100250:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N09 OEM SSD 1TB PCIe 3.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N09 OEM SSD 1TB PCIe 3.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N10",
+      "bucketId": "51dc9a1d4545bc09e6f410f2f0a00819b4e0d0b08e4181bffe02c8a6efd69ff9",
+      "weightBps": 400,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N10\",\"cfm_series_id\":100251,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 512GB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100251:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N10 OEM SSD 512GB PCIe 4.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N10 OEM SSD 512GB PCIe 4.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N11",
+      "bucketId": "2baa3324a8aef91a89e165124d15f7057d84b4568f3bd94019ea0709869105e9",
+      "weightBps": 600,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N11\",\"cfm_series_id\":100252,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 1TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100252:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N11 OEM SSD 1TB PCIe 4.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N11 OEM SSD 1TB PCIe 4.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N12",
+      "bucketId": "51f6d0e88746416194c61a8c320aa3767f343ae55bf8f538d99fb27105396ba5",
+      "weightBps": 350,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N12\",\"cfm_series_id\":100253,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 2TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100253:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N12 OEM SSD 2TB PCIe 4.0: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N12 OEM SSD 2TB PCIe 4.0: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N13",
+      "bucketId": "bcce486602545cbd0c238c82e9e05162ef3f46c5670bfdfb5fb95e8bf46db91d",
+      "weightBps": 200,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/emmc\",\"catalog_row_id\":\"N13\",\"cfm_series_id\":100142,\"currency\":\"USD\",\"exact_row_label\":\"eMMC 64GB 5.1\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100142:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N13 eMMC 64GB 5.1: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N13 eMMC 64GB 5.1: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N14",
+      "bucketId": "56030684b122f96bee8c6340751930355e08cd570bdea33345ea5c3cee14c778",
+      "weightBps": 300,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/emmc\",\"catalog_row_id\":\"N14\",\"cfm_series_id\":100143,\"currency\":\"USD\",\"exact_row_label\":\"eMMC 128GB 5.1\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100143:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N14 eMMC 128GB 5.1: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N14 eMMC 128GB 5.1: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N15",
+      "bucketId": "d4809e158973146b6a273a46e77430e47d3a32ace985e28185cd7213a79f4313",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/emmc\",\"catalog_row_id\":\"N15\",\"cfm_series_id\":100260,\"currency\":\"USD\",\"exact_row_label\":\"eMMC 256GB 5.1\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100260:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N15 eMMC 256GB 5.1: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N15 eMMC 256GB 5.1: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N16",
+      "bucketId": "d1eea6bfce0559415c0cc88283983ab8112ebc21b2ef71ede19685f02c36c0dc",
+      "weightBps": 200,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/ufs\",\"catalog_row_id\":\"N16\",\"cfm_series_id\":100234,\"currency\":\"USD\",\"exact_row_label\":\"UFS 2.2 64GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100234:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N16 UFS 2.2 64GB: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N16 UFS 2.2 64GB: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N17",
+      "bucketId": "ba0d555ad5e32fbed41b509323f2f8c31bb6320f348a670c54309f80c175dd80",
+      "weightBps": 300,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/ufs\",\"catalog_row_id\":\"N17\",\"cfm_series_id\":100185,\"currency\":\"USD\",\"exact_row_label\":\"UFS 2.2 128GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100185:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N17 UFS 2.2 128GB: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N17 UFS 2.2 128GB: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N18",
+      "bucketId": "9fb2f5ac8552dab9bbed76db70dad636c71fb6f2ab9c1769a0a85cfff0729fff",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/ufs\",\"catalog_row_id\":\"N18\",\"cfm_series_id\":100186,\"currency\":\"USD\",\"exact_row_label\":\"UFS 2.2 256GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100186:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "NANDX N18 UFS 2.2 256GB: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N18 UFS 2.2 256GB: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N19",
+      "bucketId": "81306e350819b5c0a0d98af35b0ee01bbbff6a8480523a4d7bd4f9833f79484b",
+      "weightBps": 750,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N19\",\"cfm_series_id\":100257,\"currency\":\"USD\",\"exact_row_label\":\"1Tb QLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100257:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+        "contract": "NANDX N19 1Tb QLC: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N19 1Tb QLC: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N20",
+      "bucketId": "40eb7eabf4000d09ad65eaa5ab6ecd984e15d8318a834fff67f9f76f430c2479",
+      "weightBps": 1000,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N20\",\"cfm_series_id\":100242,\"currency\":\"USD\",\"exact_row_label\":\"1Tb TLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100242:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+        "contract": "NANDX N20 1Tb TLC: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N20 1Tb TLC: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N21",
+      "bucketId": "f8e18e4d7a00c392f4ccb1369e041a38814589b7c0ce8ca8a9b534acb6c0c097",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N21\",\"cfm_series_id\":100170,\"currency\":\"USD\",\"exact_row_label\":\"512Gb TLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100170:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+        "contract": "NANDX N21 512Gb TLC: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N21 512Gb TLC: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "N22",
+      "bucketId": "79087e0526f30e7cc3f2bd3e4adce22b5adc89de1a9e09f9c78e5545d5b30264",
+      "weightBps": 250,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N22\",\"cfm_series_id\":100164,\"currency\":\"USD\",\"exact_row_label\":\"256Gb TLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100164:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+        "contract": "NANDX N22 256Gb TLC: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "NANDX N22 256Gb TLC: LTA channel, no source on this board yet (mix share 0)"
+      }
+    }
+  ],
+  "sources": [
+    {
+      "key": "N01",
+      "item": "N01",
+      "channel": "spot",
+      "name": "CFM N01 Channel SSD 256GB PCIe 3.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N01\",\"cfm_series_id\":100231,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 256GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100231:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100231,
+        "label": "Channel SSD 256GB PCIe 3.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100231",
+        "category": "https://www.memorymarket.com/price/channel-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N02",
+      "item": "N02",
+      "channel": "spot",
+      "name": "CFM N02 Channel SSD 512GB PCIe 3.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N02\",\"cfm_series_id\":100232,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 512GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100232:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100232,
+        "label": "Channel SSD 512GB PCIe 3.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100232",
+        "category": "https://www.memorymarket.com/price/channel-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N03",
+      "item": "N03",
+      "channel": "spot",
+      "name": "CFM N03 Channel SSD 1TB PCIe 3.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N03\",\"cfm_series_id\":100233,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 1TB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100233:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100233,
+        "label": "Channel SSD 1TB PCIe 3.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100233",
+        "category": "https://www.memorymarket.com/price/channel-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N04",
+      "item": "N04",
+      "channel": "spot",
+      "name": "CFM N04 Channel SSD 512GB PCIe 4.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N04\",\"cfm_series_id\":100243,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 512GB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100243:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100243,
+        "label": "Channel SSD 512GB PCIe 4.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100243",
+        "category": "https://www.memorymarket.com/price/channel-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N05",
+      "item": "N05",
+      "channel": "spot",
+      "name": "CFM N05 Channel SSD 1TB PCIe 4.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N05\",\"cfm_series_id\":100244,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 1TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100244:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100244,
+        "label": "Channel SSD 1TB PCIe 4.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100244",
+        "category": "https://www.memorymarket.com/price/channel-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N06",
+      "item": "N06",
+      "channel": "spot",
+      "name": "CFM N06 Channel SSD 2TB PCIe 4.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/channel-ssd\",\"catalog_row_id\":\"N06\",\"cfm_series_id\":100245,\"currency\":\"USD\",\"exact_row_label\":\"Channel SSD 2TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100245:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100245,
+        "label": "Channel SSD 2TB PCIe 4.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100245",
+        "category": "https://www.memorymarket.com/price/channel-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N07",
+      "item": "N07",
+      "channel": "spot",
+      "name": "CFM N07 OEM SSD 256GB PCIe 3.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N07\",\"cfm_series_id\":100172,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 256GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100172:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100172,
+        "label": "OEM SSD 256GB PCIe 3.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100172",
+        "category": "https://www.memorymarket.com/price/oem-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N08",
+      "item": "N08",
+      "channel": "spot",
+      "name": "CFM N08 OEM SSD 512GB PCIe 3.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N08\",\"cfm_series_id\":100173,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 512GB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100173:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100173,
+        "label": "OEM SSD 512GB PCIe 3.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100173",
+        "category": "https://www.memorymarket.com/price/oem-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N09",
+      "item": "N09",
+      "channel": "spot",
+      "name": "CFM N09 OEM SSD 1TB PCIe 3.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N09\",\"cfm_series_id\":100250,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 1TB PCIe 3.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100250:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100250,
+        "label": "OEM SSD 1TB PCIe 3.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100250",
+        "category": "https://www.memorymarket.com/price/oem-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N10",
+      "item": "N10",
+      "channel": "spot",
+      "name": "CFM N10 OEM SSD 512GB PCIe 4.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N10\",\"cfm_series_id\":100251,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 512GB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100251:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100251,
+        "label": "OEM SSD 512GB PCIe 4.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100251",
+        "category": "https://www.memorymarket.com/price/oem-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N11",
+      "item": "N11",
+      "channel": "spot",
+      "name": "CFM N11 OEM SSD 1TB PCIe 4.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N11\",\"cfm_series_id\":100252,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 1TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100252:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100252,
+        "label": "OEM SSD 1TB PCIe 4.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100252",
+        "category": "https://www.memorymarket.com/price/oem-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N12",
+      "item": "N12",
+      "channel": "spot",
+      "name": "CFM N12 OEM SSD 2TB PCIe 4.0",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/oem-ssd\",\"catalog_row_id\":\"N12\",\"cfm_series_id\":100253,\"currency\":\"USD\",\"exact_row_label\":\"OEM SSD 2TB PCIe 4.0\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100253:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100253,
+        "label": "OEM SSD 2TB PCIe 4.0",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100253",
+        "category": "https://www.memorymarket.com/price/oem-ssd",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N13",
+      "item": "N13",
+      "channel": "spot",
+      "name": "CFM N13 eMMC 64GB 5.1",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/emmc\",\"catalog_row_id\":\"N13\",\"cfm_series_id\":100142,\"currency\":\"USD\",\"exact_row_label\":\"eMMC 64GB 5.1\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100142:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100142,
+        "label": "eMMC 64GB 5.1",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100142",
+        "category": "https://www.memorymarket.com/price/emmc",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N14",
+      "item": "N14",
+      "channel": "spot",
+      "name": "CFM N14 eMMC 128GB 5.1",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/emmc\",\"catalog_row_id\":\"N14\",\"cfm_series_id\":100143,\"currency\":\"USD\",\"exact_row_label\":\"eMMC 128GB 5.1\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100143:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100143,
+        "label": "eMMC 128GB 5.1",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100143",
+        "category": "https://www.memorymarket.com/price/emmc",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N15",
+      "item": "N15",
+      "channel": "spot",
+      "name": "CFM N15 eMMC 256GB 5.1",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/emmc\",\"catalog_row_id\":\"N15\",\"cfm_series_id\":100260,\"currency\":\"USD\",\"exact_row_label\":\"eMMC 256GB 5.1\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100260:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100260,
+        "label": "eMMC 256GB 5.1",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100260",
+        "category": "https://www.memorymarket.com/price/emmc",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N16",
+      "item": "N16",
+      "channel": "spot",
+      "name": "CFM N16 UFS 2.2 64GB",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/ufs\",\"catalog_row_id\":\"N16\",\"cfm_series_id\":100234,\"currency\":\"USD\",\"exact_row_label\":\"UFS 2.2 64GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100234:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100234,
+        "label": "UFS 2.2 64GB",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100234",
+        "category": "https://www.memorymarket.com/price/ufs",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N17",
+      "item": "N17",
+      "channel": "spot",
+      "name": "CFM N17 UFS 2.2 128GB",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/ufs\",\"catalog_row_id\":\"N17\",\"cfm_series_id\":100185,\"currency\":\"USD\",\"exact_row_label\":\"UFS 2.2 128GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100185:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100185,
+        "label": "UFS 2.2 128GB",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100185",
+        "category": "https://www.memorymarket.com/price/ufs",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N18",
+      "item": "N18",
+      "channel": "spot",
+      "name": "CFM N18 UFS 2.2 256GB",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/ufs\",\"catalog_row_id\":\"N18\",\"cfm_series_id\":100186,\"currency\":\"USD\",\"exact_row_label\":\"UFS 2.2 256GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100186:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100186,
+        "label": "UFS 2.2 256GB",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100186",
+        "category": "https://www.memorymarket.com/price/ufs",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N19",
+      "item": "N19",
+      "channel": "spot",
+      "name": "CFM N19 1Tb QLC",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N19\",\"cfm_series_id\":100257,\"currency\":\"USD\",\"exact_row_label\":\"1Tb QLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100257:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100257,
+        "label": "1Tb QLC",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100257",
+        "category": "https://www.memorymarket.com/price/flash-wafer",
+        "cadence": "business_day_sessions",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N20",
+      "item": "N20",
+      "channel": "spot",
+      "name": "CFM N20 1Tb TLC",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N20\",\"cfm_series_id\":100242,\"currency\":\"USD\",\"exact_row_label\":\"1Tb TLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100242:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100242,
+        "label": "1Tb TLC",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100242",
+        "category": "https://www.memorymarket.com/price/flash-wafer",
+        "cadence": "business_day_sessions",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N21",
+      "item": "N21",
+      "channel": "spot",
+      "name": "CFM N21 512Gb TLC",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N21\",\"cfm_series_id\":100170,\"currency\":\"USD\",\"exact_row_label\":\"512Gb TLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100170:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100170,
+        "label": "512Gb TLC",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100170",
+        "category": "https://www.memorymarket.com/price/flash-wafer",
+        "cadence": "business_day_sessions",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "N22",
+      "item": "N22",
+      "channel": "spot",
+      "name": "CFM N22 256Gb TLC",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"business_day_sessions\",\"canonical_locator\":\"https://www.memorymarket.com/price/flash-wafer\",\"catalog_row_id\":\"N22\",\"cfm_series_id\":100164,\"currency\":\"USD\",\"exact_row_label\":\"256Gb TLC\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"NANDX\",\"parent_source_key\":\"CFM:NANDX:100164:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":\"closing_session_at_10_00_UTC\"}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100164,
+        "label": "256Gb TLC",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100164",
+        "category": "https://www.memorymarket.com/price/flash-wafer",
+        "cadence": "business_day_sessions",
+        "currency": "USD"
+      }
+    }
+  ]
+}

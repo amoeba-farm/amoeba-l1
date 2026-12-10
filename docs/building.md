@@ -51,7 +51,7 @@ build-production.sh OUT [SOURCE_LABEL] [PROFILE]
 
 ### 2.1 `build-production.sh`
 
-1. Reads `profiles/PROFILE.json` (default `production`; `production-credit` is the other).
+1. Reads `profiles/PROFILE.json` (default `production`; the production profiles are listed in section 2.4).
 2. **Drops every switch from the caller's environment** that a later script would read: every variable named
    `TC_*`, `PINNED_*`, `EXTRA_ORDERING_DEFINES`, `EXTRA_SINK_FLAGS`, `SINK_EXTRA_*` or `EXPECT`. Nothing from the
    caller picks code.
@@ -78,7 +78,9 @@ runtime environment.
   and the switches it needs on both modules, and has the sink settle admission before matching
   (`TC_CB_CHECK_BEFORE_MATCH`).
 - Adds the worm switches (`TC_WORM_VIEW`, `TC_WORM_GUARD`, `TC_WORM_PROPOSED`) and the no-disk switches
-  (`TC_TERM_NODISK`, `TC_TERM_NODISK_ISSUED_KEY`) when set.
+  (`TC_TERM_NODISK`, `TC_TERM_NODISK_ISSUED_KEY`) when set. `TC_WORM_VM=1` builds the Worm VM v2 into both modules
+  and adds its sink entries (`tc_live_sink_worm_vm_open`, `_read`, `_export`, `_layout`, `_timing`;
+  [worm.md](worm.md)).
 - Writes a profile overlay: the environment the bundle's `profile.json` will carry (for example
   `TC_TERM_NODISK=1`, `TC_NATIVE_WAL_MASK=0`, `TC_TERM_NODISK_ARCHIVE_BYTES` of 4 GiB, `TC_TERM_CHECKPOINT_S=10`).
 - Runs `pinned/build.sh OUT all`, then `rolling_release.py --check` in the new bundle, which checks every file
@@ -103,10 +105,18 @@ runtime environment.
 6. **Key holder module**: `nvcc -cubin -std=c++17 -O3 -arch=TARGET protocol/key_holder.cu`.
 7. Copies the bundle's text files (the driver, `profile.json`, `rolling_release.py`, `README.md`, `evidence/`),
    merges the overlay into `profile.json`, and records the build's runtime halves there (`TC_TERM_OPEN_CLIENTS`,
-   `TC_TERM_ROW_PROOFS`, `TC_TERM_CREDIT`, `TC_TERM_ORACLE_CASH`, `TC_MARKET_ORDERS`, and `cuda_arch` when not
+   `TC_TERM_ROW_PROOFS`, `TC_TERM_CREDIT`, `TC_TERM_ORACLE_CASH`, `TC_MARKET_ORDERS`, `TC_TERM_MARKET_TRANSFER`
+   with the registry's capacity, `spot` with the spot sink's own stack and ring sizes, and `cuda_arch` when not
    `sm_86`).
 8. Writes `SHA256SUMS` over every file in the bundle, in sorted path order.
 9. Moves the ordering PTX beside the bundle, to `OUT.build/`. It is not in `SHA256SUMS`.
+
+Three switches also change these steps. With `TC_MARKET_TRANSFER=1` both modules get
+`-DTC_MARKET_TRANSFER=1 -DMAX_TRANSFER_MARKETS=N` and the shared-USDC entries. With `-DTC_WORM_VM=1` among the
+ordering defines, the ordering module exports the leader's tick entries (`tc_term_worm_vm_ticks`,
+`tc_term_worm_vm_arm`). With `-DTC_SPOT=1` in `SINK_EXTRA_FLAGS`, the sink is the spot market's: the futures
+engine's switches (`TC_ENGINE`, `TC_INDEX_PAR`, the `TC_CO_*` family and the switches that need them) are dropped
+from the recorded argument list, and the engine's kernels from its entries.
 
 ### 2.4 Build switches in the production profiles
 
@@ -120,7 +130,7 @@ The `build` map of `production.json`:
 | `TC_TRAFFIC_SESSIONS` | `131072` | Session table size in both modules |
 | `TC_CB_EDGE_SIGNATURE` | `1` | Ingress signature checks on the leader before ordering, and admission settled before matching |
 | `EXTRA_SINK_FLAGS` | `-DTC_SERVICE_OPENING=1 -DTC_CB_TERM_RANGE_RING=1` | The sink opens from a carried opening and uses the range ring |
-| `EXTRA_ORDERING_DEFINES` | `-DTC_CB_TERM_RANGE_RING=1` | The ordering module uses the range ring |
+| `EXTRA_ORDERING_DEFINES` | `-DTC_CB_TERM_RANGE_RING=1 -DTC_CB_TERM_RANGE_CAP=129` | The ordering module uses the range ring, with 129 physical range slots |
 | `TC_ROW_PROOFS` | `1` | Each reply row is sent with its receipt leaf and audit path (`TC/api-proof/v1`) |
 | `TC_CB_REFUSED_CONTROLS` | `1` | A refused control request (a replayed grant, a bad root signature) is not a barrier in execution |
 | `TC_WIDE_BOOK` | `0` | 4,096 resting-order slots per book |
@@ -128,8 +138,20 @@ The `build` map of `production.json`:
 | `TC_WORM_GUARD` | `1` | The `WORM` and `WORM_PLACE` events and the on-chain guard |
 | `TC_TERM_NODISK` | `1` | No disk on the voting path; the fast key issued by the key holders (`TC_TERM_NODISK_ISSUED_KEY`) |
 
-`production-credit.json` has the same map plus `TC_CREDIT=1` (the AMBA credit line for the house maker) and
-`TC_ORACLE_CASH=1` (account collateral into the oracle and back; requires `TC_CREDIT=1`).
+The other production profiles change that map as follows:
+
+| Profile | Changes to `production.json`'s map | What it builds |
+|---|---|---|
+| `production-credit` | `TC_CREDIT=1`, `TC_ORACLE_CASH=1` | The AMBA credit line for the house maker, and account collateral into the oracle and back (`TC_ORACLE_CASH` requires `TC_CREDIT`) |
+| `production-credit-transfer` | `production-credit`'s, plus `TC_MARKET_TRANSFER=1`, `MAX_TRANSFER_MARKETS=64`; `EXTRA_ORDERING_DEFINES` without the range cap | Shared USDC between the futures markets ([markets.md](markets.md#usdc-between-markets)) |
+| `production-credit-vm` | `production-credit`'s, plus `TC_WORM_VM=1` | The Worm VM v2 beside the house worm ([worm.md](worm.md)) |
+| `production-credit-vm-transfer` | `production-credit-transfer`'s, plus `TC_WORM_VM=1` | Both |
+| `production-credit-vm-spot` | `TC_SPOT=1` and `-DTC_SPOT=1` in `EXTRA_SINK_FLAGS`, `-DTC_WORM_VM=1` in `EXTRA_ORDERING_DEFINES`; without `TC_WORM_VIEW` and `TC_WORM_GUARD` | The AMBA/USDC spot market's bundle ([markets.md](markets.md#the-ambausdc-spot-market)). Its sink has no worm, credit line or oracle cash; its ordering module is the VM-on one, which signs the AMBA observations |
+
+`-DTC_SPOT=1` in `EXTRA_SINK_FLAGS` is what selects the spot sink (`pinned/build.sh`); `TC_SPOT=1` in the map is what
+the service checks. The spot bundle runs beside the futures bundles in the same service. A
+`production-credit-vm-spot-transfer.json` profile also exists, but it does not build: the spot sink refuses
+`TC_MARKET_TRANSFER` at compile time (`tc/switches_core_b.cuh`).
 
 Each profile also has a `compiled` table (switches fixed in the build's argument lists, with the reason each is
 kept), an `environment` map that the service applies, a `switches` table that marks run-time switches as kept or

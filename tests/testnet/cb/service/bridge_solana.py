@@ -518,22 +518,31 @@ class DevnetSolana:
                                    (owner, False, False), (a['mint'], False, False), (SYSTEM, False, False),
                                    (a['token_program'], False, False)], bytes([1]))
 
+    def token_account_ready(self, asset, destination):
+        """Whether the destination token account exists (confirmed). A release never makes one (bridge.py
+        token_account_missing): the payer paid a wallet's rent at every release and the wallet took it back by closing
+        the account (12-08, mainnet), until the payer had no SOL."""
+        return self.account(key(destination), 'confirmed') is not None
+
     def ensure_wallet_account(self, asset, wallet):
-        """The wallet's token account for the mint (the payer pays its rent); its address. Called only for a withdrawal
-        that committed and was checked and recorded, as its release goes (bridge.py): never for an API request as it
-        comes (anyone could drain the payer: review of 1 December, finding 2)."""
+        """TEST tools only (drive_production_devnet.py), never a release: the wallet's token account for the mint (the
+        payer pays its rent); its address."""
         address = self.wallet_account(asset, wallet)
         if self.account(address, 'confirmed') is None:
             self.send([self.create_ata(asset, key(wallet))], [])
         return b58encode(address)
 
     def wallet_balances(self, wallet):
-        out = dict(sol=int(self.rpc.call('getBalance', wallet, dict(commitment='confirmed'))['value']))
+        """sol and each asset's balance, and `opened`: the assets whose token account the wallet has (a withdrawal
+        needs it: the bridge never makes one, bridge.token_account_missing)."""
+        out = dict(sol=int(self.rpc.call('getBalance', wallet, dict(commitment='confirmed'))['value']), opened=[])
         for asset in self.assets:
             r = self.rpc.call('getAccountInfo', b58encode(self.wallet_account(asset, wallet)),
                               dict(encoding='base64', commitment='confirmed'))
             data = base64.b64decode(r['value']['data'][0]) if r['value'] else b''
             out[asset] = struct.unpack_from('<Q', data, 64)[0] if len(data) >= 72 else 0
+            if r['value']:
+                out['opened'].append(asset)
         return out
 
     def mint_authorities(self):

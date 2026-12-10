@@ -27,6 +27,10 @@ vectors (check_credit). With no credit owner (the default) nothing changes.
 Requests the gate cannot judge are refused at generation time (gen.py never emits them):
 revocations, deposits/withdrawals after genesis, nonce replays and bad signatures. Every request
 in a traffic corpus is admitted (auth APPLIED); the market decides the rest.
+
+The AMBA/USDC spot market (a TC_SPOT build, docs/markets.md) is `SpotBook`: two assets a
+row, the grid's cost a lot, both frees; its hand-computed cases are check_spot (`check` runs them), and
+traffic/spot_fuzz.py replays random streams through it and the kernel's scalar path (host build) side by side.
 """
 from bisect import bisect_left, insort
 import struct
@@ -218,6 +222,23 @@ class Book:
             self.oracle_out = target
             out[5] = amount
             return 0
+        if op == 'house_revenue':
+            # The house's revenue into the oracle (import OP_HOUSE_REVENUE 9, settle/chain.cuh house_revenue_reason;
+            # docs/oracle.md): the credit owner only, an amount > 0 that is exactly its
+            # revenue once the market is Final, n = oracle_in after it (else ORACLE_OUT_ORDER). No ring row.
+            acct, target, amount = args
+            if self.credit_owner == NO_CREDIT_OWNER or acct != self.credit_owner:
+                return BAD_ACCOUNT
+            if amount == 0:
+                return 8
+            if self.phase != 2 or amount != self.house_revenue() or target != self.oracle_in + amount or \
+                    self.oracle_in + amount >= 1 << 64:
+                return ORACLE_OUT_ORDER
+            self.rows[acct][1] -= amount
+            self.total -= amount
+            self.oracle_in = target
+            out[5] = amount
+            return 0
         if op in ('withdraw', 'transfer_out'):
             acct, amount = args
             if acct >= n:
@@ -240,6 +261,16 @@ class Book:
             out[5] = amount
             return 0
         raise ValueError(op)
+
+    def house_revenue(self):
+        """The house's revenue (settle/chain.cuh house_revenue): the credit owner's own cash (its row less the line) above
+        its net funding through the bridge (received - sent, counted from 0), never below 0; 0 with no owner or after a
+        short settlement."""
+        owner = self.credit_owner
+        if owner == NO_CREDIT_OWNER or owner >= len(self.rows) or self.short_d:
+            return 0
+        _, coll, sent, received = self.rows[owner]
+        return max(0, coll - self.credit_limit - max(0, received - sent))
 
     def settle_credit(self):
         """Section 2.5, after the payout pass: the owner's row gives back L; if that leaves it below zero, its row is 0,
@@ -495,6 +526,255 @@ class Replay:
         return self.book.state_words()
 
 
+# ---- The AMBA/USDC spot market (TC_SPOT; docs/markets.md) ------------------------------
+OP_LIMIT, OP_CANCEL, OP_DEPOSIT, OP_WITHDRAW, OP_BRIDGE_IN = 1, 2, 8, 9, 10
+BAD_VERSION, BAD_FORMAT, BAD_MARKET, UNKNOWN_OP, BAD_SIDE, BAD_PRICE, BAD_QTY = 1, 2, 3, 4, 6, 7, 8
+ASSET_QUOTE, ASSET_BASE = 0, 1          # a cash op's asset, in its side
+SPOT_ACCOUNTS_LEAF = domain('amoeba/tensor/accounts-leaf/s1')
+SPOT_MARKET_S1 = domain('amoeba/tensor/market-state/s1')
+SPOT_MARKET_S2 = domain('amoeba/tensor/market-state/s2')
+
+
+class SpotBook:
+    """The spot market (a TC_SPOT build): one book swapping the base (AMBA) for the quote (USDC) on a grid of TICKS
+    prices, tick p costing cost(p) = lo + p * step quote units a lot of `lot` base units. Written from the design's
+    section 2; it shares no code, table or file with the CUDA sources (tc.cuh keeps running sums per account, this
+    keeps each account's resting orders and adds them up):
+    - a row is base, quote, base received, base sent, quote received, quote sent;
+    - each resting bid holds back its lots times its own tick's cost in quote, each resting ask its lots times `lot`
+      in base; an asset's free is what the row holds less what its resting orders hold back;
+    - a buy of q at p is admitted when q * cost(p) <= free quote, a sell when q * lot <= free base, else refused whole
+      (COLLATERAL_SHORT 15). It then crosses the other side, best price first and FIFO within a price, each fill at
+      the resting order's price: `lot` base a lot from seller to buyer, that price's cost a lot back. A fill against
+      the account's own order consumes it and moves nothing. The rest rests while the book has room, else it is
+      dropped (accepted, REMAINDER_DROPPED 11);
+    - a cancel removes the account's own resting order (NOT_FOUND 9, NOT_OWNER 10);
+    - a deposit (op 8 with the test faucet only, else UNKNOWN_OP; op 10, the validators' bridge deposit, always)
+      carries the account's total of its asset moved in and credits total - received, raising received to the
+      total; an asset's market total never passes 2^62 (15). A withdraw (op 9) takes 0 < amount <= the asset's free
+      (BAD_QTY 8, 15) and adds it to sent, refused ARITHMETIC_OVERFLOW 12 if sent would pass 2^64 - 1;
+    - a request's form (validate): version 0; flags, pad zero; reserved[0] only on cash ops, reserved[1..2] only on a
+      withdraw; a cash op's price, qty and target zero; the market's id; ops 1, 2, 8, 9, 10; the account below
+      ACCOUNTS; side 0 or 1 (a cash op's asset); price below TICKS; a limit's qty above zero, in that order.
+    - the term's roll input: the lots and lots x tick of every fill between two accounts (a self fill moves nothing and
+      counts for nothing), whose volume-weighted tick the term's end rolls the grid on (spot_state.roll);
+    Outcomes are Book's: [status, reason, fills, filled, rested, notional]; a trade's notional is the sum of its fills'
+    lots times ticks, a cash op's its credit or amount."""
+
+    def __init__(self, lo, step, lot, accounts=ACCOUNTS, capacity=ORDERS, market=0, faucet=False):
+        self.lo, self.step, self.lot = lo, step, lot
+        self.capacity, self.market, self.faucet = capacity, market, faucet
+        self.rows = [[0] * 6 for _ in range(accounts)]
+        self.total = [0, 0]                       # base, quote
+        self.levels, self.prices = {}, ([], [])   # (side, price) -> FIFO of [position, account, remaining]
+        self.mine = [{} for _ in range(accounts)]  # account -> {position: (side, price, order)}
+        self.orders, self.fills, self.pos = 0, [], 0
+        self.roll = [0, 0]                        # the term's roll input: lots, lots x tick of fills between two accounts
+
+    def cost(self, price):
+        return self.lo + price * self.step
+
+    def held_back(self, acct):
+        """(base, quote) the account's resting orders hold back, added up from the orders themselves."""
+        base = quote = 0
+        for side, price, order in self.mine[acct].values():
+            if side == 0:
+                quote += order[2] * self.cost(price)
+            else:
+                base += order[2] * self.lot
+        return base, quote
+
+    def free(self, acct, asset):
+        base, quote = self.held_back(acct)
+        return self.rows[acct][0] - base if asset == ASSET_BASE else self.rows[acct][1] - quote
+
+    def sums(self, acct):
+        """tc.cuh CoAgg's four sums, recounted from the account's orders: bid lots, bid lots x tick, ask lots, ask lots x
+        tick."""
+        out = [0, 0, 0, 0]
+        for side, price, order in self.mine[acct].values():
+            out[2 * side] += order[2]
+            out[2 * side + 1] += order[2] * price
+        return out
+
+    def apply_row(self, row):
+        """One TxVector (version, op, side, flags, market, account, price, qty, pad, nonce, target, r0, r1, r2), form
+        first (as validate), then the market."""
+        version, op, side, flags, market, acct, price, qty, pad, _nonce, target, r0, r1, r2 = row
+        self.pos += 1
+        self.fills = []
+        cash = op in (OP_DEPOSIT, OP_WITHDRAW, OP_BRIDGE_IN)
+        if version != 0:
+            reason = BAD_VERSION
+        elif flags or pad or (not cash and r0) or (op != OP_WITHDRAW and (r1 or r2)) or (cash and (price or qty or target)):
+            reason = BAD_FORMAT
+        elif market != self.market:
+            reason = BAD_MARKET
+        elif op not in (OP_LIMIT, OP_CANCEL) and not cash:
+            reason = UNKNOWN_OP
+        elif acct >= len(self.rows):
+            reason = 5
+        elif side > 1:
+            reason = BAD_SIDE
+        elif price >= TICKS:
+            reason = BAD_PRICE
+        elif op == OP_LIMIT and qty == 0:
+            reason = BAD_QTY
+        else:
+            out = [0, 0, 0, 0, 0, 0]
+            if op == OP_LIMIT:
+                reason = self.limit(acct, side, price, qty, out)
+            elif op == OP_CANCEL:
+                reason = self.cancel(acct, side, price, target, out)
+            elif op == OP_WITHDRAW:
+                reason = self.withdraw(acct, side, r0, out)
+            else:
+                reason = self.deposit(acct, side, r0, out, bridge=op == OP_BRIDGE_IN)
+            if not reason:
+                return out
+        return [1, reason, 0, 0, 0, 0]
+
+    def apply(self, ev):
+        """('limit', acct, side, price, qty), ('cancel', acct, side, price, position), ('deposit' | 'bridge_in', acct,
+        asset, total), ('withdraw', acct, asset, amount)."""
+        op = {'limit': OP_LIMIT, 'cancel': OP_CANCEL, 'deposit': OP_DEPOSIT, 'bridge_in': OP_BRIDGE_IN,
+              'withdraw': OP_WITHDRAW}[ev[0]]
+        acct, side, x, y = (int(v) for v in ev[1:5]) if op in (OP_LIMIT, OP_CANCEL) else (int(ev[1]), int(ev[2]), int(ev[3]), 0)
+        if op == OP_LIMIT:
+            return self.apply_row((0, op, side, 0, self.market, acct, x, y, 0, 0, 0, 0, 0, 0))
+        if op == OP_CANCEL:
+            return self.apply_row((0, op, side, 0, self.market, acct, x, 0, 0, 0, y, 0, 0, 0))
+        return self.apply_row((0, op, side, 0, self.market, acct, 0, 0, 0, 0, 0, x, 0, 0))
+
+    def limit(self, acct, side, price, qty, out):
+        need = qty * self.cost(price) if side == 0 else qty * self.lot
+        if need > self.free(acct, ASSET_QUOTE if side == 0 else ASSET_BASE):
+            return COLLATERAL_SHORT
+        opp, rem = side ^ 1, qty
+        while rem and self.prices[opp]:
+            best = self.prices[opp][0] if opp == 1 else self.prices[opp][-1]
+            if (side == 0 and best > price) or (side == 1 and best < price):
+                break
+            level = self.levels[(opp, best)]
+            order = level[0]
+            take = min(rem, order[2])
+            maker = order[1]
+            if maker != acct:
+                self.roll[0] += take
+                self.roll[1] += take * best
+                buyer, seller = (acct, maker) if side == 0 else (maker, acct)
+                self.rows[buyer][0] += take * self.lot
+                self.rows[seller][0] -= take * self.lot
+                self.rows[buyer][1] -= take * self.cost(best)
+                self.rows[seller][1] += take * self.cost(best)
+            self.fills.append((order[0], maker, best, take))
+            order[2] -= take
+            rem -= take
+            out[2] += 1
+            out[3] += take
+            out[5] += take * best
+            if not order[2]:
+                level.pop(0)
+                del self.mine[maker][order[0]]
+                self.orders -= 1
+                if not level:
+                    del self.levels[(opp, best)]
+                    del self.prices[opp][bisect_left(self.prices[opp], best)]
+        if rem:
+            if self.orders >= self.capacity:
+                out[1] = CAPACITY
+            else:
+                level = self.levels.get((side, price))
+                if level is None:
+                    level = self.levels[(side, price)] = []
+                    insort(self.prices[side], price)
+                order = [self.pos, acct, rem]
+                level.append(order)
+                self.mine[acct][self.pos] = (side, price, order)
+                self.orders += 1
+                out[4] = rem
+        return 0
+
+    def cancel(self, acct, side, price, target, out):
+        level = self.levels.get((side, price), [])
+        at = next((i for i, o in enumerate(level) if o[0] == target), None)
+        if at is None:
+            return NOT_FOUND
+        order = level[at]
+        if order[1] != acct:
+            return NOT_OWNER
+        level.pop(at)
+        del self.mine[acct][order[0]]
+        self.orders -= 1
+        if not level:
+            del self.levels[(side, price)]
+            del self.prices[side][bisect_left(self.prices[side], price)]
+        out[4] = order[2]
+        return 0
+
+    def deposit(self, acct, asset, total, out, bridge):
+        if not bridge and not self.faucet:
+            return UNKNOWN_OP
+        row = self.rows[acct]
+        held, received = (0, 2) if asset == ASSET_BASE else (1, 4)
+        credit = max(0, total - row[received])
+        if self.total[1 - asset] + credit > TOTAL_MAX:   # self.total is (base, quote)
+            return COLLATERAL_SHORT
+        row[received] = max(row[received], total)
+        row[held] += credit
+        self.total[1 - asset] += credit
+        out[5] = credit
+        return 0
+
+    def withdraw(self, acct, asset, amount, out):
+        if amount == 0:
+            return BAD_QTY
+        if amount + self.rows[acct][3 if asset == ASSET_BASE else 5] >= 1 << 64:
+            return ARITHMETIC_OVERFLOW              # the u64 sent counter would wrap (as Book's withdraw)
+        if amount > self.free(acct, asset):
+            return COLLATERAL_SHORT
+        row = self.rows[acct]
+        held, sent = (0, 3) if asset == ASSET_BASE else (1, 5)
+        row[held] -= amount
+        row[sent] += amount
+        self.total[1 - asset] -= amount
+        out[5] = amount
+        return 0
+
+    def roll_tick(self):
+        """The term's volume-weighted fill tick, rounded to the nearest (ties up), over fills between two accounts; None
+        with none."""
+        lots, ticks = self.roll
+        return (2 * ticks + lots) // (2 * lots) if lots else None
+
+    def book(self):
+        """{(side, price): [(position, account, remaining)]}, the commitment models' form."""
+        return {key: [tuple(o) for o in q] for key, q in self.levels.items()}
+
+    def market_root(self, chunked):
+        """The market root of a TC_SPOT build (commitment/market.cuh): market-state/s1 over the v2 level leaves, or s2
+        over the chunked v3 ones: market, executed, both totals, the grid and the roll input (lots, lots x tick: u128 as
+        [low, high] words) after the label; the accounts leaf (accounts-leaf/s1) hashes 16 rows of six little-endian
+        words."""
+        import chunked_levels_model as v3
+        import commitment_v2_model as v2
+        accounts = []
+        for g in range(len(self.rows) // 16):
+            data = SPOT_ACCOUNTS_LEAF + struct.pack('<I', g)
+            for row in self.rows[16 * g:16 * (g + 1)]:
+                data += struct.pack('<qqQQQQ', *row)
+            accounts.append(sha(data))
+        book = self.book()
+        leaf = v3.levels_leaf if chunked else v2.levels_leaf
+        sides = [[leaf(side, g, book) for g in range(TICKS // 16)] for side in (0, 1)]
+        lots, ticks = self.roll
+        header = struct.pack('<IQQQQQQ4Q', self.market, self.pos, self.total[0], self.total[1], self.lo, self.step, self.lot,
+                             lots & (1 << 64) - 1, lots >> 64, ticks & (1 << 64) - 1, ticks >> 64)
+        sizes = struct.pack('<IIIII', TICKS, self.capacity, len(self.rows), 16, self.orders)
+        return sha((SPOT_MARKET_S2 if chunked else SPOT_MARKET_S1) + header + sizes +
+                   tree_hash(accounts) + tree_hash(sides[0]) + tree_hash(sides[1]))
+
+
 # ---- checks (host only) ----------------------------------------------------------------------------------------
 def check_vectors(path):
     """Every case of the collateral rulebook vectors."""
@@ -587,6 +867,73 @@ def check_oracle_cash():
     return cases
 
 
+def check_house_revenue():
+    """The house's revenue into the oracle (docs/oracle.md), every expectation computed by
+    hand in the comments: only once Final, only the credit owner, exactly its revenue (its own cash above its net
+    bridge funding) at n = oracle_in after it, once; a loss or a short settlement moves nothing."""
+    cases = 0
+
+    def ev(book, event, want, **state):
+        nonlocal cases
+        got = book.apply(event)
+        assert got == want, f'house revenue: {event}: got {got}, want {want}'
+        for name, value in state.items():
+            have = book.total if name == 'total' else book.rows[int(name[3:])][1] if name.startswith('row') else \
+                getattr(book, name)
+            assert have == value, f'house revenue: {event}: {name} {have}, want {value}'
+        cases += 1
+
+    # k = 2 a tick, value = tick. The owner 0 brought 1,000 through the bridge (received 1,000) and holds a line of
+    # 5,000: row 6,000. Trader 1 holds 100,000. oracle_in 300 already (users' deposits).
+    b = Book(2, 1, 0, accounts=3, capacity=24)
+    b.rows[0] = [0, 6000, 0, 1000]
+    b.rows[1][1] = 100000
+    b.total, b.credit_owner, b.credit_limit, b.oracle_in = 106000, 0, 5000, 300
+    assert b.house_revenue() == 0                                   # 6,000 - 5,000 - 1,000
+    ev(b, ('house_revenue', 0, 310, 10), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])   # Open: not yet
+    # The owner's bid of 10 lots at 100 rests (a WORM_PLACE quote); 1 sells into it (k*q*p = 2,000): owner row 4,000.
+    rest(b, 0, 0, 100, 10)
+    ev(b, ('limit', 1, 1, 100, 10), [0, 0, 1, 10, 0, 1000], row0=4000)
+    ev(b, ('close',), [0, 0, 0, 0, 0, 0])
+    ev(b, ('house_revenue', 0, 310, 10), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])   # Closed: not yet
+    # Settled at 400: s = 800 a lot; owner row 4,000 + 10 x 800 = 12,000, less the line: 7,000; revenue 7,000 - 1,000.
+    ev(b, ('settle', 400), [0, 0, 0, 0, 0, 0], row0=7000, credit_limit=0)
+    assert b.house_revenue() == 6000
+    ev(b, ('house_revenue', 1, 6300, 6000), [1, BAD_ACCOUNT, 0, 0, 0, 0])      # not the credit owner
+    ev(b, ('house_revenue', 0, 300, 0), [1, 8, 0, 0, 0, 0])                    # nothing
+    ev(b, ('house_revenue', 0, 6299, 5999), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])  # less than its revenue
+    ev(b, ('house_revenue', 0, 6301, 6001), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])  # more
+    ev(b, ('house_revenue', 0, 6000, 6000), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])  # n not oracle_in after it
+    total = b.total
+    # Exactly its revenue: row 1,000 (its funding stays), the total down 6,000, oracle_in 6,300.
+    ev(b, ('house_revenue', 0, 6300, 6000), [0, 0, 0, 0, 0, 6000], row0=1000, total=total - 6000, oracle_in=6300)
+    ev(b, ('house_revenue', 0, 6300, 6000), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])  # the same again: nothing left
+    assert b.house_revenue() == 0 and b.total + b.oracle_in - b.oracle_out == 106000 - 5000 + 300
+
+    # Funding counted from 0: an owner that took out more than it brought (sent 3,000 > received 1,000) has its whole
+    # row as revenue; a loss (row below its funding) moves nothing.
+    b = Book(2, 1, 0, accounts=2, capacity=24)
+    b.rows[0] = [0, 500, 3000, 1000]
+    b.total, b.credit_owner, b.phase = 500, 0, 2
+    assert b.house_revenue() == 500
+    ev(b, ('house_revenue', 0, 500, 500), [0, 0, 0, 0, 0, 500], row0=0, oracle_in=500)
+    b = Book(2, 1, 0, accounts=2, capacity=24)
+    b.rows[0] = [0, 800, 0, 1000]
+    b.total, b.credit_owner, b.phase = 800, 0, 2
+    ev(b, ('house_revenue', 0, 1, 1), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])        # a loss of 200: no revenue
+    # A short settlement (D > 0): the owner's row is 0 and nothing moves.
+    b = Book(2, 1, 0, accounts=2, capacity=24)
+    b.total, b.credit_owner, b.phase, b.short_d, b.short_r = 1000, 0, 2, 50, 1000
+    b.rows[0] = [0, 0, 0, 0]
+    b.rows[1][1] = 1000
+    assert b.house_revenue() == 0
+    ev(b, ('house_revenue', 0, 1, 1), [1, ORACLE_OUT_ORDER, 0, 0, 0, 0])
+    # No credit owner.
+    b.credit_owner = NO_CREDIT_OWNER
+    ev(b, ('house_revenue', 0, 1, 1), [1, BAD_ACCOUNT, 0, 0, 0, 0])
+    return cases
+
+
 def check_credit():
     """The credit line's rules (docs/markets.md), every expectation computed by hand in the
     comments: the line import (raise, lower, clamped at exposure, no owner), the owner's TRADE refused 16, the owner's
@@ -676,6 +1023,67 @@ def check_credit():
     return cases
 
 
+def check_spot():
+    """SpotBook on hand-computed cases, on the design's grid: a lot of 10,000 AMBA (10^13 base units), the centre at
+    2 USDC a lot (2,000,000 quote units) on tick 512, a step of 0.1% (2,000), so lo = 2,000,000 - 512 x 2,000 =
+    976,000 and cost(p) = 976,000 + 2,000 p. Returns the number of events checked."""
+    lot, n = 10 ** 13, 0
+    b = SpotBook(976_000, 2_000, lot, accounts=16, faucet=True)
+    a_, b_ = 0, 1
+    b.rows[a_][:2] = [5 * lot, 10_000_000]
+    b.rows[b_][:2] = [0, 3_000_000]
+    b.total = [5 * lot, 13_000_000]
+
+    def ev(e, want, **rows):
+        nonlocal n
+        got = b.apply(e)
+        assert got == want, (e, got, want)
+        for name, row in rows.items():
+            assert b.rows[{'a': a_, 'b': b_}[name]] == row, (e, name, b.rows[{'a': a_, 'b': b_}[name]], row)
+        n += 1
+    assert b.cost(512) == 2_000_000 and b.cost(513) == 2_002_000
+    ev(('limit', a_, 1, 513, 3), [0, 0, 0, 0, 3, 0])                         # 1: A asks 3 @513, 3 lots held back
+    ev(('limit', a_, 1, 514, 3), [1, COLLATERAL_SHORT, 0, 0, 0, 0])          # 2: 3 more: free base is 2 lots
+    ev(('limit', b_, 0, 515, 2), [1, COLLATERAL_SHORT, 0, 0, 0, 0])          # 3: 2 x cost(515) = 4,012,000 > 3,000,000
+    ev(('limit', b_, 0, 515, 1), [0, 0, 1, 1, 0, 513],                       # 4: 2,006,000 admitted, fills @513
+       a=[4 * lot, 12_002_000, 0, 0, 0, 0], b=[lot, 998_000, 0, 0, 0, 0])
+    ev(('withdraw', a_, ASSET_BASE, 3 * lot), [1, COLLATERAL_SHORT, 0, 0, 0, 0])  # 5: 2 lots of A's 4 are held back
+    ev(('withdraw', a_, ASSET_BASE, 2 * lot), [0, 0, 0, 0, 0, 2 * lot], a=[2 * lot, 12_002_000, 0, 2 * lot, 0, 0])
+    ev(('deposit', b_, ASSET_QUOTE, 5_000_000), [0, 0, 0, 0, 0, 5_000_000], b=[lot, 5_998_000, 0, 0, 5_000_000, 0])
+    ev(('deposit', b_, ASSET_QUOTE, 5_000_000), [0, 0, 0, 0, 0, 0], b=[lot, 5_998_000, 0, 0, 5_000_000, 0])  # 8: resent
+    ev(('limit', b_, 0, 512, 2), [0, 0, 0, 0, 2, 0])                         # 9: rests, 4,000,000 held back
+    ev(('withdraw', b_, ASSET_QUOTE, 1_998_001), [1, COLLATERAL_SHORT, 0, 0, 0, 0])
+    ev(('limit', a_, 1, 510, 4), [1, COLLATERAL_SHORT, 0, 0, 0, 0])          # 11: A's free base is 0
+    ev(('cancel', a_, 1, 513, 1), [0, 0, 0, 0, 2, 0])                        # 12: the ask of event 1 (2 left)
+    ev(('limit', a_, 1, 510, 2), [0, 0, 1, 2, 0, 1024],                      # 13: fills B's bid @512, the maker's
+       a=[0, 16_002_000, 0, 2 * lot, 0, 0], b=[3 * lot, 1_998_000, 0, 0, 5_000_000, 0])
+    assert b.total == [3 * lot, 18_000_000] and b.orders == 0
+    assert b.fills == [(9, b_, 512, 2)]
+    # A self fill moves nothing and consumes the order; a deposit without the faucet, the bridge's, a stale total.
+    ev(('limit', b_, 1, 500, 1), [0, 0, 0, 0, 1, 0])
+    ev(('limit', b_, 0, 500, 1), [0, 0, 1, 1, 0, 500], b=[3 * lot, 1_998_000, 0, 0, 5_000_000, 0])  # cost(500) 1,976,000
+    b.faucet = False
+    ev(('deposit', b_, ASSET_BASE, lot), [1, UNKNOWN_OP, 0, 0, 0, 0])
+    ev(('bridge_in', b_, ASSET_QUOTE, 6_000_000), [0, 0, 0, 0, 0, 1_000_000], b=[3 * lot, 2_998_000, 0, 0, 6_000_000, 0])
+    ev(('bridge_in', b_, ASSET_QUOTE, 4_000_000), [0, 0, 0, 0, 0, 0])
+    ev(('withdraw', b_, ASSET_QUOTE, 0), [1, BAD_QTY, 0, 0, 0, 0])
+    # The form: a cash op's asset past 1, a price on a cash op, a limit's side, a price off the grid.
+    assert b.apply_row((0, OP_WITHDRAW, 2, 0, 0, b_, 0, 0, 0, 0, 0, 1, 0, 0)) == [1, BAD_SIDE, 0, 0, 0, 0]
+    assert b.apply_row((0, OP_WITHDRAW, 1, 0, 0, b_, 5, 0, 0, 0, 0, 1, 0, 0)) == [1, BAD_FORMAT, 0, 0, 0, 0]
+    assert b.apply_row((0, OP_LIMIT, 1, 0, 0, b_, TICKS, 1, 0, 0, 0, 0, 0, 0)) == [1, BAD_PRICE, 0, 0, 0, 0]
+    n += 3
+    # The book full: the order is accepted and nothing rests (a remainder with fills always finds the slots its fills
+    # emptied); self fills then free them.
+    c = SpotBook(10, 1, 1, accounts=16, capacity=2)
+    c.rows[0][:2] = [10, 10_000]
+    c.total = [10, 10_000]
+    assert c.apply(('limit', 0, 1, 100, 1)) == [0, 0, 0, 0, 1, 0] and c.apply(('limit', 0, 1, 101, 1))[4] == 1
+    assert c.apply(('limit', 0, 1, 102, 1)) == [0, CAPACITY, 0, 0, 0, 0]
+    assert c.apply(('limit', 0, 0, 102, 3)) == [0, 0, 2, 2, 1, 201]   # 3 x cost(102) = 336 held back first
+    assert c.rows[0][:2] == [10, 10_000] and c.orders == 1 and c.free(0, ASSET_QUOTE) == 10_000 - 112
+    return n + 4
+
+
 def check_differential(seed, events, accounts=6, capacity=24):
     """Event for event against collateral_vectors.Market on random books built to hit every rule:
     self fills, refusals near the bound, capacity drops, missing and foreign cancels, deposits."""
@@ -754,6 +1162,8 @@ if __name__ == '__main__':
     result = dict(vectors_cases=cases, vectors_events=events, differential_events=differential,
                   credit_events=check_credit(),
                   oracle_cash_events=check_oracle_cash(),
+                  house_revenue_events=check_house_revenue(),
+                  spot_events=check_spot(),
                   recorded_roots_and_state=check_recorded(args.data) if args.data.exists() else None,
                   seconds=round(time.monotonic() - started, 1))
     print(json.dumps(result))

@@ -71,7 +71,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send(404, {"error": "no Solana cluster behind the bridge"})
                 wallet = seg[4]
                 return self.send(200, api.cached_view(('wallet', wallet), lambda: dict(
-                    wallet=wallet, **{k: str(v) for k, v in bridge.source.wallet_balances(wallet).items()})))
+                    wallet=wallet, **{k: (v if isinstance(v, list) else str(v)) for k, v in bridge.source.wallet_balances(wallet).items()})))
             if seg == ['v1', 'l1', 'backing']:          # reads Solana first, then takes the lock itself
                 if api.hub.bridge is None:
                     return self.send(404, {"error": "the bridge is off (--bridge)"})

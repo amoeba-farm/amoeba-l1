@@ -87,17 +87,16 @@ These are open, and none is built beyond what [bridge.md](bridge.md) and [market
 
 ## 7. Worm (maker slots)
 
-The direction for staked slots is chosen in outline: slot 0 is the house worm's; an owner above a slot minimum
-gets a slot while the GPU budget has room; a higher stake displaces the lowest when full; guard limits and the
-compute budget follow stake; slot stake is not pledged against losses; multi-market reads are free and quotes stay
-in one market; slots are numbered by stake rank after slot 0. None of it is built. Still open:
+Staked worms run on the Worm VM v2, which every validator executes in consensus beside the guarded house worm (slot
+0): owners stake AMBA bridged from Solana, register a worm on a trading sub-account, and the tick admits worms by
+stake per unit of compute while its budget has room ([worm.md](worm.md)). Still open:
 
-- The amounts: slot minimum, rates, budget per unit of stake, epoch length.
-- How profit is defined before delegation to slot stakers, and penalties.
-- Take-over when a slot's home validator is silent. The home is fixed today.
+- The amounts: the stake minimum, rates, budget per unit of stake, epoch length.
+- Displacement: a higher stake taking the place of the lowest when the registry is full is not built.
+- How profit is defined before delegation to worm stakers, and penalties.
+- Take-over when the house worm's home validator is silent. Its home is fixed today.
 - Whether a leader that omits or delays sections should face a consequence.
-- When and how the Worm VM v2 (an integer VM run by every validator) is connected to the chain, and how it
-  relates to the guarded live design. See [worm.md](worm.md).
+- Whether the guarded house worm moves onto the VM.
 - A time-based staleness bound for quotes needs agreed time, which does not exist.
 
 ## 8. Networking and release

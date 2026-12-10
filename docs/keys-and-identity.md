@@ -35,11 +35,11 @@ The Falcon code on the card is the Algorand Falcon reference arithmetic (MIT), i
 | Key | Scheme | Lifetime | Held by | Signs | Verified by |
 |---|---|---|---|---|---|
 | Validator root | Falcon-512 | Life of its key holder process | Key holder, on the card | Hot-key grants | Every card, when it loads a committee description |
-| Validator hot key | Ed25519 | One term | The term's ordering module, on the card | Votes, receipts, result certificates, term-end statements, bridge deposit observations | Every card |
-| Validator bridge key | Ed25519 | Life of its key holder process | The term's ordering module, derived on the card | Bridge release messages, withdraw facts | Solana (`amoeba_bridge` / `amoeba_carryover`), and the validator's own card for facts |
+| Validator hot key | Ed25519 | One term | The term's ordering module, on the card | Votes, receipts, result certificates, term-end statements, bridge deposit observations (USDC and AMBA), shared-USDC transfer observations | Every card |
+| Validator bridge key | Ed25519 | Life of its key holder process | The term's ordering module, derived on the card | Bridge release messages (USDC and AMBA), withdraw facts, shared-USDC transfer facts | Solana (`amoeba_bridge` / `amoeba_carryover`), and the validator's own card for facts |
 | Validator identity key | SLH-DSA-SHA2-128s | Life of its key holder process | Key holder, on the card | Term-end statements only | Every card, at the next term's opening check |
-| Account root | Falcon-512, optionally paired with SLH-DSA | Until a `ROOT_CHANGE` | The user | Grants, revocations, cash (deposit, withdraw, oracle in), root changes | Every card, at execution |
-| Account session | Ed25519 or Falcon-512 | Until revoked | The user | Trades and cancels | Every card, at execution |
+| Account root | Falcon-512, optionally paired with SLH-DSA | Until a `ROOT_CHANGE` | The user | Grants, revocations, cash (deposit, withdraw, oracle in, transfer out), root changes, Worm VM v2 registrations and controls | Every card, at execution |
+| Account session | Ed25519 or Falcon-512 | Until revoked | The user | Trades and cancels, and a worm's `PAUSE` | Every card, at execution |
 
 ## 3. Validator keys
 
@@ -131,6 +131,10 @@ again and refuses to start unless it equals the granted one
 | `amoeba/tensor/result-cert/v1` | 204 | receipts | Result certificates |
 | `amoeba/tensor/term-end/v1` | 232 | receipts | Term-end statements (section 3.5) |
 | `amoeba/bridge/deposit/v1` | 80 | receipts | Bridge deposit observations (see `bridge.md`) |
+| `amoeba/bridge/deposit-key/v1` | 112 | receipts | Opening deposit observations (see `bridge.md`) |
+| `amoeba/xfer/in/v1` | 200 | receipts | Shared-USDC transfer observations (transfer builds; see `markets.md`) |
+| `amoeba/bridge/deposit-amba/v1` | 80 | receipts | AMBA deposit observations, the figures kind 23 carries (VM-on ordering modules; see `bridge.md`) |
+| `amoeba/bridge/open-amba/v1` | 112 | receipts | The spot market's AMBA opening deposit observations (VM-on ordering modules; see `bridge.md`) |
 
 Some rows depend on build switches; the production bundle builds the Core B (`core_b_*` files; see [code-map.md](code-map.md)), batch and term-receipt paths.
 
@@ -302,13 +306,21 @@ Replays across terms are stopped by the carried root cursors and session nonce w
 | 10 | `OPEN` | 32: H(Falcon key) | The Falcon key it installs |
 | 11 | `KEY` | 481: H(key) and 449 key bytes | Unsigned |
 | 12 | Bridge deposit | 64: total, and for an opening deposit H(Falcon key) | Validators' hot keys inside (`bridge.md`) |
+| 13 | Transfer credit (shared-USDC builds) | 64: source market, sequence number, amount, the fact's hash, open tag; under the domain `amoeba/xfer/request/v1` | 3 or 4 validators' hot keys inside (`markets.md`) |
 | 15 | `GRANT_KEYED` | 64: scheme byte, 31 zeros, key or H(Falcon key) | Root |
 | 16 | `SLH_PART` | 32 + piece | Unsigned (it is a signature piece) |
 | 17 | `ROOT_CHANGE` | 64: H(new Falcon key) and new SLH key | Root |
 | 18 | `OPEN_PAIR` | 64: H(Falcon key) and SLH key | The Falcon key it installs |
+| 19 | `WORM_UPLOAD_PART` | 768: next part's id and 736 payload bytes | Unsigned (VM-on builds; `worm.md`) |
+| 20 | `WORM_REGISTER` | 64: image's first part id, sub-account | Root |
+| 21 | `WORM_CONTROL` | 64: operation, authority, worm id, argument | Root; a session for `PAUSE` |
+| 22 | `WORM_TICK` | 64: leader-stamped time | Unsigned; the leader places it |
+| 23 | `WORM_FUND` | 64: total (kind 12's form) | Validators' hot keys inside (`bridge.md`) |
 
-Kinds 13 and 14 belong to the house market maker's guard and are outside this document. `GRANT` and `GRANT_KEYED`
-need session = nonce. `OPEN`, `OPEN_PAIR` need session 0 and nonce 0; `KEY` needs session 0 and nonce 0 or 1.
+Under the authentication domain, kinds 13 and 14 belong to the house market maker's guard and are outside this
+document; the transfer credit is a kind 13 under its own domain. Kinds 19 to 23 are the Worm VM v2's (`worm.md`); the
+spot market's build also takes kind 23, as an AMBA deposit. `GRANT` and `GRANT_KEYED` need session = nonce. `OPEN`,
+`OPEN_PAIR` need session 0 and nonce 0; `KEY` needs session 0 and nonce 0 or 1.
 
 ### 4.2 Roots and opening an account
 
@@ -319,16 +331,16 @@ parts (nonce = part index 0 or 1; body = H(key) and key bytes 0..448, then 449..
 position: `KEY_INCOMPLETE` (16) if both parts are not pending, `ACCOUNT_TAKEN` (17) if the slot has a key,
 `UNFUNDED` (21) if no deposit funded the slot for that key.
 
-A slot opens only once a deposit funded it (8 December 2026: "a small deposit is required to open an account
-slot"; before, an `OPEN` alone kept a slot for good, so free requests could take every slot). The funding is an
-**opening deposit** (`bridge.md`, section 2): a bridge deposit to the keyless slot that names the key, observed on
-the key's own Solana recipient while its two `KEY` parts are pending there. It credits the slot and binds it to that
-key: the slot's root cursor holds the key's tag (`auth.cuh: funding_tag`, the hash's first 8 bytes with the low bit
-set) in its third word, which is a keyed account's revocation watermark and unused while the slot has no key. It is
-committed and carried with the cursor. Then that key's `OPEN` (or `OPEN_PAIR`) applies and sets the word back to 0
-(`auth.cuh: open_funded`). Any nonzero deposit opens; there is no minimum. A slot bound to one key takes no other
-key's opening deposit (`ACCOUNT_TAKEN`). Money in a funded slot that never opens stays there, bound to its key, until
-that key's `OPEN`. A test network's faucet build (`TC_TEST_FAUCET` and the genesis flag) opens unfunded, as before.
+A slot opens only once a deposit funded it. Without that rule an `OPEN` alone would keep a slot for good, so free
+requests could take every slot. The funding is an **opening deposit** (`bridge.md`, section 2): a bridge deposit to
+the keyless slot that names the key, observed on the key's own Solana recipient while its two `KEY` parts are pending
+there. It credits the slot and binds it to that key: the slot's root cursor holds the key's tag
+(`auth.cuh: funding_tag`, the hash's first 8 bytes with the low bit set) in its third word, which is a keyed
+account's revocation watermark and unused while the slot has no key. It is committed and carried with the cursor.
+Then that key's `OPEN` (or `OPEN_PAIR`) applies and sets the word back to 0 (`auth.cuh: open_funded`). Any nonzero
+deposit opens; there is no minimum. A slot bound to one key takes no other key's opening deposit (`ACCOUNT_TAKEN`).
+Money in a funded slot that never opens stays there, bound to its key, until that key's `OPEN`. A test network's
+faucet build (`TC_TEST_FAUCET` and the genesis flag) opens unfunded, as before.
 
 The reference client (`traffic/fixture.py`) derives an account's keys from one 32-byte seed with HKDF-SHA256 and
 the labels `amoeba-l1/root/falcon512`, `amoeba-l1/root/slh-dsa-sha2-128s` and `amoeba-l1/session/falcon512/<n>`.

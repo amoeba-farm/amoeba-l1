@@ -32,6 +32,14 @@ enum Admission : uint32_t {
   // An OPEN or OPEN_PAIR of a keyless slot that no opening deposit funded for its key (open_funded below;
   // 8 December 2026: a small deposit is required to open an account slot). No position; nothing changes.
   UNFUNDED = 21
+#if TC_WORM_VM
+  // Worm VM v2 (worm/worm_vm_auth.cuh): a v2 request or leader row the v2 rules refused (its class and code in
+  // result.control: class << 8 | code, coreb/API.md). No position, no nonce used, nothing changed. 22: 21 is UNFUNDED.
+  , WORM_REFUSED = 22
+#endif
+  // An OPEN, OPEN_PAIR or ROOT_CHANGE past its term's cap on the keys it installs (PoolCounts: OPENED_INSTALL_CAP,
+  // CHANGED_INSTALL_CAP). No position, no nonce used, nothing changed; it may be sent again in a later term.
+  , KEY_POOL_FULL = 23
 };
 // NO_FREE_SLOT (decided 12 November): a grant with every session slot held
 // by an active session is a market rejection: it takes its position, uses its
@@ -401,7 +409,13 @@ TC_FN const CashRecord* cash_record(const Receipt& r) {
 // reads it (receipts are not committed). The bridge sink tells a withdraw from oracle cash by it: their outcomes are
 // alike (core_b_bridge_sink.cuh is_applied_withdraw; security review finding 3). Without TC_COLLATERAL
 // there is no CASH request (auth_wire.cuh), so the word is always 0 (vram_stage2_layout.cu compiles this file so).
-#if TC_COLLATERAL
+#if TC_SPOT
+// The spot market: a CASH request's op and, in bits 8.., its asset (its side: 0 the quote, 1 the base), so the bridge
+// sink's release and withdraw facts count each asset's withdrawals against its own outbound total.
+TC_FN uint64_t root_receipt_word(uint32_t kind, uint8_t op, uint8_t side) {
+  return kind == CASH ? uint64_t(op) | uint64_t(side & 1u) << 8 : 0;
+}
+#elif TC_COLLATERAL
 TC_FN uint64_t root_receipt_word(uint32_t kind, uint8_t op) { return kind == CASH ? op : 0; }
 #else
 TC_FN uint64_t root_receipt_word(uint32_t, uint8_t) { return 0; }
@@ -417,7 +431,16 @@ template<uint32_t Roots> struct Genesis {
   // per scheme id (SCHEME_ED25519, SCHEME_FALCON); 0 for none. From the description's deprecation section (runtime/
   // genesis.cuh), hashed into the configuration's identity only when a market's set is not empty (committee.cuh).
   uint32_t deprecated, deprecated_pad;
-#if TC_COLLATERAL
+#if TC_SPOT
+  // The spot market at genesis (docs/markets.md): each root's base and
+  // quote (little-endian u64), the grid's lo, step and LOT (little-endian u64; the opening checks spot_grid_valid) and
+  // the faucet flag. Bound by the genesis state's root (the rows, the totals and the grid are in its market header),
+  // not by the genesis id. 16 bytes a root and 32 after them: the struct still grows by a multiple of 16.
+  uint8_t base[Roots][8], quote[Roots][8];
+  uint8_t grid_lo[8], grid_step[8], grid_lot[8];
+  uint8_t test_faucet;
+  uint8_t spot_pad[7];
+#elif TC_COLLATERAL
   // Collateral at genesis (collateral spec section 4.1: a test network may
   // allocate collateral to accounts; the faucet flag lets deposits credit).
   // Bound by the genesis state's root (the rows and the total), not by the

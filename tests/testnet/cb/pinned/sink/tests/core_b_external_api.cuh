@@ -37,6 +37,11 @@ struct Outbox {
 TC_FN void capture_fields(Result& out, auth::Admission admission, const auth::Result& result) {
   out={};
   out.admission=admission;
+#if TC_WORM_VM
+  // A v2 refusal names its class and code in result.control (worm_vm_auth.cuh; apply_with zeroes the result first, so
+  // any other MALFORMED reads 0): the sender sees why. It takes no position, and no certified root holds it.
+  if (admission==auth::WORM_REFUSED || admission==auth::MALFORMED) { out.control=result.control; return; }
+#endif
   if (admission!=auth::APPLIED) return;
   out.position=result.position;
   out.kind=result.kind;

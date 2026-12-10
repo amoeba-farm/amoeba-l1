@@ -145,8 +145,11 @@ static __device__ __noinline__ Admission apply_key(State<R,S,H>& s, const Genesi
                                                        p.signature, p.signature_len, scratch.falcon))
       return BAD_SIGNATURE;
   }
+  // The term's cap on OPENs (PoolCounts.opened): the last refusal, so the count is the OPENs that applied.
+  if (open && s.pools.opened >= OPENED_INSTALL_CAP) return KEY_POOL_FULL;
   OpenedKey* opening = open ? opened_key_alloc(p.account) : nullptr;
   if (open && !opening) return CORRUPT_STATE;
+  if (open) ++s.pools.opened;
   result.kind = p.kind;
   const uint64_t position = ++s.market.executed;
   if (p.kind == KEY) {

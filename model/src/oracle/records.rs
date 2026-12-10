@@ -14,8 +14,9 @@ pub const RING: usize = 4;
 pub const PRINTS: usize = 32;
 /// Strikes a head can hold (`max_strikes` is at most this).
 pub const STRIKES: usize = 8;
-/// Items a board holds; each brings its three components.
-pub const MAX_ITEMS: usize = 8;
+/// Items a board holds; each brings its three components (32: a board definition of the Solana markets' CFM
+/// rows has 22; components stay within a `u8` index).
+pub const MAX_ITEMS: usize = 32;
 /// Sources live on a board at once.
 pub const MAX_LIVE: usize = 96;
 /// Bytes of a head's name.

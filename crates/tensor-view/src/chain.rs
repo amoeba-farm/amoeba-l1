@@ -3,10 +3,18 @@
 //! decisions name, and a replay of its certified events (auth + market ports)
 //! for display. Tentative events are those of stored nodes that extend the
 //! committed node along a single path; they are shown, marked not final.
+//!
+//! A market with a Worm VM v2 opening (`crate::worm::Opening`) replays as a
+//! funded Core B market with kinds 19-22. There a row that is not applied
+//! (a refused v2 row, a kind-23 row, a TICK with nothing to do) takes no
+//! position, as on the chain: it is counted (`worm_refused`) and the replay
+//! goes on; an applied TICK takes its placements' positions after its own.
+//! The node's position must still be where the replay ends.
 use crate::auth::{Refused, State};
 use crate::framing::{Entry, LogReader};
 use crate::journal::{decode_command, hex, kind, Command, Id, JournalReader, Node};
-use crate::market::{reason, Tx};
+use crate::market::{reason, Tx, BID};
+use crate::worm::{Opening, WormEvent};
 use std::collections::{BTreeMap, HashMap};
 
 /// One certified (or tentative) event, as replayed.
@@ -26,6 +34,8 @@ pub struct Event {
     pub rested: u32,
     pub ms: u64,
     pub final_: bool,
+    /// A v2 row's summary (VM-on markets).
+    pub worm: Option<Box<WormEvent>>,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +52,9 @@ pub struct Fill {
     pub qty: u32,
     pub ms: u64,
     pub final_: bool,
+    /// A v2 tick's batch fill at its clearing tick: `taker` is the buyer,
+    /// `maker` the seller, `maker_position` 0 (no resting maker order).
+    pub batch: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,12 +108,25 @@ pub struct MarketChain {
     /// Bumped whenever anything shown changes.
     pub version: u64,
     quorum: (Vec<u64>, u64),
+    /// The market's Worm VM v2 opening (none: a legacy market).
+    pub opening: Option<Opening>,
+    /// Committed rows that took no position (VM-on markets).
+    pub worm_refused: u64,
 }
 
 const KEPT_ISSUES: usize = 20;
 
 impl MarketChain {
     pub fn new(genesis: Id, id: u32, weights: Vec<u64>) -> MarketChain {
+        MarketChain::with_opening(genesis, id, weights, None)
+    }
+
+    pub fn with_opening(
+        genesis: Id,
+        id: u32,
+        weights: Vec<u64>,
+        opening: Option<Opening>,
+    ) -> MarketChain {
         let total: u64 = weights.iter().sum();
         let quorum = if total == 0 { 3 } else { total * 2 / 3 + 1 };
         let mut m = MarketChain {
@@ -129,7 +155,10 @@ impl MarketChain {
             head_ms: 0,
             version: 0,
             quorum: (weights, quorum),
+            opening,
+            worm_refused: 0,
         };
+        m.state = m.opened_state();
         m.snapshots.insert(
             0,
             Snapshot {
@@ -139,6 +168,18 @@ impl MarketChain {
             },
         );
         m
+    }
+
+    /// The state the market opens with; a bad opening is a replay error (and
+    /// the legacy model, which then replays nothing).
+    fn opened_state(&mut self) -> State {
+        match State::open(self.genesis, self.id, self.opening.as_ref()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.replay_error = Some(format!("m{}: {e}", self.id));
+                State::new(self.genesis, self.id)
+            }
+        }
     }
 
     fn issue(&mut self, text: String) {
@@ -373,7 +414,9 @@ impl MarketChain {
     fn reset(&mut self) {
         self.chain.clear();
         self.on_chain.clear();
-        self.state = State::new(self.genesis, self.id);
+        self.replay_error = None;
+        self.worm_refused = 0;
+        self.state = self.opened_state();
         self.events.clear();
         self.fills.clear();
         self.snapshots.clear();
@@ -385,14 +428,20 @@ impl MarketChain {
                 live: 0,
             },
         );
-        self.replay_error = None;
     }
 
     fn replay_node(&mut self, id: Id) {
         let rec = &self.nodes[&id];
         let (node, ms) = (rec.node.clone(), rec.ms);
         let raw = rec.events.clone();
-        if node.position != self.state.market.executed + raw.len() as u64 {
+        // Every row takes a position on a legacy market; on a VM-on market
+        // one that is not applied takes none, so the node can hold more.
+        let vm = self.state.worm.is_some();
+        let most = self.state.market.executed + raw.len() as u64;
+        if node.position > most
+            || (!vm && node.position != most)
+            || node.position < self.state.market.executed
+        {
             self.replay_error = Some(format!(
                 "m{}: node {} at position {} with {} events does not follow position {}",
                 self.id,
@@ -405,12 +454,28 @@ impl MarketChain {
         }
         let mut state = self.state.clone();
         let (mut events, mut fills) = (Vec::new(), Vec::new());
-        if let Err(e) = replay_events(&mut state, &raw, id, ms, true, &mut events, &mut fills) {
-            self.replay_error = Some(format!("m{}: node {}: {e}", self.id, hex(&id)));
-            let text = self.replay_error.clone().unwrap();
-            self.issue(text);
-            return;
-        }
+        let refused = match replay_events(&mut state, &raw, id, ms, true, &mut events, &mut fills) {
+            Ok(n) if state.market.executed == node.position => n,
+            Ok(_) => {
+                self.replay_error = Some(format!(
+                    "m{}: node {} at position {}: its events end the replay at position {}",
+                    self.id,
+                    hex(&id),
+                    node.position,
+                    state.market.executed
+                ));
+                let text = self.replay_error.clone().unwrap();
+                self.issue(text);
+                return;
+            }
+            Err(e) => {
+                self.replay_error = Some(format!("m{}: node {}: {e}", self.id, hex(&id)));
+                let text = self.replay_error.clone().unwrap();
+                self.issue(text);
+                return;
+            }
+        };
+        self.worm_refused += refused;
         self.state = state;
         self.events.extend(events);
         self.fills.extend(fills);
@@ -469,14 +534,18 @@ impl MarketChain {
             return;
         }
         let mut state = self.state.clone();
+        let vm = state.worm.is_some();
         for id in path {
             let rec = &self.nodes[&id];
-            if rec.node.position != state.market.executed + rec.events.len() as u64 {
+            let most = state.market.executed + rec.events.len() as u64;
+            if rec.node.position > most || (!vm && rec.node.position != most) {
                 break;
             }
             let (mut ev, mut fi) = (Vec::new(), Vec::new());
             let mut next = state.clone();
-            if replay_events(&mut next, &rec.events, id, rec.ms, false, &mut ev, &mut fi).is_err() {
+            if replay_events(&mut next, &rec.events, id, rec.ms, false, &mut ev, &mut fi).is_err()
+                || next.market.executed != rec.node.position
+            {
                 break;
             }
             state = next;
@@ -507,8 +576,11 @@ fn refused(r: Refused) -> String {
     format!("{r:?}")
 }
 
-/// Replay a node's events in order. Every event of a certified node was
-/// APPLIED on the GPU; a refusal here is reported, never skipped.
+/// Replay a node's events in order. On a legacy market every event of a
+/// certified node was APPLIED on the GPU; a refusal here is reported, never
+/// skipped. On a VM-on market a row that is not applied takes no position, as
+/// on the chain: counted (the result) and skipped; a refusal that only a
+/// broken replay gives (CORRUPT_STATE, POSITION_EXHAUSTED) is still an error.
 pub fn replay_events(
     state: &mut State,
     raw: &[Vec<u8>],
@@ -517,14 +589,25 @@ pub fn replay_events(
     final_: bool,
     events: &mut Vec<Event>,
     fills: &mut Vec<Fill>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    let mut not_applied = 0;
     for (i, bytes) in raw.iter().enumerate() {
-        let a = state.apply(bytes).map_err(|r| {
-            format!(
-                "event {i} refused by the replay ({}); certified history must apply",
-                refused(r)
-            )
-        })?;
+        let a = match state.apply(bytes) {
+            Ok(a) => a,
+            Err(r)
+                if state.worm.is_some()
+                    && !matches!(r, Refused::CorruptState | Refused::PositionExhausted) =>
+            {
+                not_applied += 1;
+                continue;
+            }
+            Err(r) => {
+                return Err(format!(
+                    "event {i} refused by the replay ({}); certified history must apply",
+                    refused(r)
+                ))
+            }
+        };
         let o = a.outcome.clone().unwrap_or_default();
         events.push(Event {
             position: a.position,
@@ -542,10 +625,30 @@ pub fn replay_events(
                 reason::OK
             },
             filled: o.filled,
-            rested: o.rested,
+            // An applied v2 row's code (its leaf's `rested`).
+            rested: a.worm.as_ref().map_or(o.rested, |w| w.code),
             ms,
             final_,
+            worm: a.worm.clone(),
         });
+        // A tick's batch fills, at its clearing tick.
+        if let Some(t) = a.worm.as_ref().and_then(|w| w.tick.as_ref()) {
+            for (n, &(buyer, seller, lots)) in t.fills.iter().enumerate() {
+                fills.push(Fill {
+                    taker_position: a.position,
+                    n: n as u32,
+                    taker_account: buyer,
+                    taker_side: BID,
+                    maker_account: seller,
+                    maker_position: 0,
+                    price: u32::from(t.clearing_tick.unwrap_or(0)),
+                    qty: lots,
+                    ms,
+                    final_,
+                    batch: true,
+                });
+            }
+        }
         if let (Some(t), Some(out)) = (a.parsed.trade, a.outcome) {
             for (n, f) in out.fills.iter().enumerate() {
                 fills.push(Fill {
@@ -559,11 +662,12 @@ pub fn replay_events(
                     qty: f.qty,
                     ms,
                     final_,
+                    batch: false,
                 });
             }
         }
     }
-    Ok(())
+    Ok(not_applied)
 }
 
 /// One genesis: the log and every market in it.
@@ -573,6 +677,8 @@ pub struct GenesisChain {
     pub markets: BTreeMap<u32, MarketChain>,
     weights: Vec<u64>,
     pub log_error_reported: bool,
+    /// Worm VM v2 openings by market id (the `--worm-vm-open` input).
+    pub openings: BTreeMap<u32, Opening>,
 }
 
 impl GenesisChain {
@@ -583,7 +689,22 @@ impl GenesisChain {
             markets: BTreeMap::new(),
             weights,
             log_error_reported: false,
+            openings: BTreeMap::new(),
         }
+    }
+
+    pub fn with_openings(mut self, openings: BTreeMap<u32, Opening>) -> GenesisChain {
+        self.openings = openings;
+        self
+    }
+
+    fn market(&self, genesis: Id, id: u32) -> MarketChain {
+        MarketChain::with_opening(
+            genesis,
+            id,
+            self.weights.clone(),
+            self.openings.get(&id).cloned(),
+        )
     }
 
     /// Log bytes that arrived at `ms` (unix milliseconds).
@@ -598,18 +719,23 @@ impl GenesisChain {
                 let g: Id = e.record[32..64].try_into().unwrap();
                 self.genesis = Some(g);
                 // Markets declared from genesis.json before any record named the chain.
-                for m in self.markets.values_mut() {
-                    if m.validators.is_empty() {
-                        *m = MarketChain::new(g, m.id, self.weights.clone());
-                    }
+                let ids: Vec<u32> = self
+                    .markets
+                    .values()
+                    .filter(|m| m.validators.is_empty())
+                    .map(|m| m.id)
+                    .collect();
+                for id in ids {
+                    let m = self.market(g, id);
+                    self.markets.insert(id, m);
                 }
             }
             let genesis = self.genesis.unwrap_or([0; 32]);
-            let weights = self.weights.clone();
-            self.markets
-                .entry(e.market)
-                .or_insert_with(|| MarketChain::new(genesis, e.market, weights))
-                .ingest(&e, ms);
+            if !self.markets.contains_key(&e.market) {
+                let m = self.market(genesis, e.market);
+                self.markets.insert(e.market, m);
+            }
+            self.markets.get_mut(&e.market).unwrap().ingest(&e, ms);
         }
     }
 
@@ -617,10 +743,10 @@ impl GenesisChain {
     pub fn declare(&mut self, ids: &[u32]) {
         let genesis = self.genesis.unwrap_or([0; 32]);
         for &id in ids {
-            let weights = self.weights.clone();
-            self.markets
-                .entry(id)
-                .or_insert_with(|| MarketChain::new(genesis, id, weights));
+            if !self.markets.contains_key(&id) {
+                let m = self.market(genesis, id);
+                self.markets.insert(id, m);
+            }
         }
     }
 

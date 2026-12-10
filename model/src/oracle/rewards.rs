@@ -34,6 +34,24 @@ pub(crate) fn fund(o: &mut Oracle<'_>, who: &Id, product: &[u8; 32], amount: u64
     o.put(keys::epoch(product, month), &epoch)
 }
 
+/// The house's revenue (`Call::HouseRevenue`): `amount` the chain moved from the credit owner's row into the oracle is
+/// `who`'s oracle cash (a CashIn's effect), then funds `product`'s board exactly as `Fund` does. A board that cannot
+/// take it (none for `product`) leaves the cash with `who` and nothing else changed: the chain's oracle_in and the
+/// oracle's cash moved in stay equal either way.
+pub(crate) fn house_revenue(
+    o: &mut Oracle<'_>,
+    who: &Id,
+    product: &[u8; 32],
+    amount: u64,
+) -> Res<()> {
+    o.list.take_in(who, amount)?;
+    let kept = o.list.clone();
+    if fund(o, who, product, amount).is_err() {
+        *o.list = kept;
+    }
+    Ok(())
+}
+
 pub(crate) fn claim_rewards(
     o: &mut Oracle<'_>,
     who: &Id,

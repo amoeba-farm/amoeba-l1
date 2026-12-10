@@ -153,6 +153,18 @@ if [[ ${TC_WORM_GUARD:-0} == 1 ]]; then
   ordering+=(TC_WORM_GUARD)
   extra_entries+=,tc_live_sink_worm_assign,tc_live_sink_worm_slot
 fi
+# Worm VM v2 in core B (docs/worm.md, section 6): kinds 19-21 and the leader's tick groups (22, 23), the v2 bank in
+# the state, the authority fold while a worm is active. Off by default; the market's opening
+# (tc_live_sink_worm_vm_open) names its owners' funds, allocations and parameters.
+if [[ ${TC_WORM_VM:-0} == 1 ]]; then
+  sink+=(TC_WORM_VM)
+  ordering+=(TC_WORM_VM)
+  extra_entries+=,tc_live_sink_worm_vm_open,tc_live_sink_worm_vm_read
+  # Slice 3 (recovery): the bank's section at a term end, and its place in a checkpoint's snapshot.
+  extra_entries+=,tc_live_sink_worm_vm_export,tc_live_sink_worm_vm_layout
+  # The integrated tick's phase times (TEST evidence: service/test_worm_vm_card.sh latency).
+  extra_entries+=,tc_live_sink_worm_vm_timing
+fi
 # Step 5, the proposed state (docs/worm.md): followers run v12's speculation
 # (off under TC_CB_CHECK_BEFORE_MATCH) and the worm view may read its result. Its own switch, off by default.
 if [[ ${TC_WORM_PROPOSED:-0} == 1 ]]; then
@@ -187,7 +199,8 @@ export PINNED_ORDERING_DEFINES SINK_EXTRA_FLAGS
 # tc_live_sink_checkpoint_*: background checkpoints (docs/runtime.md).
 export SINK_EXTRA_ENTRIES=tc_live_sink_checkpoint_size,tc_live_sink_checkpoint_attach,tc_live_sink_checkpoint_stats,tc_live_sink_checkpoint_layout,tc_live_sink_checkpoint_committed,tc_live_sink_authority,tc_live_sink_open_sessions,tc_live_sink_root_leaves,tc_live_sink_end_fields,tc_live_sink_check_opening,tc_live_sink_opened_check,tc_live_sink_result_board,tc_live_sink_result_fault,tc_live_sink_bridge_config,tc_live_sink_bridge_turn,tc_live_sink_bridge_opened,tc_live_sink_bridge_pending,tc_live_copy_ahead_stats,tc_live_follower_exec_mode,tc_live_retry_facts,tc_live_kept_slot_stats,tc_live_refusal_equivalence_stats$extra_entries
 if [[ ${TC_MARKET_TRANSFER:-0} == 0 && ${TC_TEST_FAUCET:-0} == 0 &&
-      " $SINK_EXTRA_FLAGS " == *' -DTC_SERVICE_OPENING=1 '* ]]; then
+      " $SINK_EXTRA_FLAGS " == *' -DTC_SERVICE_OPENING=1 '* && " $SINK_EXTRA_FLAGS " != *' -DTC_SPOT=1 '* ]]; then
+  # (A spot sink has no shared USDC registry to activate: core_b_live_sink.cu leaves the kernel out under TC_SPOT.)
   SINK_EXTRA_ENTRIES+=,tc_live_sink_activate_transfer
 fi
 export PINNED_PROFILE_OVERLAY="$cb/traffic/arrival-mixed-profile.json"

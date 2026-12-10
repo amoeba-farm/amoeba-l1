@@ -1,0 +1,616 @@
+{
+ "profile": "production-credit-vm",
+ "doc": "docs/building.md; docs/markets.md (the credit pool); docs/worm.md (Worm VM v2)",
+ "build": {
+  "TC_TEST_FAUCET": "0",
+  "TC_OPEN_CLIENTS": "1",
+  "TC_TRAFFIC_ROOTS": "100000",
+  "TC_TRAFFIC_SESSIONS": "131072",
+  "TC_CB_EDGE_SIGNATURE": "1",
+  "EXTRA_SINK_FLAGS": "-DTC_SERVICE_OPENING=1 -DTC_CB_TERM_RANGE_RING=1",
+  "TC_ROW_PROOFS": "1",
+  "TC_CB_REFUSED_CONTROLS": "1",
+  "TC_WIDE_BOOK": "0",
+  "EXTRA_ORDERING_DEFINES": "-DTC_CB_TERM_RANGE_RING=1 -DTC_CB_TERM_RANGE_CAP=129",
+  "TC_WORM_VIEW": "1",
+  "TC_WORM_GUARD": "1",
+  "TC_TERM_NODISK": "1",
+  "TC_CREDIT": "1",
+  "TC_ORACLE_CASH": "1",
+  "TC_WORM_VM": "1"
+ },
+ "compiled": {
+  "TC_TEST_FAUCET": {
+   "decision": "off",
+   "value": "0",
+   "why": "decision 6: deposits only from the validators' quorum (kind 12)"
+  },
+  "TC_CB_TEST_PARALLEL_OPENING": {
+   "decision": "keep",
+   "value": "1",
+   "why": "sink: admits the bootstrap's grant runs in parallel; engine path compiled into the qualified sink (build-sparse-arrival.sh)"
+  },
+  "TC_CB_TEST_STATE_BANK": {
+   "decision": "keep",
+   "value": "1",
+   "why": "sink: the state bank TC_TERM_TEST_STATE_BANK selects; pinned sink argument"
+  },
+  "TC_CB_EXEC_DIAG": {
+   "decision": "keep",
+   "value": "1",
+   "why": "sink: stage counters compiled in (pinned argument); read only with TC_TERM_LIVE_EXEC_DIAG=1, which is 0"
+  },
+  "TC_TEST_RING_SLOTS": {
+   "decision": "keep",
+   "value": "64",
+   "why": "sink: bound of the transport send loop (pinned argument)"
+  },
+  "TC_CB_ROW_PROOFS": {
+   "decision": "keep",
+   "value": "1",
+   "why": "row proofs (TC_ROW_PROOFS=1): each reply row with its receipt leaf and audit path to the certified receipt root (TC/api-proof/v1); the gateway requires them (bundle profile TC_TERM_ROW_PROOFS=1)"
+  }
+ },
+ "environment": {
+  "TC_TERM_REPLY_FORMAT": "1",
+  "TC_TERM_RESULT_CERTIFICATES": "1",
+  "TC_SERVICE_OPENING": "1",
+  "TC_TERM_EDGE_SIGNATURE": "0",
+  "TC_TERM_LIVE_EXEC_DIAG": "0",
+  "TC_TERM_PROGRESS_DUMP": "1",
+  "TC_TERM_RANGE_RING": "129",
+  "TC_TERM_RANGE_CLOSE_WAIT_US": "2000",
+  "TC_TERM_RANGE_CLOSE_MIN_ROWS": "1",
+  "TC_TERM_NODISK": "1",
+  "TC_NATIVE_WAL_MASK": "0",
+  "TC_TERM_LIVE_FLUSH_DURABLE_VOTE": "0",
+  "TC_TERM_WAIT_ECHO_ROLES": "0",
+  "TC_TERM_FUNDED_MAPPED_BODY_ECHO": "0",
+  "TC_TERM_FUNDED_ARCHIVE_EARLY": "0",
+  "TC_TERM_FUNDED_LEADER_EARLY_ARCHIVE": "0",
+  "TC_TERM_FUNDED_ARCHIVE_FAST": "1",
+  "TC_TERM_ROW_PROOF_BLOCKS": "32",
+  "TC_TERM_PUBLIC_RANGE_CAP": "4096",
+  "TC_TERM_LIVE_EXEC_BLOCKS_BY_ROLE": "48,64,64,64"
+ },
+ "bundle_environment": {
+  "TC_TERM_OPEN_CLIENTS": "1",
+  "TC_TERM_ROW_PROOFS": "1",
+  "TC_TERM_NODISK": "1"
+ },
+ "service": {
+  "accounts": 100000,
+  "backed": true,
+  "bridge_mode": "validators",
+  "relay": true,
+  "legacy_signing": false,
+  "test_faucet": false,
+  "certificates": true,
+  "open_from": true,
+  "weights": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "house_worm": true,
+  "oracle": true,
+  "oracle_feed": true,
+  "oracle_mark": true,
+  "credit": true,
+  "oracle_cash": true,
+  "credit_stakes": true,
+  "credit_price_feed": true,
+  "credit_claims": true,
+  "bridge_required": false,
+  "bridge_required_why": "no --bridge is allowed: deposits closed (production on 2 December: nothing enters or leaves the chain, no validator observes Solana); a bridge, when given, is the validators' on devnet only"
+ },
+ "switches": {
+  "TC_API_BENCH_CATCHUP_RATE": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_COMPACT_RESULTS": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_GSO": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_GSO_SEGMENTS": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_MIXED_GROUPS": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_REPAIR_MS": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_RX_SPIN_US": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_API_BENCH_SPIN_US": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only by the bench client (cb_term_api_body_bound.cc); the gateway is the service's client"
+  },
+  "TC_TERM_EDGE_TEST_DROP_ONE": {
+   "decision": "remove",
+   "value": null,
+   "why": "drops one edge denial on purpose (edge admission is off anyway)"
+  },
+  "TC_TERM_FUNDED_MAPPED_BODY_ECHO_FAULT": {
+   "decision": "off",
+   "value": "0",
+   "why": "fault test of the mapped body echo, a path that is off"
+  },
+  "TC_TERM_TEST_ACK_DELAY_MS": {
+   "decision": "off",
+   "value": "0",
+   "why": "fault test: delays the leader's archive ACK of one range"
+  },
+  "TC_TERM_TEST_ACK_DELAY_RANGE": {
+   "decision": "remove",
+   "value": null,
+   "why": "names the range for ACK_DELAY_MS, which is off"
+  },
+  "TC_TERM_TEST_AHEAD_INTERIOR_TX": {
+   "decision": "off",
+   "value": "0",
+   "why": "ahead interior staging: static-order bodies only, not arrival"
+  },
+  "TC_TERM_TEST_API_INPUT_TMPFS": {
+   "decision": "remove",
+   "value": null,
+   "why": "the bench client's corpus copy in shared memory; no bench client here"
+  },
+  "TC_TERM_TEST_API_SAMPLES_TMPFS": {
+   "decision": "remove",
+   "value": null,
+   "why": "the bench client's latency samples in shared memory; no bench client here"
+  },
+  "TC_TERM_TEST_API_SAMPLE_EXPORT": {
+   "decision": "remove",
+   "value": null,
+   "why": "the bench client's sample export; the service runs no bench client"
+  },
+  "TC_TERM_TEST_BULK_COHORT": {
+   "decision": "off",
+   "value": "0",
+   "why": "bulk cohorts conflict with mixed arrival (the driver refuses both)"
+  },
+  "TC_TERM_TEST_BULK_DRAIN_TURNS": {
+   "decision": "keep",
+   "value": "4",
+   "why": "leader drains sealed mixed bodies in 4 turns; engine path, qualified value"
+  },
+  "TC_TERM_TEST_BULK_LAUNCH_IDLE_US": {
+   "decision": "keep",
+   "value": "100",
+   "why": "bulk launch worker idle recheck; engine path, qualified value"
+  },
+  "TC_TERM_TEST_BULK_LAUNCH_WAKE_US": {
+   "decision": "keep",
+   "value": "100",
+   "why": "bulk launch worker wake; engine path, qualified value"
+  },
+  "TC_TERM_TEST_BULK_RING": {
+   "decision": "keep",
+   "value": "1",
+   "why": "detached bulk body ring (mixed detached bulk requires it); engine path, qualified value"
+  },
+  "TC_TERM_TEST_BULK_STREAM_HIGH_PRIORITY": {
+   "decision": "keep",
+   "value": "1",
+   "why": "bulk sender on a high-priority CUDA stream; engine path, qualified value"
+  },
+  "TC_TERM_TEST_COMPACT_GROUPS": {
+   "decision": "keep",
+   "value": "1",
+   "why": "compact API request groups on the leader; engine path, qualified value"
+  },
+  "TC_TERM_TEST_COMPACT_RESULTS": {
+   "decision": "renamed",
+   "value": null,
+   "why": "renamed TC_TERM_REPLY_FORMAT (=1, compact rows TC/api-result/v2 that the gateway and clients parse); the driver reads the new name"
+  },
+  "TC_TERM_TEST_DENOMINATOR_MODE": {
+   "decision": "keep",
+   "value": "2",
+   "why": "sink denominator mode the receipts were qualified with; engine path, qualified value"
+  },
+  "TC_TERM_TEST_DETACHED_REPLY": {
+   "decision": "keep",
+   "value": "1",
+   "why": "replies from a detached reply bridge (the service's reply path); engine path, qualified value"
+  },
+  "TC_TERM_TEST_DETACHED_WAKE_US": {
+   "decision": "keep",
+   "value": "1000",
+   "why": "detached reply recheck; engine path, qualified value"
+  },
+  "TC_TERM_TEST_EARLY_ARCHIVE_SELECTION": {
+   "decision": "off",
+   "value": "0",
+   "why": "TAP1 wait-echo followers only; not this path"
+  },
+  "TC_TERM_TEST_EXECUTION_NOTICE": {
+   "decision": "keep",
+   "value": "1",
+   "why": "mapped leader execution notices (replies and the sink worker wait on them); engine path, qualified value"
+  },
+  "TC_TERM_TEST_EXEC_THREADS_BY_ROLE": {
+   "decision": "keep",
+   "value": "256,256,256,256",
+   "why": "execution kernel width per role; engine path, qualified value"
+  },
+  "TC_TERM_TEST_FAST_PRIVATE_COMMIT": {
+   "decision": "off",
+   "value": "0",
+   "why": "private-prefix fast commit: removed in check-before-match builds"
+  },
+  "TC_TERM_TEST_FLIGHT": {
+   "decision": "keep",
+   "value": "11",
+   "why": "ranges in flight (8 or 11, both tested); engine path, qualified value"
+  },
+  "TC_TERM_TEST_FOLLOWER_EXEC_MODE": {
+   "decision": "keep",
+   "value": "3",
+   "why": "follower execution mode; engine path, qualified value"
+  },
+  "TC_TERM_TEST_HYBRID_TX": {
+   "decision": "keep",
+   "value": "2",
+   "why": "leader bridge transmit mode; engine path, qualified value"
+  },
+  "TC_TERM_TEST_INGRESS_AUTH_BLOCKS": {
+   "decision": "keep",
+   "value": "16",
+   "why": "ingress signature worker stripes; engine path, qualified value"
+  },
+  "TC_TERM_TEST_INGRESS_SIGNATURES": {
+   "decision": "keep",
+   "value": "1",
+   "why": "ingress signature checks inline on the leader (mode 1); engine path, qualified value"
+  },
+  "TC_TERM_TEST_INPUT_DEVICE_CHILD_TURNS": {
+   "decision": "remove",
+   "value": null,
+   "why": "no reader in the driver, host or cards (left in the pinned profile)"
+  },
+  "TC_TERM_TEST_INPUT_DEVICE_LEASE_US": {
+   "decision": "remove",
+   "value": null,
+   "why": "no reader in the driver, host or cards (left in the pinned profile)"
+  },
+  "TC_TERM_TEST_INPUT_LAUNCH_WAKE_US": {
+   "decision": "keep",
+   "value": "100",
+   "why": "independent ingress graph launcher; engine path, qualified value"
+  },
+  "TC_TERM_TEST_INPUT_LOOKAHEAD": {
+   "decision": "keep",
+   "value": "1",
+   "why": "one successor ingress graph (needs the launcher); engine path, qualified value"
+  },
+  "TC_TERM_TEST_KEPT_SLOT_STATS": {
+   "decision": "off",
+   "value": "0",
+   "why": "end-of-term counter for the comparison runs (kept_slot_comparisons); nothing reads it"
+  },
+  "TC_TERM_TEST_LEADER_FALLBACK_MODE": {
+   "decision": "keep",
+   "value": "3",
+   "why": "leader fallback execution mode; engine path, qualified value"
+  },
+  "TC_TERM_TEST_MAILBOX_BODY_GROUPS": {
+   "decision": "off",
+   "value": "0",
+   "why": "needs fixed ingress extents; arrival mode has none"
+  },
+  "TC_TERM_TEST_MIXED_API_GRID_RX": {
+   "decision": "keep",
+   "value": "1",
+   "why": "arrival grid receive (the grid prefix needs it); engine path, qualified value"
+  },
+  "TC_TERM_TEST_MIXED_INTERIOR": {
+   "decision": "off",
+   "value": "0",
+   "why": "mixed-interior transport: not the qualified arrival path"
+  },
+  "TC_TERM_TEST_MIXED_PINNED_NATIVE": {
+   "decision": "keep",
+   "value": "1",
+   "why": "pinned native mixed archives; engine path, qualified value"
+  },
+  "TC_TERM_TEST_MIXED_PREPARED_EMPTY": {
+   "decision": "keep",
+   "value": "1",
+   "why": "durable empty archive paths (pinned native needs it); engine path, qualified value"
+  },
+  "TC_TERM_TEST_NATIVE_STRIPE_SPLIT": {
+   "decision": "off",
+   "value": "0",
+   "why": "needs ahead interior staging, which is off"
+  },
+  "TC_TERM_TEST_NATIVE_TX_WAVES": {
+   "decision": "keep",
+   "value": "1",
+   "why": "cooperative native TX waves (arrival interior needs it); engine path, qualified value"
+  },
+  "TC_TERM_TEST_NEXT_COMMIT_CERT": {
+   "decision": "remove",
+   "value": null,
+   "why": "no reader in the driver, host or cards (left in the pinned profile)"
+  },
+  "TC_TERM_TEST_OBSERVER_QUIET_US": {
+   "decision": "keep",
+   "value": "500",
+   "why": "observer quiet lease; engine path, qualified value"
+  },
+  "TC_TERM_TEST_PACKED_DUPLICATE_BYPASS": {
+   "decision": "off",
+   "value": "0",
+   "why": "packed body receive only; off on the arrival path"
+  },
+  "TC_TERM_TEST_PACK_INGRESS": {
+   "decision": "off",
+   "value": "0",
+   "why": "packed ingress tiles: off on the arrival path"
+  },
+  "TC_TERM_TEST_PEER_CREDIT_DRAIN": {
+   "decision": "off",
+   "value": "0",
+   "why": "needs window credit, which is off"
+  },
+  "TC_TERM_TEST_PRIVATE_PREFIX": {
+   "decision": "keep",
+   "value": "0",
+   "why": "mode 0 is not \"unset\": it runs the private gate check the check-before-match sink was qualified with (1 fails the term; unset skips the gate)"
+  },
+  "TC_TERM_TEST_PROGRESS_FAULT": {
+   "decision": "remove",
+   "value": null,
+   "why": "no reader left in the driver (an old fault test)"
+  },
+  "TC_TERM_TEST_READY_AFTER_INIT": {
+   "decision": "keep",
+   "value": "1",
+   "why": "endpoint reports ready after its card init; engine path, qualified value"
+  },
+  "TC_TERM_TEST_RECEIPT_ROLLING_FUSION": {
+   "decision": "keep",
+   "value": "2",
+   "why": "receipt rolling fusion mode the receipts were qualified with; engine path, qualified value"
+  },
+  "TC_TERM_TEST_REFUSAL_EQUIVALENCE_STATS": {
+   "decision": "off",
+   "value": "0",
+   "why": "end-of-term counter (corrected_nonce_refusals); nothing reads it"
+  },
+  "TC_TERM_TEST_REPLY_LAUNCH_WORKER": {
+   "decision": "keep",
+   "value": "1",
+   "why": "independent reply launcher; engine path, qualified value"
+  },
+  "TC_TERM_TEST_RESULT_FAULT": {
+   "decision": "remove",
+   "value": null,
+   "why": "certificate fault test: flips a bit of one validator's signed state root"
+  },
+  "TC_TERM_TEST_ROSTER": {
+   "decision": "remove",
+   "value": null,
+   "why": "patches the sink's roster (gaps doc 14(c) test)"
+  },
+  "TC_TERM_TEST_ROW_TAMPER": {
+   "decision": "remove",
+   "value": null,
+   "why": "row-proof fault test: the leader's sink changes a proved row (the gateway must refuse it)"
+  },
+  "TC_TERM_TEST_SCALAR_RX_SLICE": {
+   "decision": "keep",
+   "value": "64",
+   "why": "scalar receive slice (packets); engine path, qualified value"
+  },
+  "TC_TERM_TEST_SHARED_ENDPOINT_ROLE_MASK": {
+   "decision": "remove",
+   "value": null,
+   "why": "acts only at 1,024 accounts or fewer; inert at 100,000"
+  },
+  "TC_TERM_TEST_SINK_LAUNCH_WAKE_US": {
+   "decision": "keep",
+   "value": "100",
+   "why": "sink execution worker wake; engine path, qualified value"
+  },
+  "TC_TERM_TEST_SPAN_BLOCKS": {
+   "decision": "keep",
+   "value": "16",
+   "why": "span sender blocks (TC_TERM_MIXED_SPAN_TX); engine path, qualified value"
+  },
+  "TC_TERM_TEST_SPARSE_RETRY_FACTS": {
+   "decision": "keep",
+   "value": "1",
+   "why": "sink retry-facts mode (TC_CB_SPARSE_RETRY_FACTS is compiled); engine path, qualified value"
+  },
+  "TC_TERM_TEST_SPARSE_REWANT": {
+   "decision": "off",
+   "value": "0",
+   "why": "follower re-want experiment, off in the qualified run"
+  },
+  "TC_TERM_TEST_SPLIT_FOLLOWERS": {
+   "decision": "off",
+   "value": "0",
+   "why": "follower socket split experiment, off in the qualified run"
+  },
+  "TC_TERM_TEST_STATE_BANK": {
+   "decision": "keep",
+   "value": "1",
+   "why": "sink state bank (TC_CB_TEST_STATE_BANK is compiled); engine path, qualified value"
+  },
+  "TC_TERM_TEST_WAL_SIGN_IDLE_US": {
+   "decision": "keep",
+   "value": "1000",
+   "why": "vote signer idle recheck (roles 2, 3); engine path, qualified value"
+  },
+  "TC_TERM_TEST_WAL_SIGN_PHASES": {
+   "decision": "keep",
+   "value": "3",
+   "why": "vote signer phases (roles 2, 3); engine path, qualified value"
+  },
+  "TC_TERM_TEST_WAL_SIGN_WAKE_US": {
+   "decision": "keep",
+   "value": "100",
+   "why": "vote signer wake (roles 2, 3); engine path, qualified value"
+  },
+  "TC_TERM_TEST_WINDOW_CREDIT": {
+   "decision": "off",
+   "value": "0",
+   "why": "window credit conflicts with mixed detached bulk (the driver refuses both)"
+  },
+  "TC_TERM_TEST_WINDOW_CREDIT_MASK": {
+   "decision": "remove",
+   "value": null,
+   "why": "read only with TC_TERM_TEST_WINDOW_CREDIT=1, which is off"
+  },
+  "TC_TEST_OVERLAP_INPUT_TILES": {
+   "decision": "off",
+   "value": "0",
+   "why": "overlapped input hashing needs edge admission, which is off"
+  }
+ },
+ "nodisk": {
+  "why": "No disk on the path (since 20 November; docs/runtime.md): the build compiles TC_TERM_NODISK with the issued fast key (TC_TERM_NODISK_ISSUED_KEY: the key holders), the environment runs it. Votes: every validator records each vote in a ring in its own process memory, acknowledges, signs and sends it in the same turn; a background thread copies the ring to the vote file. Bodies: the card acknowledges a verified body from its own held bytes (the held ack); four background writers archive the host's copy (O_DSYNC, read back), which nothing on the path waits for. Refused here: TC_TERM_NODISK=0 (the archive switches TC_TERM_FUNDED_ARCHIVE_DSYNC/FAST/PREPARE_PATHS then gate PREPARE on a synced readback), the native vote WAL (TC_NATIVE_WAL_MASK) and TC_TERM_LIVE_FLUSH_DURABLE_VOTE=1 (a vote waits for its record on disk), readback echoes (TC_TERM_WAIT_ECHO_ROLES, TC_TERM_FUNDED_MAPPED_BODY_ECHO) and the draft archive path (its counted bodies skip the execution spill's room check under the range ring). TC_TERM_FUNDED_ARCHIVE_FAST=1 is pinned (the held ack reads each body into the pinned archive buffers; the driver refuses no-disk without it), TC_TERM_NODISK_LIBRARY must be the bundle's own library and TC_TERM_NODISK_ARCHIVE_BYTES lies in the profile's ranges.",
+  "positive": {
+   "TC_TERM_CHECKPOINT_S": "background checkpoints (docs/runtime.md): every validator writes its committed state at most this many seconds apart, off the path; 0 (none) is refused: it would leave the whole term since its opening in the whole-machine power-loss window"
+  },
+  "bundle_files": {
+   "TC_TERM_NODISK_LIBRARY": "bin/libnodisk-vote.so"
+  },
+  "bundle_files_why": "the background vote-file writer is the bundle's own host library (pinned/build.sh), never one named by --set: the no-disk driver loads it by this name and refuses one without nodisk_start_ring"
+ },
+ "worm_on": {
+  "why": "Worm ON at release: the build's TC_WORM_VIEW=1 and TC_WORM_GUARD=1 and service.house_worm true; start.sh adds the gateway flags from L1SVC_HOUSE_WORM (the funded house account) and L1SVC_WORM_DIR (libworm.so, house0.model). Verified on the cards (08a50ef2c)",
+  "build": {
+   "TC_WORM_VIEW": "1",
+   "TC_WORM_GUARD": "1"
+  },
+  "service_flags": [
+   "--house-worm ACCOUNT (a funded account: quotes are post-only)",
+   "--house-worm-chain (needs a TC_WORM_GUARD + TC_WORM_VIEW bundle)",
+   "--worm-lib PATH/libworm.so (tensor/worm/worm.cu built with -DWORM_LIB)",
+   "--worm-model PATH/house0.model (worm.py house0, sha256 d3b032fa...)"
+  ],
+  "environment_optional": [
+   "TC_TERM_OPERATOR_IPV4",
+   "TC_TERM_OPERATOR_PORT (when the gateway is not 127.0.0.1 at --api-port)"
+  ],
+  "never": [
+   "HOUSE_WORM_GATEWAY_SIGNS (TEST only: recipe keys)"
+  ],
+  "notes": "slot 0; home follower 1 signs sections on the card"
+ },
+ "oracle_on": {
+  "why": "Oracle updates and settlement at expiry (docs/oracle.md): each validator's oracle service beside it (tensor-oracle-svc: both lists, the Solana oracle's rules), its ring file posted by the validator's driver into the card's import ring (TC_TERM_ORACLE_RING, which service.py sets per market from --oracle), notes in each market chain's committed stream, the close and settle imports, the card's payout pass. start.sh adds the gateway flags from L1SVC_ORACLE_SERVICE (the binary) and L1SVC_ORACLE_DIR (default $L1SVC/oracle).",
+  "service_flags": [
+   "--oracle DIR (the markets' definitions, the services' keys and files)",
+   "--oracle-service PATH/tensor-oracle-svc (tensor/model)"
+  ],
+  "environment_set": [
+   "TC_TERM_ORACLE_RING"
+  ],
+  "refused": [
+   "--oracle-test (a TEST clock)"
+  ]
+ },
+ "credit_on": {
+  "why": "Staked AMBA backs the house maker, with the same utilization rule as the Solana program (docs/markets.md): production's profile plus the build's TC_CREDIT=1 (the market's credit line, the credit import, the rules for the credit owner, the short settlement and the withdrawals after it), the house worm's account as the credit owner (service.house_worm, --house-worm-chain: it quotes through WORM_PLACE only) and the pool on: its log and one tensor-credit-svc a validator beside the oracle's services, each one's ring file posted by the validator's driver into the card's import ring (TC_TERM_CREDIT_RING, which service.py sets per market from --credit). start.sh adds the gateway flags from L1SVC_CREDIT_SVC (the binary) and L1SVC_CREDIT_DIR (default $L1SVC/credit).",
+  "build": {
+   "TC_CREDIT": "1"
+  },
+  "service_flags": [
+   "--credit DIR (the pool log DIR/pool.log, the services' ring files and status)",
+   "--credit-svc PATH/tensor-credit-svc (tensor/model)",
+   "--house-worm ACCOUNT --house-worm-chain (the credit owner)",
+   "--credit-stakes SNAPSHOT (bridge/carryover/snapshot-2026-12-03.json: the carryover's staked entries in the pool genesis, under each Solana owner until claimed)",
+   "--credit-price-feed RPC (meteora_price.py: the Meteora AMBA/SOL pool times Pyth SOL/USD's EMA, Solana mainnet read-only, as the Solana program)",
+   "--credit-feed-s S (60 to 300; default 120)",
+   "--credit-claims 6EkSbgEH4S2iRsQsrUSeZ2gcc4TDtGy9KqJkaniJE3K5 (the carryover program's claims, read-only: each claim's stake moves to its L1 account; nothing until its v2 is set up)"
+  ],
+  "environment_set": [
+   "TC_TERM_CREDIT_RING"
+  ],
+  "refused": [
+   "--credit-test (TEST prices and TEST AMBA)"
+  ],
+  "not_here": "the pool's log on notes at quorum (a gateway TEST sequencer orders it), the chain's own AMBA market as the price (the Meteora feed stands for it), AMBA in the validators' bridge (a claim's rewards part has no L1 cash in validators mode), the stakers' profit share and the USDC buffer (docs/markets.md)"
+ },
+ "ranges": {
+  "why": "Settings the profile range-checks (the driver refuses or misbehaves outside them): a missing one takes its default.",
+  "TC_TERM_NODISK_ARCHIVE_BYTES": {
+   "min": 268435456,
+   "max": 17179869184,
+   "default": "4294967296",
+   "why": "the background body archive's memory bound (design R4 B; 4 GiB in the build): below 256 MiB a stalled disk drops bodies within a fraction of a second at load (2 MB a range), above 16 GiB the validator could take the host's memory"
+  },
+  "TC_TERM_ROW_PROOF_RING": {
+   "min": 8,
+   "max": 64,
+   "default": "8",
+   "why": "the row proof pass's ring depth: below the outbox's OUTBOX_SLOTS (8) a lagging pass lets execution fill the ring and a range goes out without proofs (SKIPPED, core_b_live_sink.cu snapshot_row_proofs), which the gateway never releases; the driver refuses it too"
+  }
+ },
+ "per_card_at_most": {
+  "why": "Per-role block counts a smaller card may lower (each role between `min` and the pinned count, the same number of roles). The live execution drain is a cooperative launch: every block must be resident at once, one a compute unit, so a card with fewer units than the pinned count refuses to start (the Quebec hosts, 2 December: RTX 5070 48, RTX 5060 Ti 36; the 4090's 128 and the 4080's 76 hold 64). Execution's results do not depend on the block count: the pinned value already differs by role (48 the leader, 64 the followers) and every validator must reach the same state root. `min` keeps the bundle's small default grids (12,20,20,20) out.",
+  "TC_TERM_LIVE_EXEC_BLOCKS_BY_ROLE": {
+   "min": 32,
+   "why": "the live execution drain's blocks, by validator role"
+  }
+ },
+ "multihost": {
+  "why": "Validators on separate hosts (docs/runtime.md): one validator a host, every market on each card, the gateway, the hub and the leaders on the first host. The settings measured on four hosts (2 December, one RTX 4090 each, two sites about 1 ms apart): the follower relay (the leader sends each body piece once, a follower forwards it to the others) with per-peer sending and the pacing cap; 300k-600k/s committed clean at 750-800 Mbit/s, where the main bridge without the relay failed at 450k. service.py applies `environment` whenever it runs with --roster (with or without a profile), sets TC_TERM_BRIDGE_RX_STRIPES from the roster, then --set; under this profile `pinned` must keep their values and `positive` must stay above 0.",
+  "environment": {
+   "TC_TERM_BRIDGE_RELAY": "1",
+   "TC_BRIDGE_TX_PER_PEER": "1",
+   "TC_BRIDGE_TX_PACE_MBPS": "800"
+  },
+  "pinned": [
+   "TC_TERM_BRIDGE_RELAY",
+   "TC_BRIDGE_TX_PER_PEER"
+  ],
+  "positive": {
+   "TC_BRIDGE_TX_PACE_MBPS": "the cap a remote host gets (Mbit/s): without pacing the leader's bodies flooded the receiving hosts and the chain stalled (1 December); 800 is those four hosts' 600k rung, another link takes another value through --set"
+  }
+ },
+ "worm_vm_on": {
+  "why": "Worm VM v2 in Core B: production-credit's profile plus the build's TC_WORM_VM=1 (kinds 19-23: image parts, REGISTER, CONTROL, the leader's WORM_TICK with its placements inside its own event; the v2 bank in auth::State, carried through checkpoints and term ends). Every validator opens the same fresh bank from TC_TERM_WORM_VM_OPEN at the first VM-on term; later terms carry it and skip the spec. A running chain is meant to take it at a term start: the sink's opening check runs before the fresh bank opens (worm_vm_open 0 keeps every opening byte as before), and that term's end signs the opening with the bank; shown on cards before a production chain takes it.",
+  "build": {
+   "TC_WORM_VM": "1"
+  },
+  "service_flags": [
+   "--set TC_TERM_WORM_VM_OPEN=funds;allocations;units;margin_bps[;params] (start.sh: L1SVC_WORM_VM_OPEN)"
+  ],
+  "environment_set": [
+   "TC_TERM_WORM_VM_OPEN"
+  ],
+  "never": [
+   "TC_TERM_WORM_VM_WATCH",
+   "TC_TERM_WORM_VM_TIMING (TEST runs)",
+   "the opening's mark (sixth field: chains without an oracle)"
+  ],
+  "not_here": "tensor-view on format-B journals (kind 23 included); the opening's funds and allocations are empty, so owners fund their worms with bridged AMBA (kind 23, docs/worm.md)"
+ }
+}

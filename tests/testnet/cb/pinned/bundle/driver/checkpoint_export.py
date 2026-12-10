@@ -13,6 +13,11 @@ commitment computed"); here out[3] is 1 when the walk was whole, and `state_root
 from the export's own words with the card's commitment (auth.cuh `commitment` as the production sink builds it), so a
 recovery trusts a checkpoint's words only once their root is the root a quorum certified
 (service_state.checkpoint_verdict).
+
+A spot market's sink (TC_SPOT, docs/markets.md) names its market's fields in SPOT_LAYOUT
+(below): its export's market words are spot_state.py's (spot_market_words) and its market root is market-state/s2 or s1
+over its 48-byte rows, both totals, the grid and the roll input (spot_market_root); the authority after them is the
+futures' own, laid out and hashed by the same code.
 """
 import hashlib
 import struct
@@ -93,6 +98,45 @@ TRANSFER_LAYOUT_AT = POOL_LAYOUT_WORDS
 TRANSFER_LAYOUT_MARK = int.from_bytes(b'AMXCKP01', 'little')
 TRANSFER_LAYOUT = ('transfer_layout', 'transfer_offset', 'transfer_length', 'transfer_base', 'transfer_markets')
 LAYOUT_WORDS = TRANSFER_LAYOUT_AT + len(TRANSFER_LAYOUT)   # every word tc_live_sink_checkpoint_layout writes (85)
+# A spot market's sink (TC_SPOT; core_b_spot.cuh checkpoint_layout), words 85..92 after SPOT_LAYOUT_MARK: where the
+# market holds each asset's total, the grid's lo, step and lot (u64 each) and the roll input's lots and lots x tick
+# (u128 each, [low, high]). Such a layout's word 7 (the futures' total) is NO_COLLATERAL and its row (balance_size) the
+# 48-byte SpotBalance: base, quote (two's complement), base_received, base_sent, quote_received, quote_sent. It names
+# no credit line, oracle totals, transfer section or v2 bank (a spot sink is built with none). The driver reads
+# READ_WORDS words (cb_live_term_gpu.Checkpointer.WORDS, 96, holds them).
+SPOT_LAYOUT_AT = LAYOUT_WORDS
+SPOT_LAYOUT_MARK = int.from_bytes(b'SPOTCKP1', 'little')
+SPOT_LAYOUT = ('spot_layout', 'spot_total_base', 'spot_total_quote', 'spot_grid_lo', 'spot_grid_step', 'spot_grid_lot',
+               'spot_roll_lots', 'spot_roll_ticks')
+SPOT_LAYOUT_WORDS = SPOT_LAYOUT_AT + len(SPOT_LAYOUT)     # 93 (core_b_spot.cuh CHECKPOINT_WORDS)
+SPOT_ROW = 48
+SPOT_EXPORT_MARK = int.from_bytes(b'SPOTMKT1', 'little')   # spot_state.SPOT_MARK: a spot export's first word
+READ_WORDS = SPOT_LAYOUT_WORDS                            # the layout words the driver reads
+# Worm VM v2's bank (Slice 3, recovery; a TC_WORM_VM sink): its own kernel's words (tc_live_sink_worm_vm_layout,
+# core_b_worm_vm.cuh; the driver reads them once beside the layout above: worm_vm_host.checkpoint_layout), in this
+# order after VM_LAYOUT_MARK: the snapshot's size, where the state holds the bank and its words (units, the mark's
+# oracle position, the margin, whether it is opened), the bank's fields (bank-relative) and its records' (each
+# record-relative, after its size), the capacities, the sink's blob arena (its address, the address of its bytes in
+# use, its size: the driver reads the blobs a snapshot's registry names there, append-only) and where the worm guard
+# table's digest is (MASK: no guard). A layout without them (a sink without the switch) has no bank: its export is as
+# before. vm_section lays the bank's v2 section (worm_vm_section.py) out of a snapshot.
+VM_LAYOUT_MARK = int.from_bytes(b'WVMLAY01', 'little')
+VM_LAYOUT = ('vm_layout', 'vm_version', 'vm_state_bytes', 'vm_bank', 'vm_units', 'vm_mark_n', 'vm_margin_bps',
+             'vm_open', 'vm_bank_bytes', 'vm_chain', 'vm_market', 'vm_mark', 'vm_mark_present', 'vm_last_tick',
+             'vm_last_time_ms', 'vm_epoch', 'vm_min_slot_stake', 'vm_notional_per_amba', 'vm_levels_base',
+             'vm_levels_step', 'vm_levels_max', 'vm_epoch_ms', 'vm_fault_limit', 'vm_tape', 'vm_trade_size',
+             'vm_n_funds', 'vm_n_allocs', 'vm_n_worms', 'vm_funds', 'vm_fund_size', 'vm_fund_owner',
+             'vm_fund_available', 'vm_fund_unstaking', 'vm_fund_unlock_epoch', 'vm_allocs', 'vm_alloc_size',
+             'vm_alloc_sub', 'vm_alloc_owner', 'vm_worms', 'vm_worm_size', 'vm_worm_header', 'vm_worm_owner',
+             'vm_worm_sub', 'vm_worm_code_off', 'vm_worm_weights_off', 'vm_worm_state_off', 'vm_worm_n_orders',
+             'vm_worm_basis_lots', 'vm_worm_basis_cost', 'vm_worm_faults', 'vm_worm_orders', 'vm_order_size',
+             'vm_order_client', 'vm_order_side', 'vm_order_flags', 'vm_order_tick', 'vm_order_position',
+             'vm_order_remaining', 'vm_state', 'vm_cap_worms', 'vm_cap_owners', 'vm_cap_allocs', 'vm_cap_orders',
+             'vm_cap_state', 'vm_blobs_address', 'vm_blob_used_address', 'vm_blob_capacity', 'vm_guard_digest')
+# Version 2 (9 December, docs/worm.md): the owners' bridged AMBA after them. A version-1 sink
+# (05d36d1c9) writes the first 68 words only: its bank has no bridged AMBA.
+VM_AMBA_LAYOUT = ('vm_n_amba', 'vm_amba', 'vm_amba_size', 'vm_amba_owner', 'vm_amba_received', 'vm_amba_sent')
+VM_LAYOUT_WORDS = len(VM_LAYOUT) + len(VM_AMBA_LAYOUT)     # 74 (core_b_worm_vm.cuh WORM_VM_LAYOUT_WORDS)
 TAG_CHANGED, TAG_WAY, ROOT_SLH, ROOT_CHANGED, ROOT_OPENED_INIT, SLH_BYTES = 2, 4, 1, 2, 4, 32
 BACKUP_COMMITTED = 544        # auth.cuh BackupContext: at, nonce, account, length, pieces, pad, id, R commitment, bytes, piece
 CHANGED_ENTRY = dict(version=0, tag=4, key=36, slh=933, changed_at=965, term=972, changes=980)   # auth.cuh ChangedKey
@@ -126,17 +170,116 @@ def layout_of(words):
             raise ValueError('invalid transfer checkpoint marker')
         layout.update(zip(TRANSFER_LAYOUT, words[TRANSFER_LAYOUT_AT:LAYOUT_WORDS]))
         validate_transfer_layout(layout)
+    if any(words[SPOT_LAYOUT_AT:SPOT_LAYOUT_WORDS]):
+        if len(words) < SPOT_LAYOUT_WORDS or words[SPOT_LAYOUT_AT] != SPOT_LAYOUT_MARK:
+            raise ValueError('invalid spot checkpoint marker')
+        layout.update(zip(SPOT_LAYOUT, words[SPOT_LAYOUT_AT:SPOT_LAYOUT_WORDS]))
+        validate_spot_layout(layout)
     return layout
 
 
+def validate_spot_layout(L, size=None):
+    """A spot market's layout (SPOT_LAYOUT) checked: its row, no futures total, no other market block, and every field
+    inside a snapshot of `size` bytes (the layout's state_bytes when None)."""
+    size = L['state_bytes'] if size is None else size
+    if (L.get('spot_layout') != SPOT_LAYOUT_MARK or any(name not in L for name in SPOT_LAYOUT) or
+            L['balance_size'] != SPOT_ROW or L['total_collateral'] != NO_COLLATERAL or
+            L['version'] != LAYOUT_VERSION or
+            any(name in L for name in CREDIT + ('oracle_layout', 'transfer_layout', 'vm_layout'))):
+        raise ValueError('not a spot market\'s checkpoint layout (its 48-byte row, no futures total, credit line, oracle '
+                         'totals, transfers or v2 bank)')
+    if (any(L[f] + 8 > size for f in ('spot_total_base', 'spot_total_quote', 'spot_grid_lo', 'spot_grid_step',
+                                      'spot_grid_lot', 'executed', 'live')) or
+            any(L[f] + 16 > size for f in ('spot_roll_lots', 'spot_roll_ticks')) or
+            L['accounts'] + SPOT_ROW * L['accounts_cap'] > size or
+            L['levels'] + 2 * L['ticks'] * L['level_size'] > size or
+            L['orders'] + L['orders_cap'] * L['order_size'] > size or L['ticks'] > 1024):
+        raise ValueError('a spot checkpoint layout outside its snapshot')
+
+
+def is_spot_export(raw):
+    """Whether the export's words are a spot market's (spot_state.is_spot: SPOT_MARK first)."""
+    return len(raw) >= 8 and struct.unpack_from('<Q', raw)[0] == SPOT_EXPORT_MARK
+
+
+def authority_at(raw, accounts):
+    """The byte offset of an export's carried authority (its [R, C] words): after a futures market's words (4, then 4 a
+    row and 4 a resting order) or a spot market's (spot_state.market_words: 13, then 6 a row and 4 an order). Both
+    exports hold their resting count in word 2."""
+    live = struct.unpack_from('<Q', raw, 16)[0]
+    if is_spot_export(raw):
+        import spot_state
+        return 8 * spot_state.market_words(accounts, live)
+    return 32 + 32 * accounts + 32 * live
+
+
 def authority_tail(layout):
+    """Whether the snapshot holds the worm guard's table after its authority (the guard's digest goes into its state
+    root: snapshot_roots). Raises ValueError when the bytes after the authority are not what the layout names."""
+    end = layout['deprecated_offset'] + 4 if 'deprecated_offset' in layout else layout['opened_root'] + 32
+    if 'vm_layout' in layout:
+        # A TC_WORM_VM sink's state (auth.cuh State): the worm table when the guard is built, then the v2 bank and its
+        # words; the layout names the bank's place and the guard digest's.
+        validate_vm_layout(layout)
+        gap = layout['vm_bank'] - end
+        guard = layout['vm_guard_digest'] != MASK
+        if not (WORM_TABLE_BYTES <= gap < WORM_TABLE_BYTES + 16 if guard else 0 <= gap < 16) or (
+                guard and not end <= layout['vm_guard_digest'] <= layout['vm_bank'] - 32):
+            raise ValueError(f'invalid snapshot extent between the authority and the v2 bank ({gap} bytes)')
+        return guard
+    return base_tail(layout)[0]
+
+
+# auth.cuh PoolCounts: the State's last field in a sink with the key pools' admission caps (not committed). A state
+# without the v2 bank ends, after its authority (and its worm table), in under 16 bytes of padding without them and
+# in 16 to 31 bytes with them: the two never overlap, so a snapshot of either build reads.
+POOL_COUNTS_BYTES = 16
+
+
+def base_tail(layout):
+    """(guard, pools) of a state without the v2 bank: whether the worm guard's table follows its authority, and
+    whether the pool counts (POOL_COUNTS_BYTES) end it. Raises ValueError when the bytes after the authority are
+    neither."""
     end = layout['deprecated_offset'] + 4 if 'deprecated_offset' in layout else layout['opened_root'] + 32
     tail = layout.get('transfer_offset', layout['state_bytes']) - end
-    if 0 <= tail < 16:
-        return False
-    if WORM_TABLE_BYTES <= tail < WORM_TABLE_BYTES + 16:
-        return True
+    for pools in (0, POOL_COUNTS_BYTES):
+        rest = tail - pools
+        if 0 <= rest < 16:
+            return False, bool(pools)
+        if WORM_TABLE_BYTES <= rest < WORM_TABLE_BYTES + 16:
+            return True, bool(pools)
     raise ValueError(f'invalid base snapshot extent after authority ({tail} bytes)')
+
+
+def vm_layout_of(words):
+    """The VM layout's dict from tc_live_sink_worm_vm_layout's words (VM_LAYOUT's names), checked; {} for words
+    without the marker (no such kernel, or a sink without the switch)."""
+    words = [int(w) for w in words]
+    if len(words) < len(VM_LAYOUT) or words[0] != VM_LAYOUT_MARK:
+        return {}
+    layout = dict(zip(VM_LAYOUT, words[:len(VM_LAYOUT)]))
+    if layout.get('vm_version') == 2:
+        layout.update(zip(VM_AMBA_LAYOUT, words[len(VM_LAYOUT):VM_LAYOUT_WORDS]))
+    validate_vm_layout(layout)
+    return layout
+
+
+def validate_vm_layout(L):
+    if L.get('vm_layout') != VM_LAYOUT_MARK or L.get('vm_version') not in (1, 2) or any(name not in L for name in VM_LAYOUT):
+        raise ValueError('not a version 1 or 2 v2 bank layout')
+    if L['vm_version'] == 2 and (any(name not in L for name in VM_AMBA_LAYOUT) or
+                                 L['vm_amba'] + L['vm_cap_owners'] * L['vm_amba_size'] > L['vm_bank_bytes'] or
+                                 L['vm_n_amba'] + 4 > L['vm_bank_bytes']):
+        raise ValueError('a version 2 v2 bank layout without its bridged AMBA, or outside its bank')
+    if (('state_bytes' in L and L['vm_state_bytes'] != L.get('transfer_offset', L['state_bytes'])) or
+            L['vm_bank'] + L['vm_bank_bytes'] > L['vm_state_bytes'] or L['vm_trade_size'] != 24 or
+            L['vm_cap_worms'] > 1024 or L['vm_cap_orders'] > 1024 or L['vm_cap_owners'] > 1 << 20 or
+            L['vm_cap_allocs'] > 1 << 20 or
+            L['vm_worms'] + L['vm_cap_worms'] * L['vm_worm_size'] > L['vm_bank_bytes'] or
+            L['vm_state'] + L['vm_cap_state'] > L['vm_bank_bytes'] or
+            any(L[f] + 8 > L['vm_state_bytes'] for f in ('vm_units', 'vm_mark_n')) or
+            any(L[f] + 4 > L['vm_state_bytes'] for f in ('vm_margin_bps', 'vm_open'))):
+        raise ValueError('a v2 bank layout outside its snapshot')
 
 
 def validate_transfer_layout(layout):
@@ -145,6 +288,92 @@ def validate_transfer_layout(layout):
     if (layout['transfer_layout'] != TRANSFER_LAYOUT_MARK or off % 8 or off < layout['opened_root'] + 32 or
             size < 80 or size % 8 or off + size != layout['state_bytes'] or layout['transfer_base'] != base):
         raise ValueError('invalid transfer checkpoint extent or base')
+
+
+def vm_bank(state, layout):
+    """The snapshot's v2 bank, from the VM layout: (opened, the carried manifest's fields as
+    worm_vm_section.parse_manifest gives them, the words {units, mark_n, margin_bps}, {(kind, hash): (arena offset,
+    length)} of the blobs its registry names). (False, None, None, {}) when the bank was never opened. ValueError for a
+    bank no state holds (counts past the capacities, an entry's state outside the arena)."""
+    import worm_vm_section as WV
+    L = layout
+    state = _view(state)   # the live snapshot is a ctypes char array: its '<c' view cannot be indexed (9 Dec card run: checkpoints stopped)
+    u8, u16 = (lambda at: state[at]), (lambda at: struct.unpack_from('<H', state, at)[0])
+    u32, u64 = (lambda at: struct.unpack_from('<I', state, at)[0]), (lambda at: struct.unpack_from('<Q', state, at)[0])
+    if not u32(L['vm_open']):
+        return False, None, None, {}
+    b = L['vm_bank']
+    n_funds, n_allocs, n_worms = u32(b + L['vm_n_funds']), u32(b + L['vm_n_allocs']), u32(b + L['vm_n_worms'])
+    if n_funds > L['vm_cap_owners'] or n_allocs > L['vm_cap_allocs'] or n_worms > L['vm_cap_worms']:
+        raise ValueError('the snapshot\'s v2 bank holds more than its capacities')
+    present = u8(b + L['vm_mark_present'])
+    m = dict(market=u32(b + L['vm_market']), chain=bytes(state[b + L['vm_chain']:b + L['vm_chain'] + 32]),
+             last_tick=u64(b + L['vm_last_tick']), last_time_ms=u64(b + L['vm_last_time_ms']),
+             epoch=u64(b + L['vm_epoch']),
+             params=dict(min_slot_stake=u64(b + L['vm_min_slot_stake']),
+                         notional_per_amba=u64(b + L['vm_notional_per_amba']),
+                         levels_base=u32(b + L['vm_levels_base']), levels_step=u32(b + L['vm_levels_step']),
+                         levels_max=u32(b + L['vm_levels_max']), fault_limit=u32(b + L['vm_fault_limit']),
+                         epoch_ms=u64(b + L['vm_epoch_ms'])),
+             mark=u16(b + L['vm_mark']) if present else None,
+             tape=[bytes(state[b + L['vm_tape'] + 24 * i:b + L['vm_tape'] + 24 * (i + 1)]) for i in range(8)])
+    m['funds'] = [dict(owner=u32(f + L['vm_fund_owner']), available=u64(f + L['vm_fund_available']),
+                       unstaking=u64(f + L['vm_fund_unstaking']), unlock_epoch=u64(f + L['vm_fund_unlock_epoch']))
+                  for f in (b + L['vm_funds'] + i * L['vm_fund_size'] for i in range(n_funds))]
+    m['allocations'] = [(u32(a + L['vm_alloc_sub']), u32(a + L['vm_alloc_owner']))
+                        for a in (b + L['vm_allocs'] + i * L['vm_alloc_size'] for i in range(n_allocs))]
+    worms, blobs = [], {}
+    for i in range(n_worms):
+        w = b + L['vm_worms'] + i * L['vm_worm_size']
+        header = bytes(state[w + L['vm_worm_header']:w + L['vm_worm_header'] + WV.HEADER_BYTES])
+        fields = WV.header_fields(header)
+        n_orders, state_off = u32(w + L['vm_worm_n_orders']), u32(w + L['vm_worm_state_off'])
+        if n_orders > L['vm_cap_orders'] or state_off + fields['state_len'] > L['vm_cap_state']:
+            raise ValueError('a v2 registry entry outside its bank\'s capacities')
+        lo, hi = struct.unpack_from('<QQ', state, w + L['vm_worm_basis_cost'])
+        orders = []
+        for j in range(n_orders):
+            o = w + L['vm_worm_orders'] + j * L['vm_order_size']
+            orders.append(dict(client=u32(o + L['vm_order_client']), side=u8(o + L['vm_order_side']),
+                               flags=u8(o + L['vm_order_flags']), tick=u16(o + L['vm_order_tick']),
+                               position=u64(o + L['vm_order_position']), remaining=u32(o + L['vm_order_remaining'])))
+        at = b + L['vm_state'] + state_off
+        worms.append(dict(header=header, **fields, owner=u32(w + L['vm_worm_owner']),
+                          sub_account=u32(w + L['vm_worm_sub']),
+                          basis_lots=WV._s64(u64(w + L['vm_worm_basis_lots'])), basis_cost=WV._s128(lo | hi << 64),
+                          faults=u32(w + L['vm_worm_faults']), orders=orders,
+                          state=bytes(state[at:at + fields['state_len']])))
+        blobs[(WV.BLOB_CODE, fields['bytecode_hash'])] = (u64(w + L['vm_worm_code_off']), fields['code_len'])
+        blobs[(WV.BLOB_WEIGHTS, fields['weights_hash'])] = (u64(w + L['vm_worm_weights_off']), fields['weights_len'])
+    m['worms'] = worms
+    m['amba'] = []
+    if 'vm_amba' in L:                  # a version-2 layout: the owners' bridged AMBA
+        n_amba = u32(b + L['vm_n_amba'])
+        if n_amba > L['vm_cap_owners']:
+            raise ValueError('the snapshot\'s v2 bank holds more than its capacities')
+        m['amba'] = [dict(owner=u32(x + L['vm_amba_owner']), received=u64(x + L['vm_amba_received']),
+                          sent=u64(x + L['vm_amba_sent']))
+                     for x in (b + L['vm_amba'] + i * L['vm_amba_size'] for i in range(n_amba))]
+    words = dict(units=u64(L['vm_units']), mark_n=u64(L['vm_mark_n']), margin_bps=u32(L['vm_margin_bps']))
+    return True, m, words, blobs
+
+
+def vm_section(state, layout, records):
+    """The v2 section (worm_vm_section.encode, the sink's put_section) of a snapshot whose layout names the bank:
+    b'' when the bank was never opened (or the layout names none). `records`: the blob records the driver read from
+    the sink's arena at the take (worm_vm_section.blob_records' bytes, raw-{v}.wormvm.z); every blob the registry
+    names must be there under its hash (ValueError: the card's export refuses too)."""
+    import worm_vm_section as WV
+    if 'vm_layout' not in layout:
+        return b''
+    opened, m, words, refs = vm_bank(state, layout)
+    if not opened:
+        return b''
+    held = WV.records_of(records or b'')
+    missing = [key for key in refs if key not in held]
+    if missing:
+        raise ValueError(f'the checkpoint holds no bytes of {len(missing)} blob(s) its v2 registry names')
+    return WV.encode(WV.encode_manifest(m), words, {key: held[key] for key in refs})
 
 
 def falcon_sessions(state, layout):
@@ -362,31 +591,14 @@ def opening_at(offsets, account):
         raise ValueError(f'slot {account} has no opening key in the checkpoint') from None
 
 
-def export_words(state, keys, layout, falcon=b'', changed=b''):
-    """The export's bytes (little-endian u64 words: the market words, then the carried authority) of the raw state
-    `state` (sizeof(State) bytes) with the opened-keys table `keys`, the Falcon key blob `falcon` (falcon_record's
-    records for the Falcon sessions the state names; b'' for none) and the changed-key blob `changed` (changed_record's,
-    for the changed slots it names). Raises ValueError where the card's export refuses (a broken book walk; an opened
-    slot whose key the table does not hold under the state's tag; a Falcon session whose key the blob does not hold at
-    its slot and way, stable and tagged with its key hash; a changed slot whose named entry is not there)."""
-    L = layout
-    entries = falcon_entries(falcon, L) if 'session_pad' in L else {}
-    moved = changed_entries(changed, L) if 'changed_keys_address' in L else {}
-    offsets = opened_offsets(keys, L)
-    if len(state) != L['state_bytes']:
-        raise ValueError('the snapshot has another size than its layout')
-    if 'opened_root' in L:
-        authority_tail(L)
-    if L['balance_size'] != 32:
-        raise ValueError('the export needs the collateral row (32 bytes)')
+def resting_book(state, L):
+    """The snapshot's resting book in book order (bids then asks, price ascending, each level's list from its head):
+    [side*1024 + tick, position, account, remaining] each, as book_readback exports it. ValueError where the card's
+    export refuses: a list that does not walk (a slot outside the book, more orders than it holds), or a count other
+    than the market's."""
     u64 = struct.Struct('<Q').unpack_from
     u32 = struct.Struct('<I').unpack_from
-    view = memoryview(state)
-    executed = u64(state, L['executed'])[0]
-    live = u32(state, L['live'])[0]
-    total = u64(state, L['total_collateral'])[0] if L['total_collateral'] != NO_COLLATERAL else 0
-    accounts, ticks, orders_cap, nil = L['accounts_cap'], L['ticks'], L['orders_cap'], L['nil']
-    rows = bytes(view[L['accounts']:L['accounts'] + 32 * accounts])   # each Balance: net_lots, collateral, sent, received
+    ticks, orders_cap, nil = L['ticks'], L['orders_cap'], L['nil']
     book, count = [], 0
     for side in range(2):
         for tick in range(ticks):
@@ -399,9 +611,63 @@ def export_words(state, keys, layout, falcon=b'', changed=b''):
                                         u32(state, o + L['order_remaining'])[0]))
                 count += 1
                 at = u32(state, o + L['order_next'])[0]
+    live = u32(state, L['live'])[0]
     if count != live:
         raise ValueError(f'the book holds {count} resting orders, the market {live}')
-    market = struct.pack('<4Q', executed, total, live, 1) + rows + b''.join(book)
+    return b''.join(book)
+
+
+def spot_market_words(state, L):
+    """A spot market's export words (spot_state.words' market part, as core_b_spot.cuh export_market writes them at the
+    term's end) laid out of the snapshot `state` in the spot layout L: [SPOT_MARK, executed, live, 1, total_base,
+    total_quote, the roll input's four words], the grid [lo, step, lot], each market row's six words as the snapshot
+    holds them, then the resting book (resting_book). ValueError for a layout outside the snapshot or a book that does
+    not walk."""
+    validate_spot_layout(L, len(state))
+    u64 = struct.Struct('<Q').unpack_from
+    u32 = struct.Struct('<I').unpack_from
+    book = resting_book(state, L)
+    rows = bytes(memoryview(state)[L['accounts']:L['accounts'] + SPOT_ROW * L['accounts_cap']])
+    header = struct.pack('<10Q', SPOT_EXPORT_MARK, u64(state, L['executed'])[0], u32(state, L['live'])[0], 1,
+                         u64(state, L['spot_total_base'])[0], u64(state, L['spot_total_quote'])[0],
+                         *struct.unpack_from('<2Q', state, L['spot_roll_lots']),
+                         *struct.unpack_from('<2Q', state, L['spot_roll_ticks']))
+    grid = struct.pack('<3Q', *(u64(state, L[f'spot_grid_{name}'])[0] for name in ('lo', 'step', 'lot')))
+    return header + grid + rows + book
+
+
+def export_words(state, keys, layout, falcon=b'', changed=b'', worm_vm=b''):
+    """The export's bytes (little-endian u64 words: the market words, then the carried authority) of the raw state
+    `state` (sizeof(State) bytes) with the opened-keys table `keys`, the Falcon key blob `falcon` (falcon_record's
+    records for the Falcon sessions the state names; b'' for none) and the changed-key blob `changed` (changed_record's,
+    for the changed slots it names). Raises ValueError where the card's export refuses (a broken book walk; an opened
+    slot whose key the table does not hold under the state's tag; a Falcon session whose key the blob does not hold at
+    its slot and way, stable and tagged with its key hash; a changed slot whose named entry is not there). `worm_vm`:
+    the v2 bank's blob records (vm_section; a TC_WORM_VM layout's): an opened bank's section goes last, as the term
+    end's export puts it (worm_vm_host.export_section). A spot layout's (SPOT_LAYOUT) market words are
+    spot_market_words'; its authority is the futures' own."""
+    L = layout
+    entries = falcon_entries(falcon, L) if 'session_pad' in L else {}
+    moved = changed_entries(changed, L) if 'changed_keys_address' in L else {}
+    offsets = opened_offsets(keys, L)
+    if len(state) != L['state_bytes']:
+        raise ValueError('the snapshot has another size than its layout')
+    if 'opened_root' in L:
+        authority_tail(L)
+    u64 = struct.Struct('<Q').unpack_from
+    u32 = struct.Struct('<I').unpack_from
+    view = memoryview(state)
+    if 'spot_layout' in L:       # a spot market's words (spot_state.words; core_b_spot.cuh export_market)
+        market = spot_market_words(state, L)
+    else:
+        if L['balance_size'] != 32:
+            raise ValueError('the export needs the collateral row (32 bytes)')
+        executed = u64(state, L['executed'])[0]
+        live = u32(state, L['live'])[0]
+        total = u64(state, L['total_collateral'])[0] if L['total_collateral'] != NO_COLLATERAL else 0
+        # Each Balance: net_lots, collateral, sent, received.
+        rows = bytes(view[L['accounts']:L['accounts'] + 32 * L['accounts_cap']])
+        market = struct.pack('<4Q', executed, total, live, 1) + rows + resting_book(state, L)
     # The carried authority (authority_readback): [R, C], R cursors [next, exhausted, revoked], C sessions, K, the K
     # opened slots [account, its Falcon key in 113 words], the opened root, the settlement record.
     roots, sessions = L['roots_count'], u32(state, L['session_count'])[0]
@@ -489,8 +755,8 @@ def export_words(state, keys, layout, falcon=b'', changed=b''):
             raise ValueError('checkpoint transfer section disagrees with its frozen bank')
         raw += section
         market_id = u32(state, L['executed'] + 8)[0]
-        parse(raw, accounts, L['roots_count'], market=market_id)
-    return raw
+        parse(raw, L['accounts_cap'], L['roots_count'], market=market_id)
+    return raw + vm_section(state, L, worm_vm)
 
 
 # ---- The state root on the host (docs/runtime.md) -------------------------
@@ -572,6 +838,74 @@ def _queue_root(side, price, orders):
     return fold(digests)
 
 
+def level_trees(raw, at, live, ticks, chunked):
+    """The bid and ask levels trees (commitment/market.cuh: levels-leaf/v3 over each level's count and chunked queue
+    root, or levels-leaf/v2 over its orders) of the `live` resting orders at byte `at` of an export ([side*1024 + tick,
+    position, account, remaining] each, in book order), and the byte after them. ValueError for orders out of book
+    order or not of a market's sizes."""
+    book = {}
+    last = None
+    for i in range(live):
+        key, position, account, remaining = struct.unpack_from('<4Q', raw, at + 32 * i)
+        side, price = divmod(key, 1024)
+        if side > 1 or price >= ticks or account >> 32 or remaining >> 32 or (last is not None and (side, price) < last):
+            raise ValueError('the book is not in book order')
+        last = (side, price)
+        book.setdefault((side, price), []).append((position, account, remaining))
+    level_domain = _domain('amoeba/tensor/levels-leaf/v3' if chunked else 'amoeba/tensor/levels-leaf/v2')
+    sides = []
+    for side in range(2):
+        leaves = []
+        for g in range(ticks // GROUP):
+            data = bytearray(level_domain + struct.pack('<II', side, g))
+            for price in range(g * GROUP, (g + 1) * GROUP):
+                level = book.get((side, price), [])
+                data += struct.pack('<I', len(level))
+                if chunked:
+                    data += _queue_root(side, price, level)
+                else:
+                    data += b''.join(struct.pack('<QII', *order) for order in level)
+            leaves.append(_sha(bytes(data)))
+        sides.append(_tree(leaves))
+    return sides, at + 32 * live
+
+
+def spot_market_root(raw, accounts, market, ticks, orders, chunked=True):
+    """(the market root, the byte its authority starts at) of a spot export's market words (spot_state.words; a TC_SPOT
+    sink's commitment/market.cuh header): H("market-state/s2" (chunked levels; "market-state/s1" over the v2 ones) ||
+    market u32 || executed, total_base, total_quote, lo, step, lot u64 || the roll input's four words || TICKS, ORDERS,
+    ACCOUNTS, GROUP, live u32 || accounts tree (accounts-leaf/s1: GROUP rows of six words) || bid levels tree || ask
+    levels tree). ValueError for words no spot market holds: no SPOT_MARK, a walk not whole, a grid no market holds,
+    rows that do not sum to their totals."""
+    import spot_state
+    words = len(raw) // 8
+    if len(raw) % 8 or words < spot_state.HEADER_WORDS + spot_state.GRID_WORDS or not is_spot_export(raw):
+        raise ValueError('not a spot export')
+    header = struct.unpack_from(f'<{spot_state.HEADER_WORDS + spot_state.GRID_WORDS}Q', raw)
+    _, executed, live, ok, total_base, total_quote = header[:6]
+    roll, grid = header[6:10], header[10:13]
+    if ok != 1:
+        raise ValueError('the book walk was not whole')
+    if not spot_state.grid_valid(*grid):
+        raise ValueError(f'a spot export holds no grid a market can hold: {list(grid)}')
+    at = 8 * (spot_state.HEADER_WORDS + spot_state.GRID_WORDS)
+    if words < spot_state.market_words(accounts, live) + 2:
+        raise ValueError('the export is shorter than its rows and book')
+    rows = raw[at:at + SPOT_ROW * accounts]
+    signed = struct.unpack_from(f'<{6 * accounts}q', rows)
+    if sum(signed[0::6]) != total_base or sum(signed[1::6]) != total_quote:
+        raise ValueError('a spot export\'s rows do not sum to its totals')
+    leaf = _domain('amoeba/tensor/accounts-leaf/s1')
+    account_leaves = [_sha(leaf + struct.pack('<I', g) + rows[SPOT_ROW * GROUP * g:SPOT_ROW * GROUP * (g + 1)])
+                      for g in range(accounts // GROUP)]
+    sides, at = level_trees(raw, at + SPOT_ROW * accounts, live, ticks, chunked)
+    label = _domain('amoeba/tensor/market-state/s2' if chunked else 'amoeba/tensor/market-state/s1')
+    root = _sha(label + struct.pack('<IQQQQQQ4Q', market, executed, total_base, total_quote, *grid, *roll) +
+                struct.pack('<IIIII', ticks, orders, accounts, GROUP, live) +
+                _tree(account_leaves) + sides[0] + sides[1])
+    return root, at
+
+
 def auth_leaf_count(n):
     """auth.cuh auth_leaf_count: the power of two (at least 2) of GROUP-entry leaves that covers n."""
     g, need = 2, (n + GROUP - 1) // GROUP
@@ -601,47 +935,38 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
     place of the open market's); None for one leaves it uncomputed (ValueError). `settled_fold`: a Final market's
     settled leaves folded only up to that many (an old sink's cut, OLD_SETTLED_FOLD_LEAVES); None: every leaf.
     `backup`: the backup contexts' tree root while one is open (backup_root; the export does not carry them), else None.
-    Raises ValueError for words no state of the chain can have."""
+    Raises ValueError for words no state of the chain can have.
+    A TC_WORM_VM export's v2 section (last: worm_vm_section.split) binds the state root while a worm is active: the
+    authority is then H("auth-worm/v2" || authority || the active subroot) after the deprecated set's fold (auth.cuh
+    seal), computed here from the section's carried manifest (its headers and states)."""
+    import worm_vm_section as WV
+    raw, vm = WV.split(raw)
+    worm_subroot = None
+    if vm:
+        parsed = WV.decode(vm)['parsed']
+        if WV.active_count(parsed):
+            worm_subroot = WV.subroot(parsed)
     words = len(raw) // 8
     u64 = struct.Struct('<Q').unpack_from
     if len(raw) % 8 or words < 4:
         raise ValueError('not an export')
-    executed, total, live, ok = struct.unpack_from('<4Q', raw)
-    if ok != 1:
-        raise ValueError('the book walk was not whole')
     if accounts % GROUP or ticks % GROUP:
         raise ValueError('accounts and ticks are whole leaves')
-    rows = raw[32:32 + 32 * accounts]
-    acc = _domain('amoeba/tensor/accounts-leaf/c1')
-    account_leaves = [_sha(acc + struct.pack('<I', g) + rows[512 * g:512 * (g + 1)]) for g in range(accounts // GROUP)]
-    at = 32 + 32 * accounts
-    if words < at // 8 + 4 * live + 2:
-        raise ValueError('the export is shorter than its book')
-    book = {}
-    last = None
-    for i in range(live):
-        key, position, account, remaining = struct.unpack_from('<4Q', raw, at + 32 * i)
-        side, price = divmod(key, 1024)
-        if side > 1 or price >= ticks or account >> 32 or remaining >> 32 or (last is not None and (side, price) < last):
-            raise ValueError('the book is not in book order')
-        last = (side, price)
-        book.setdefault((side, price), []).append((position, account, remaining))
-    level_domain = _domain('amoeba/tensor/levels-leaf/v3' if chunked else 'amoeba/tensor/levels-leaf/v2')
-    sides = []
-    for side in range(2):
-        leaves = []
-        for g in range(ticks // GROUP):
-            data = bytearray(level_domain + struct.pack('<II', side, g))
-            for price in range(g * GROUP, (g + 1) * GROUP):
-                level = book.get((side, price), [])
-                data += struct.pack('<I', len(level))
-                if chunked:
-                    data += _queue_root(side, price, level)
-                else:
-                    data += b''.join(struct.pack('<QII', *order) for order in level)
-            leaves.append(_sha(bytes(data)))
-        sides.append(_tree(leaves))
-    at += 32 * live
+    spot = is_spot_export(raw)
+    if spot:                 # a spot market's words and root (spot_market_root); the authority after them as below
+        spot_root, at = spot_market_root(raw, accounts, market, ticks, orders, chunked)
+    else:
+        executed, total, live, ok = struct.unpack_from('<4Q', raw)
+        if ok != 1:
+            raise ValueError('the book walk was not whole')
+        rows = raw[32:32 + 32 * accounts]
+        acc = _domain('amoeba/tensor/accounts-leaf/c1')
+        account_leaves = [_sha(acc + struct.pack('<I', g) + rows[512 * g:512 * (g + 1)])
+                          for g in range(accounts // GROUP)]
+        at = 32 + 32 * accounts
+        if words < at // 8 + 4 * live + 2:
+            raise ValueError('the export is shorter than its book')
+        sides, at = level_trees(raw, at, live, ticks, chunked)
     roots, count = struct.unpack_from('<2Q', raw, at)
     at += 16
     if words < at // 8 + 3 * roots + 9 * count + 1 or roots >> 32 or count >> 32:
@@ -671,6 +996,13 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
             raise ValueError('not a set of deprecated schemes')
         raw = raw[:at + 32] + raw[at + 48:]      # the rest of the words as without them
     from service_state import transfer_suffix, transfer_hash, parse
+    if spot:
+        # A spot export ends with its opened root and six zero record words: no settlement, credit line, oracle totals
+        # or transfer section (a spot sink is built with none; spot_state.words).
+        if len(raw) != at + 32 + 48 or any(raw[at + 32:]):
+            raise ValueError('a spot export does not end with its opened root and six zero record words')
+        return _candidates(roots, count, cursors, sessions, opened, opened_root, deprecated, backup, worm_subroot,
+                           worm_digest, sessions_max, genesis, spot_root)
     section = transfer_suffix(raw, at + 32)
     if section:
         parse(raw, accounts, roots, market=market)
@@ -723,6 +1055,13 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
                            struct.pack('<IIII', ticks, orders, accounts, GROUP) +
                            struct.pack('<QBQQQ', n, source, value, k, s) + struct.pack('<Q', total) + credit_bytes +
                            tree)
+    return _candidates(roots, count, cursors, sessions, opened, opened_root, deprecated, backup, worm_subroot,
+                       worm_digest, sessions_max, genesis, market_root)
+
+
+def _candidates(roots, count, cursors, sessions, opened, opened_root, deprecated, backup, worm_subroot, worm_digest,
+                sessions_max, genesis, market_root):
+    """state_roots' {session leaves: root} over the authority's parsed words and the market root."""
     if not any(opened_root) and opened:
         raise ValueError('slots opened this term with no opened root')
     rdom, sdom = _domain('amoeba/tensor/auth-roots/m1'), _domain('amoeba/tensor/auth-sess/m1')
@@ -764,6 +1103,9 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
             authority = _sha(_domain('amoeba/tensor/auth-backup/v1') + authority + backup)
         if deprecated:
             authority = _sha(_domain('amoeba/tensor/auth-deprec/v1') + authority + struct.pack('<I', deprecated))
+        if worm_subroot is not None:     # a worm active in the v2 bank
+            import worm_vm_section as WV
+            authority = _sha(WV.WORM_FOLD_DOMAIN + authority + worm_subroot)
         if worm_digest is None:
             candidates[size] = _sha(_domain('amoeba/tensor/auth-state/b2') + genesis + market_root + authority)
         else:
@@ -793,7 +1135,13 @@ def snapshot_roots(state, raw, layout, genesis, old_fold=False, chunked=True):
     # The fields after the opened root: a root pair layout's backup contexts, their tree and count and the deprecated
     # set (deprecated_offset is the last), then the worm table when the build has one.
     base_bytes = L.get('transfer_offset', L['state_bytes'])
-    worm = bytes(state[base_bytes-32:base_bytes]) if authority_tail(L) else None
+    guard = authority_tail(L)
+    if guard and 'vm_layout' in L:      # a TC_WORM_VM state: the guard's table is before the bank, its digest named
+        worm = bytes(state[L['vm_guard_digest']:L['vm_guard_digest'] + 32])
+    else:
+        # the table's digest ends it: last, or right before the pool counts
+        end = base_bytes - (POOL_COUNTS_BYTES if guard and base_tail(L)[1] else 0)
+        worm = bytes(state[end-32:end]) if guard else None
     contexts, open_ = backup_root(state, L)
     region = L['session_count'] - L['sessions']
     args = (raw, L['accounts_cap'], market, genesis, L['ticks'], L['orders_cap'], worm, region // L['session_size'])
@@ -832,8 +1180,7 @@ def opened_slots(raw, accounts, slh_out=None):
     """The export's opened slots [(account, 897-byte key)] and its opened root (service_state.py's layout, `accounts`
     market rows). `slh_out` (a dict, when given) takes {account: SLH-DSA half} of the paired ones and, under
     'changed', the accounts whose entry is a ROOT_CHANGE's."""
-    live = struct.unpack_from('<Q', raw, 16)[0]
-    at = 32 + 32 * accounts + 32 * live
+    at = authority_at(raw, accounts)
     roots, count = struct.unpack_from('<2Q', raw, at)
     _, at = session_spans(raw, at + 16 + 24 * roots, count)
     slots = []
@@ -974,8 +1321,98 @@ def opened_chain(steps):
     return root
 
 
+def _vm_region(st, section, guard):
+    """TEST (snapshot_of_export): appends to the snapshot `st` a v2 bank holding `section`'s, in a compact layout of
+    its own after the worm table (or the authority), and its words; returns (the VM layout's fields, the blob records
+    the driver would have read from the arena)."""
+    import worm_vm_section as WV
+    d = WV.decode(section)
+    m, words = d['parsed'], d['words']
+    amba = m.get('amba', [])
+    caps = dict(worms=max(1, len(m['worms'])), owners=max(1, len(m['funds']), len(amba)), allocs=max(1, len(m['allocations'])),
+                orders=max([1] + [len(w['orders']) for w in m['worms']]), state=max(8, sum(len(w['state']) for w in m['worms'])))
+    guard_digest = len(st) - 32 if guard else MASK
+    st.extend(bytes(-len(st) % 16))
+    bank = len(st)
+    f = dict(vm_chain=0, vm_market=32, vm_mark=36, vm_mark_present=38, vm_last_tick=40, vm_last_time_ms=48,
+             vm_epoch=56, vm_min_slot_stake=64, vm_notional_per_amba=72, vm_levels_base=80, vm_levels_step=84,
+             vm_levels_max=88, vm_fault_limit=92, vm_epoch_ms=96, vm_tape=104, vm_trade_size=24, vm_n_funds=296,
+             vm_n_allocs=300, vm_n_worms=304, vm_funds=312, vm_fund_size=32, vm_fund_owner=0, vm_fund_available=8,
+             vm_fund_unstaking=16, vm_fund_unlock_epoch=24, vm_alloc_size=8, vm_alloc_sub=0, vm_alloc_owner=4,
+             vm_worm_header=0, vm_worm_owner=152, vm_worm_sub=156, vm_worm_code_off=160, vm_worm_weights_off=168,
+             vm_worm_state_off=176, vm_worm_n_orders=180, vm_worm_basis_lots=184, vm_worm_basis_cost=192,
+             vm_worm_faults=208, vm_worm_orders=216, vm_order_size=24, vm_order_client=0, vm_order_side=4,
+             vm_order_flags=5, vm_order_tick=6, vm_order_position=8, vm_order_remaining=16)
+    f['vm_allocs'] = f['vm_funds'] + 32 * caps['owners']
+    f['vm_worms'] = (f['vm_allocs'] + 8 * caps['allocs'] + 15) & ~15
+    f['vm_worm_size'] = (216 + 24 * caps['orders'] + 15) & ~15
+    f['vm_state'] = f['vm_worms'] + f['vm_worm_size'] * caps['worms']
+    # Version 2: the owners' bridged AMBA, its count in the free word after n_worms, its entries after the state arena.
+    f.update(vm_n_amba=308, vm_amba=(f['vm_state'] + caps['state'] + 15) & ~15, vm_amba_size=24, vm_amba_owner=0,
+             vm_amba_received=8, vm_amba_sent=16)
+    f['vm_bank_bytes'] = (f['vm_amba'] + 24 * caps['owners'] + 15) & ~15
+    region = bytearray(f['vm_bank_bytes'] + 32)
+    region[0:32] = m['chain']
+    struct.pack_into('<IHB', region, 32, m['market'], m['mark'] or 0, int(m['mark'] is not None))
+    p = m['params']
+    struct.pack_into('<5QIIIIQ', region, 40, m['last_tick'], m['last_time_ms'], m['epoch'], p['min_slot_stake'],
+                     p['notional_per_amba'], p['levels_base'], p['levels_step'], p['levels_max'], p['fault_limit'],
+                     p['epoch_ms'])
+    for i, t in enumerate(m['tape']):
+        region[104 + 24 * i:128 + 24 * i] = t
+    struct.pack_into('<IIII', region, 296, len(m['funds']), len(m['allocations']), len(m['worms']), len(amba))
+    for i, a in enumerate(amba):
+        struct.pack_into('<IIQQ', region, f['vm_amba'] + 24 * i, a['owner'], 0, a['received'], a['sent'])
+    for i, fund in enumerate(m['funds']):
+        struct.pack_into('<IIQQQ', region, f['vm_funds'] + 32 * i, fund['owner'], 0, fund['available'],
+                         fund['unstaking'], fund['unlock_epoch'])
+    for i, (sub, owner) in enumerate(m['allocations']):
+        struct.pack_into('<II', region, f['vm_allocs'] + 8 * i, sub, owner)
+    state_at, arena = 0, 4096       # the arena offsets are the driver's to read with; any will do here
+    for i, w in enumerate(m['worms']):
+        at = f['vm_worms'] + f['vm_worm_size'] * i
+        region[at:at + 152] = w['header']
+        cost = w['basis_cost'] & (1 << 128) - 1
+        struct.pack_into('<IIQQIIq', region, at + 152, w['owner'], w['sub_account'], arena, arena + w['code_len'],
+                         state_at, len(w['orders']), w['basis_lots'])
+        struct.pack_into('<QQI', region, at + 192, cost & (1 << 64) - 1, cost >> 64, w['faults'])
+        arena += w['code_len'] + w['weights_len']
+        for j, o in enumerate(w['orders']):
+            struct.pack_into('<IBBHQI', region, at + 216 + 24 * j, o['client'], o['side'], o['flags'], o['tick'],
+                             o['position'], o['remaining'])
+        region[f['vm_state'] + state_at:f['vm_state'] + state_at + len(w['state'])] = w['state']
+        state_at += len(w['state'])
+    words_at = bank + f['vm_bank_bytes']
+    struct.pack_into('<QQII', region, f['vm_bank_bytes'], words['units'], words['mark_n'], words['margin_bps'], 1)
+    st.extend(region)
+    f.update(vm_layout=VM_LAYOUT_MARK, vm_version=2, vm_state_bytes=len(st), vm_bank=bank, vm_units=words_at,
+             vm_mark_n=words_at + 8, vm_margin_bps=words_at + 16, vm_open=words_at + 20,
+             vm_cap_worms=caps['worms'], vm_cap_owners=caps['owners'], vm_cap_allocs=caps['allocs'],
+             vm_cap_orders=caps['orders'], vm_cap_state=caps['state'], vm_blobs_address=0, vm_blob_used_address=0,
+             vm_blob_capacity=0, vm_guard_digest=guard_digest)
+    assert set(f) == set(VM_LAYOUT) | set(VM_AMBA_LAYOUT)
+    return f, WV.blob_records(d['blobs'])
+
+
+def _spot_shaped(raw, accounts):
+    """TEST (snapshot_of_export): a spot export as a futures-shaped stand-in (its executed, resting count and book in
+    the futures' market words, zero rows; the authority after them unchanged) and its market's own parts: the 48-byte
+    rows, both totals, the grid and the roll input. Refuses a transfer section (a spot sink is built without one)."""
+    import spot_state
+    if spot_state.transfer_suffix(raw)[1]:
+        raise ValueError('a spot export with a transfer section: no spot sink holds one')
+    header = struct.unpack_from(f'<{spot_state.HEADER_WORDS + spot_state.GRID_WORDS}Q', raw)
+    executed, live = header[1], header[2]
+    rows_at = 8 * (spot_state.HEADER_WORDS + spot_state.GRID_WORDS)
+    book_at = rows_at + SPOT_ROW * accounts
+    shaped = struct.pack('<4Q', executed, 0, live, 1) + bytes(32 * accounts) + raw[book_at:]
+    return shaped, dict(original=bytes(raw), rows=bytes(raw[rows_at:book_at]), totals=header[4:6], roll=header[6:10],
+                        grid=header[10:13])
+
+
 def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_cap=4096, worm_digest=None,
-                       node=None, history=64, opened_in=None, with_falcon=False, authority_history=None):
+                       node=None, history=64, opened_in=None, with_falcon=False, authority_history=None,
+                       worm_vm=None):
     """TEST (the stand-in chain, service/fake_chain.py, and checkpoint_host_check.py): a raw snapshot, its opened-keys
     table and a version 2 layout of its own, compact (not the card's offsets), whose export_words are exactly the export
     `raw` (asserted), with the worm table last when `worm_digest` is given and, for a Closed or Final market, `node`:
@@ -985,13 +1422,31 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     Returns (state, keys, layout); with `with_falcon` (required for an export holding a Falcon session), (state, keys,
     layout, falcon): the layout then names the mark and way bytes and a key table of its own (FALCON_LAYOUT), and
     `falcon` is the blob of its Falcon sessions' entries (falcon_record), as the driver writes it. An export with the
-    credit line (v5) gets a version 4 layout, and one with the oracle totals after it (v6) the ORACLE_LAYOUT block too."""
+    credit line (v5) gets a version 4 layout, and one with the oracle totals after it (v6) the ORACLE_LAYOUT block too.
+    An export with a v2 section (a TC_WORM_VM market's) gets a v2 bank after the worm table (_vm_region) and the VM
+    layout; `worm_vm` (a dict, required then) receives the blob records under 'records' (export_words' `worm_vm`).
+    A spot market's export (spot_state.words) gets its 48-byte rows, both totals, the grid and the roll input in the
+    market's place and the spot layout (SPOT_LAYOUT); the authority after them as a futures export's."""
+    import worm_vm_section as WV
+    raw, vm = WV.split(bytes(raw))
+    if vm and worm_vm is None:
+        raise ValueError('an export with a v2 section: ask for its blob records (worm_vm={})')
+    spot = None
+    if is_spot_export(raw):
+        if vm:
+            raise ValueError('a spot export carries no v2 bank')
+        raw, spot = _spot_shaped(raw, accounts)
     live = struct.unpack_from('<Q', raw, 16)[0]
     o = dict(executed=32, live=48, levels=64)
     at = 64 + 2 * ticks * 8
     o['orders'] = at; at += orders * 24
-    o['accounts'] = at; at += accounts * 32
-    o['total_collateral'] = at; at += 16
+    o['accounts'] = at; at += accounts * (SPOT_ROW if spot else 32)
+    if spot:           # both totals, the grid, the roll input (two u128), then 8 bytes as the card's MarketState pads
+        o.update(total_collateral=NO_COLLATERAL, spot_total_base=at, spot_total_quote=at + 8, spot_grid_lo=at + 16,
+                 spot_grid_step=at + 24, spot_grid_lot=at + 32, spot_roll_lots=at + 40, spot_roll_ticks=at + 56)
+        at += 80
+    else:
+        o['total_collateral'] = at; at += 16
     roots, count = struct.unpack_from('<2Q', raw, 32 + 32 * accounts + 32 * live)
     # An export with the credit line (format v5, a TC_CREDIT sink's): its fields after the total, a version 4 layout.
     session_words, slots_at = session_spans(raw, 32 + 32 * accounts + 32 * live + 16 + 24 * roots, count)
@@ -1052,7 +1507,8 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     if worm_digest is not None:
         at += WORM_TABLE_BYTES
     layout = dict(version=CREDIT_LAYOUT_VERSION if credit is not None else LAYOUT_VERSION, state_bytes=at, ticks=ticks, orders_cap=orders, accounts_cap=accounts,
-                  nil=0xffffffff, level_size=8, order_size=24, balance_size=32, order_account=8, order_remaining=12,
+                  nil=0xffffffff, level_size=8, order_size=24, balance_size=SPOT_ROW if spot else 32, order_account=8,
+                  order_remaining=12,
                   order_next=16, cursor_size=32, roots_count=roots, cursor_exhausted=8, cursor_keyed=12,
                   cursor_revoked=16, cursor_opened=24, session_size=80, session_active=4, session_id=8,
                   session_granted_at=16, session_key=24, session_nonce_top=56, session_nonce_used=64,
@@ -1065,8 +1521,13 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     executed, total = struct.unpack_from('<2Q', raw)
     struct.pack_into('<QI', st, 32, executed, market)
     struct.pack_into('<I', st, 48, live)
-    struct.pack_into('<Q', st, o['total_collateral'], total)
-    st[o['accounts']:o['accounts'] + 32 * accounts] = raw[32:32 + 32 * accounts]
+    if spot:
+        st[o['accounts']:o['accounts'] + SPOT_ROW * accounts] = spot['rows']
+        struct.pack_into('<5Q', st, o['spot_total_base'], *spot['totals'], *spot['grid'])
+        struct.pack_into('<4Q', st, o['spot_roll_lots'], *spot['roll'])
+    else:
+        struct.pack_into('<Q', st, o['total_collateral'], total)
+        st[o['accounts']:o['accounts'] + 32 * accounts] = raw[32:32 + 32 * accounts]
     for i in range(2 * ticks):
         struct.pack_into('<II', st, 64 + 8 * i, 0xffffffff, 0xffffffff)
     w = 32 + 32 * accounts
@@ -1158,7 +1619,16 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
         struct.pack_into('<IIQQQ', st, o['credit_owner'], credit[0], 0, *credit[1:])
     if oracle is not None:
         struct.pack_into('<QQ', st, o['oracle_in'], *oracle)
+    vm_fields, vm_records = {}, b''
+    if vm:
+        vm_fields, vm_records = _vm_region(st, vm, worm_digest is not None)
+        layout['state_bytes'] = len(st)
+        worm_vm['records'] = vm_records
     layout = layout_of([layout[name] for name in (LAYOUT_CREDIT if credit is not None else LAYOUT)])
+    layout.update(vm_fields)
+    if spot:
+        layout.update(spot_layout=SPOT_LAYOUT_MARK, **{name: o[name] for name in SPOT_LAYOUT[1:]})
+        validate_spot_layout(layout)
     if oracle is not None:
         layout.update(oracle_layout=ORACLE_LAYOUT_MARK, oracle_in=o['oracle_in'], oracle_out=o['oracle_out'])
     if pair_layout:
@@ -1175,15 +1645,19 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
                       transfer_base=base, transfer_markets=n, state_bytes=len(st)+len(section))
         st.extend(section)
         raw += section
+    raw += vm
+    if spot:
+        raw = spot['original']
     state, keys = bytes(st), bytes(keys)
     if not with_falcon and authority_history is None:
-        assert export_words(state, keys, layout) == bytes(raw), 'the snapshot lays out as the export'
+        assert export_words(state, keys, layout, worm_vm=vm_records) == bytes(raw), 'the snapshot lays out as the export'
         return state, keys, layout
     layout.update(falcon_layout=FALCON_LAYOUT_MARK, session_pad=72, falcon_keys_address=0,
                   falcon_key_size=FALCON_KEY_ENTRY, falcon_key_version=0, falcon_key_tag=4, falcon_key_key=36,
                   falcon_slots=sessions_cap, falcon_ways=2)
     falcon = b''.join(blob)
-    assert export_words(state, keys, layout, falcon, changes_blob) == bytes(raw), 'the snapshot lays out as the export'
+    assert export_words(state, keys, layout, falcon, changes_blob, vm_records) == bytes(raw), \
+        'the snapshot lays out as the export'
     if authority_history is not None:
         return state, keys, layout, falcon, bytes(changes_blob)
     return state, keys, layout, falcon

@@ -22,37 +22,37 @@ TC_CONST uint8_t AUTHORITY_DOMAIN_M1[32] = "amoeba/tensor/authority/m1";
 
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ void auth_roots_leaf(const State<R,S,H>& s, uint32_t g, uint8_t out[32]) {
-  Sha256 h; sha_init(&h); sha_update(&h, AUTH_ROOTS_LEAF_M1, 32);
-  hash_u32(h, g);
-  for (uint32_t a = g * AUTH_GROUP; a < (g + 1) * AUTH_GROUP; ++a) {
-    if (a < R) {
-      hash_u64(h, s.roots[a].next);
-      hash_u32(h, s.roots[a].exhausted);
-      hash_u64(h, s.roots[a].revoked);
-    } else {
-      hash_u64(h, 0); hash_u32(h, 0); hash_u64(h, 0);
+  sha_fixed_words<1 + AUTH_GROUP * AUTHORITY_CURSOR_WORDS>(AUTH_ROOTS_LEAF_M1, [&](unsigned i) {
+    if (!i) return sha_bswap32(g);
+    const unsigned a = g * AUTH_GROUP + (i - 1) / AUTHORITY_CURSOR_WORDS;
+    if (a >= R) return 0u;
+    const auto& c = s.roots[a];
+    switch ((i - 1) % AUTHORITY_CURSOR_WORDS) {
+      case 0: return sha_bswap32(uint32_t(c.next));
+      case 1: return sha_bswap32(uint32_t(c.next >> 32));
+      case 2: return sha_bswap32(c.exhausted);
+      case 3: return sha_bswap32(uint32_t(c.revoked));
+      default: return sha_bswap32(uint32_t(c.revoked >> 32));
     }
-  }
-  sha_final(&h, out);
+  }, out);
 }
 
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ void auth_sessions_leaf(const State<R,S,H>& s, uint32_t g, uint8_t out[32]) {
-  Sha256 h; sha_init(&h); sha_update(&h, AUTH_SESSIONS_LEAF_M1, 32);
-  hash_u32(h, g);
+  static_assert(offsetof(Session, account) == 0 && offsetof(Session, active) == 4 &&
+                offsetof(Session, id) == 8 && offsetof(Session, granted_at) == 16 &&
+                offsetof(Session, key) == 24 && offsetof(Session, nonce) == 56 &&
+                offsetof(NonceWindow, top) == 0 && offsetof(NonceWindow, used) == 8);
   const uint32_t count = s.session_count < S ? s.session_count : S;
-  const uint8_t zeros[32] = {};
-  for (uint32_t i = g * AUTH_GROUP; i < (g + 1) * AUTH_GROUP; ++i) {
-    if (i < count) {
-      const auto& v = s.sessions[i];
-      hash_u32(h, v.account); hash_u32(h, session_active_word(v)); hash_u64(h, v.id); hash_u64(h, v.granted_at);
-      sha_update(&h, v.key, 32); hash_u64(h, v.nonce.top); hash_u64(h, v.nonce.used);
-    } else {
-      hash_u32(h, 0); hash_u32(h, 0); hash_u64(h, 0); hash_u64(h, 0);
-      sha_update(&h, zeros, 32); hash_u64(h, 0); hash_u64(h, 0);
-    }
-  }
-  sha_final(&h, out);
+  sha_fixed_words<1 + AUTH_GROUP * AUTHORITY_SESSION_WORDS>(AUTH_SESSIONS_LEAF_M1, [&](unsigned i) {
+    if (!i) return sha_bswap32(g);
+    const unsigned slot = g * AUTH_GROUP + (i - 1) / AUTHORITY_SESSION_WORDS;
+    if (slot >= count) return 0u;
+    const auto& v = s.sessions[slot];
+    const unsigned field = (i - 1) % AUTHORITY_SESSION_WORDS;
+    if (field == 1) return sha_bswap32(session_active_word(v));
+    return sha_load_be_aligned(reinterpret_cast<const uint8_t*>(&v) + 4 * field);
+  }, out);
 }
 
 template<uint32_t R>
@@ -64,94 +64,121 @@ TC_FN void auth_m1_root(uint32_t session_count, const uint8_t roots_root[32],
   sha_final(&h, out);
 }
 
-template<uint32_t R, uint32_t S> struct AuthForestChanged {
-  uint8_t roots[2 * AuthKept<R,S>::ROOT_LEAVES];
-  uint8_t sessions[2 * AuthKept<R,S>::SESSION_LEAVES];
-};
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN void auth_fold_tile(State<R,S,H>& s, bool sessions, unsigned tile, bool incremental) {
+  if (sessions) {
+    if constexpr (AuthKept<R,S>::SESSION_LEAVES >= 64)
+      merkle::fold_tile(s.auth_kept.sessions, tile, incremental,
+                        [&](unsigned i, uint8_t* out) { auth_sessions_leaf(s, i, out); });
+  } else {
+    if constexpr (AuthKept<R,S>::ROOT_LEAVES >= 64)
+      merkle::fold_tile(s.auth_kept.roots, tile, incremental,
+                        [&](unsigned i, uint8_t* out) { auth_roots_leaf(s, i, out); });
+  }
+}
+
+// Session commitment fields occupy the first 80 bytes, including the mark.
+// Comparing the entire prefix can conservatively dirty an unchanged leaf.
+TC_FN bool auth_session_changed(const Session& a, const Session& b) {
+  static_assert(offsetof(Session, pad_align) == 72);
+  if (!((reinterpret_cast<uintptr_t>(&a) | reinterpret_cast<uintptr_t>(&b)) & 15)) {
+    const auto* x = reinterpret_cast<const uint4*>(&a);
+    const auto* y = reinterpret_cast<const uint4*>(&b);
+    unsigned diff = 0;
+#pragma unroll
+    for (unsigned i = 0; i < 5; ++i) {
+      const uint4 u = x[i], v = y[i];
+      diff |= (u.x ^ v.x) | (u.y ^ v.y) | (u.z ^ v.z) | (u.w ^ v.w);
+    }
+    return diff != 0;
+  }
+  return a.account != b.account || a.active != b.active || a.pad_align != b.pad_align ||
+         a.id != b.id || a.granted_at != b.granted_at || a.nonce.top != b.nonce.top ||
+         a.nonce.used != b.nonce.used || !equal(a.key, b.key, 32);
+}
+
+TC_FN bool auth_cursor_changed(const Cursor& a, const Cursor& b) {
+  static_assert(offsetof(Cursor, next) == 0 && offsetof(Cursor, exhausted) == 8);
+  if (!((reinterpret_cast<uintptr_t>(&a) | reinterpret_cast<uintptr_t>(&b)) & 15)) {
+    const uint4 x = *reinterpret_cast<const uint4*>(&a), y = *reinterpret_cast<const uint4*>(&b);
+    return x.x != y.x || x.y != y.y || x.z != y.z || a.revoked != b.revoked;
+  }
+  return a.next != b.next || a.exhausted != b.exhausted || a.revoked != b.revoked;
+}
 
 template<uint32_t R, uint32_t S, uint32_t H, typename Group>
 static __device__ __noinline__ void refresh_auth_forest(
-    const State<R,S,H>& parent, State<R,S,H>& child, AuthForestChanged<R,S>& changed,
-    uint8_t digest[32], Group g) {
+    const State<R,S,H>& parent, State<R,S,H>& child,
+    uint8_t digest[32], Group g, bool dirty_exact = false) {
   constexpr uint32_t RG = AuthKept<R,S>::ROOT_LEAVES;
   constexpr uint32_t SG = AuthKept<R,S>::SESSION_LEAVES;
   const uint32_t rank = g.rank(), size = g.size();
   const bool roots_built = parent.auth_kept.roots.built == 1;
   const bool sess_built = parent.auth_kept.sessions.built == 1;
-  if (roots_built && child.auth_kept.roots.built != 1) {
-    for (uint32_t i = rank; i < 2 * RG; i += size)
-      merkle::copy32(child.auth_kept.roots.nodes[i], parent.auth_kept.roots.nodes[i]);
-  }
-  if (sess_built && child.auth_kept.sessions.built != 1) {
-    for (uint32_t i = rank; i < 2 * SG; i += size)
-      merkle::copy32(child.auth_kept.sessions.nodes[i], parent.auth_kept.sessions.nodes[i]);
-  }
-  for (uint32_t i = rank; i < (RG + 63) / 64; i += size) child.auth_kept.roots.dirty[i] = 0;
-  for (uint32_t i = rank; i < (SG + 63) / 64; i += size) child.auth_kept.sessions.dirty[i] = 0;
-  g.sync();
-  // Mark dirty root leaves by comparing parent vs child (O(R) reads across grid, ~0.01 ms).
-  if (roots_built) {
-    for (uint32_t a = rank; a < R; a += size) {
-      const auto& p = parent.roots[a];
-      const auto& c = child.roots[a];
-      if (p.next != c.next || p.exhausted != c.exhausted || p.revoked != c.revoked) {
-        const uint32_t leaf = a / AUTH_GROUP;
-        atomicOr(reinterpret_cast<unsigned long long*>(&child.auth_kept.roots.dirty[leaf / 64]),
-                 1ull << (leaf % 64));
+  if (!dirty_exact) {
+    if (roots_built && child.auth_kept.roots.built != 1) {
+      for (uint32_t i = rank; i < 2 * RG; i += size)
+        merkle::copy32(child.auth_kept.roots.nodes[i], parent.auth_kept.roots.nodes[i]);
+    }
+    if (sess_built && child.auth_kept.sessions.built != 1) {
+      for (uint32_t i = rank; i < 2 * SG; i += size)
+        merkle::copy32(child.auth_kept.sessions.nodes[i], parent.auth_kept.sessions.nodes[i]);
+    }
+    for (uint32_t i = rank; i < (RG + 63) / 64; i += size) child.auth_kept.roots.dirty[i] = 0;
+    for (uint32_t i = rank; i < (SG + 63) / 64; i += size) child.auth_kept.sessions.dirty[i] = 0;
+    g.sync();
+    // With no exact write set, compare the committed fields of the two banks.
+    if (roots_built) {
+      for (uint32_t a = rank; a < R; a += size) {
+        const auto& p = parent.roots[a];
+        const auto& c = child.roots[a];
+        if (auth_cursor_changed(p, c)) {
+          const uint32_t leaf = a / AUTH_GROUP;
+          atomicOr(reinterpret_cast<unsigned long long*>(&child.auth_kept.roots.dirty[leaf / 64]),
+                   1ull << (leaf % 64));
+        }
       }
     }
-  }
-  if (sess_built) {
-    const uint32_t sc = child.session_count < S ? child.session_count : S;
-    const uint32_t psc = parent.session_count < S ? parent.session_count : S;
-    const uint32_t hi = sc > psc ? sc : psc;
-    for (uint32_t i = rank; i < hi; i += size) {
-      bool diff = i >= psc || i >= sc;
-      if (!diff) {
-        const auto& p = parent.sessions[i];
-        const auto& c = child.sessions[i];
-        diff = p.account != c.account || p.active != c.active || p.pad_align != c.pad_align || p.id != c.id ||
-               p.granted_at != c.granted_at || p.nonce.top != c.nonce.top ||
-               p.nonce.used != c.nonce.used || !equal(p.key, c.key, 32);
+    if (sess_built) {
+      const uint32_t sc = child.session_count < S ? child.session_count : S;
+      const uint32_t psc = parent.session_count < S ? parent.session_count : S;
+      const uint32_t hi = sc > psc ? sc : psc;
+      for (uint32_t i = rank; i < hi; i += size) {
+        if (i >= psc || i >= sc || auth_session_changed(parent.sessions[i], child.sessions[i])) {
+          const uint32_t leaf = i / AUTH_GROUP;
+          atomicOr(reinterpret_cast<unsigned long long*>(&child.auth_kept.sessions.dirty[leaf / 64]),
+                   1ull << (leaf % 64));
+        }
       }
-      if (diff) {
-        const uint32_t leaf = i / AUTH_GROUP;
-        atomicOr(reinterpret_cast<unsigned long long*>(&child.auth_kept.sessions.dirty[leaf / 64]),
-                 1ull << (leaf % 64));
-      }
-    }
-  }
-  g.sync();
-  for (uint32_t i = rank; i < RG; i += size) {
-    const bool dirty = !roots_built || ((child.auth_kept.roots.dirty[i / 64] >> (i % 64)) & 1);
-    changed.roots[RG + i] = dirty;
-    if (dirty) auth_roots_leaf(child, i, child.auth_kept.roots.nodes[RG + i]);
-  }
-  for (uint32_t i = rank; i < SG; i += size) {
-    const bool dirty = !sess_built || ((child.auth_kept.sessions.dirty[i / 64] >> (i % 64)) & 1);
-    changed.sessions[SG + i] = dirty;
-    if (dirty) auth_sessions_leaf(child, i, child.auth_kept.sessions.nodes[SG + i]);
-  }
-  g.sync();
-  for (uint32_t rw = RG / 2, sw = SG / 2; rw || sw; rw >>= 1, sw >>= 1) {
-    for (uint32_t i = rank; i < rw; i += size) {
-      const uint32_t parent_idx = rw + i, left = 2 * parent_idx;
-      const bool dirty = changed.roots[left] || changed.roots[left + 1];
-      changed.roots[parent_idx] = dirty;
-      if (dirty) merkle::node_hash(child.auth_kept.roots.nodes[left],
-                                   child.auth_kept.roots.nodes[left + 1],
-                                   child.auth_kept.roots.nodes[parent_idx]);
-    }
-    for (uint32_t i = rank; i < sw; i += size) {
-      const uint32_t parent_idx = sw + i, left = 2 * parent_idx;
-      const bool dirty = changed.sessions[left] || changed.sessions[left + 1];
-      changed.sessions[parent_idx] = dirty;
-      if (dirty) merkle::node_hash(child.auth_kept.sessions.nodes[left],
-                                   child.auth_kept.sessions.nodes[left + 1],
-                                   child.auth_kept.sessions.nodes[parent_idx]);
     }
     g.sync();
   }
+  if constexpr (RG >= 64 && SG >= 64) {
+    if (blockDim.x >= 64) {
+      for (unsigned t = blockIdx.x; t < RG / 64; t += gridDim.x) auth_fold_tile(child, false, t, roots_built);
+      for (unsigned t = blockIdx.x; t < SG / 64; t += gridDim.x) auth_fold_tile(child, true, t, sess_built);
+      g.sync();
+      if (!blockIdx.x) merkle::fold_tile_roots(child.auth_kept.roots, roots_built);
+      if (blockIdx.x == 1 % gridDim.x) merkle::fold_tile_roots(child.auth_kept.sessions, sess_built);
+      g.sync();
+      if (!rank) auth_m1_root<R>(child.session_count, child.auth_kept.roots.nodes[1],
+                                 child.auth_kept.sessions.nodes[1], digest);
+      g.sync();
+      return;
+    }
+  }
+  merkle::grid_tree_leaves(child.auth_kept.roots, roots_built,
+                           [&](unsigned i, uint8_t* out) { auth_roots_leaf(child, i, out); }, g);
+  merkle::grid_tree_leaves(child.auth_kept.sessions, sess_built,
+                           [&](unsigned i, uint8_t* out) { auth_sessions_leaf(child, i, out); }, g);
+  g.sync();
+  for (unsigned rw = RG / 2, sw = SG / 2; rw || sw; rw >>= 1, sw >>= 1) {
+    merkle::grid_tree_layer(child.auth_kept.roots, rw, roots_built, g);
+    merkle::grid_tree_layer(child.auth_kept.sessions, sw, sess_built, g);
+    g.sync();
+  }
+  for (unsigned t = rank; t < (RG + 63) / 64; t += size) child.auth_kept.roots.dirty[t] = 0;
+  for (unsigned t = rank; t < (SG + 63) / 64; t += size) child.auth_kept.sessions.dirty[t] = 0;
   if (!rank) {
     child.auth_kept.roots.built = 1;
     child.auth_kept.sessions.built = 1;
@@ -284,6 +311,19 @@ TC_FN bool seal(const State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t 
     sha_init(&h); sha_update(&h, domain, 32); sha_update(&h, authority, 32); hash_u32(h, s.deprecated);
     sha_final(&h, authority);
   }
+#if TC_WORM_VM
+  // Worm VM v2 (docs/worm.md, section 6): while a worm is active in this market, the authority is
+  // sha256(pad32("amoeba/tensor/auth-worm/v2") || authority || the active subroot, spec section 8). None active (no
+  // worm, or every one paused or tripped, the tick that pauses the last one included): no fold, as before. The whole
+  // and the kept forms compute the same subroot from the bank (no kept tree of its own yet).
+  if (tc_worm::coreb::active_count(s.worm_vm)) {
+    uint8_t subroot[32];
+    tc_worm::coreb::subroot(s.worm_vm, worm_vm_blobs(), subroot);
+    const uint8_t domain[32] = "amoeba/tensor/auth-worm/v2";
+    sha_init(&h); sha_update(&h, domain, 32); sha_update(&h, authority, 32); sha_update(&h, subroot, 32);
+    sha_final(&h, authority);
+  }
+#endif
 #if TC_MAKER_SLOTS
   // auth-state/v3 (reference.state_root_v3): format 2's inputs and the bank root.
   uint8_t bank[32];

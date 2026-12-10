@@ -47,6 +47,13 @@ TC_FN bool opening_digest(const St& s, const Gen& g, const uint8_t chain[32], ui
 #endif
                           ) {
   const auto& m = s.market;
+#if TC_SPOT
+  // The spot market (spot_state.py opening_digest; core_b_spot.cuh): its own domain, the grid the term's end rolls to,
+  // the six-word rows, the orders that grid places (on their new ticks) and the faucet byte; at an opening the roll
+  // input is zero, so the grid is the opening's own. The authority after it, as below.
+  Sha256 h; sha_init(&h);
+  if (!spot_term::opening_market(h, m, runtime::ROOTS, chain, g.test_faucet != 0, pairs)) return false;
+#else
   uint32_t live = 0;
   for (uint32_t side = 0; side < 2; ++side) for (uint32_t tick = 0; tick < TICKS; ++tick)
     for (uint32_t at = m.levels[side][tick].head; at != NIL; at = m.orders[at].next) {
@@ -78,9 +85,15 @@ TC_FN bool opening_digest(const St& s, const Gen& g, const uint8_t chain[32], ui
 #if TC_ORACLE_CASH
   hash_u64(h, m.oracle_in); hash_u64(h, m.oracle_out);  // the oracle's two totals after the credit line
 #endif
+#endif
 #if TC_MARKET_TRANSFER
   if (!xfer::valid_hash(m)) return false;
-  const auto* x=xfer::section(m); sha_update(&h,x,xfer::size(x));
+  if (activate) {
+    // A registry upgrade (tc_live_sink_upgrade_transfer): this section with the approved successor registry.
+    if (!activation::upgrade(h,s,chain,*activate)) return false;
+  } else {
+    const auto* x=xfer::section(m); sha_update(&h,x,xfer::size(x));
+  }
 #elif TC_CAN_ACTIVATE_TRANSFER
   if (activate && !activation::append(h,s,chain,*activate)) return false;
 #endif
@@ -125,6 +138,21 @@ TC_FN bool opening_digest(const St& s, const Gen& g, const uint8_t chain[32], ui
     uint8_t dep_domain[32]; pad_domain(dep_domain, "amoeba/tensor/deprecated/v1");
     sha_update(&h, dep_domain, 32); hash_u32(h, deprecated);
   }
+#if TC_WORM_VM
+  // Worm VM v2 (Slice 3, recovery): a market whose bank is opened carries it into the next term (its v2 section, after
+  // the sessions in open_carried's words), so its opening binds it, last: pad32("amoeba/tensor/worm-vm-open/v2") ||
+  // the carried manifest head (coreb carried_head: no staged part, no open tick group) with this opening's chain field
+  // in the bank's own place (`chain`: zeros for a chain's first term, as the field above, so a new chain's genesis
+  // never hashes itself) || max_tick_compute_units u64 || the mark's oracle position u64 || initial_margin_bps u32.
+  // A bank never opened (the switch compiled in, no opening): nothing, the digest as with the switch off.
+  if (s.worm_vm_open) {
+    uint8_t vm_domain[32], head[32];
+    pad_domain(vm_domain, "amoeba/tensor/worm-vm-open/v2");
+    tc_worm::coreb::carried_head(s.worm_vm, chain, head);
+    sha_update(&h, vm_domain, 32); sha_update(&h, head, 32);
+    hash_u64(h, s.worm_vm_units); hash_u64(h, s.worm_vm_mark_n); hash_u32(h, s.worm_vm_margin_bps);
+  }
+#endif
   sha_final(&h, out);
   return true;
 }

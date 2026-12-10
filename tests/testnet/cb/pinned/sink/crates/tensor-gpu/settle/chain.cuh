@@ -40,6 +40,13 @@ constexpr uint8_t OP_CREDIT = 7;
 // reserved bytes 0..4 of its ring row), target n = oracle_out after it, reserved[0] = the amount.
 constexpr uint8_t OP_ORACLE_OUT = 8;
 #endif
+#if TC_CREDIT && TC_ORACLE_CASH
+// The house's revenue into the oracle (docs/oracle.md): account = the credit owner, target
+// n = oracle_in after it, reserved[0] = the amount, which must be exactly house_revenue(m) once the market is Final.
+// No ring row backs it: its value is the card's own (house_revenue_reason), so any client may send it and every
+// validator admits or refuses it alike (chain_auth.cuh apply_import; the actor holds no proposal for its row).
+constexpr uint8_t OP_HOUSE_REVENUE = 9;
+#endif
 // An import request's kind in the auth header (reference.ORACLE_IMPORT).
 constexpr uint32_t IMPORT_KIND = 7;
 constexpr uint32_t IMPORT_BYTES = 104 + 64 + 2;  // header, the row, a zero signature length
@@ -199,6 +206,9 @@ TC_FN bool parse_import(const uint8_t* bytes, uint32_t length, TxVector& tx, uin
 #if TC_ORACLE_CASH
   known = known || tx.op == OP_ORACLE_OUT;
 #endif
+#if TC_CREDIT && TC_ORACLE_CASH
+  known = known || tx.op == OP_HOUSE_REVENUE;
+#endif
   return known && tx.market == market;
 }
 // What the ring row says about this import row: value and source as the row carries them.
@@ -319,14 +329,59 @@ TC_FN void oracle_out_apply(MarketState& m, const TxVector& tx) {
   m.oracle_out = tx.target;
 }
 #endif
+#if TC_CREDIT && TC_ORACLE_CASH
+// ---- The house's revenue (docs/oracle.md) --------------------------------------------------
+// What the house maker earned on this market and has not yet moved: the credit owner's own cash (its row less the
+// line, which is 0 once the market settled: credit_settle) above its net funding through the bridge (received - sent,
+// counted from 0: what it took out beyond what it brought in was its revenue, already gone), never below 0. 0 with no
+// credit owner or after a settlement that came up short (its row is 0 then).
+TC_FN uint64_t house_revenue(const MarketState& m) {
+  if (m.credit_owner == CREDIT_NONE || m.credit_owner >= ACCOUNTS || m.short_d) return 0;
+  const Balance& o = m.accounts[m.credit_owner];
+  const __int128 funded = (__int128)o.received - (__int128)o.sent;
+  const __int128 r = (__int128)o.collateral - (__int128)m.credit_limit - (funded > 0 ? funded : 0);
+  return r > 0 ? uint64_t(r) : 0;
+}
+// Its import's reason, before any change: the fields as an oracle payout's (side 0), the account the credit owner, an
+// amount > 0; the market Final and the amount exactly house_revenue (so only a settled market's revenue moves, all of it
+// at once, and an import sent again finds 0), n = oracle_in after it, else ORACLE_OUT_ORDER (an oracle cash move out of
+// order).
+TC_FN uint8_t house_revenue_reason(const MarketState& m, const Record& r, const TxVector& tx) {
+  if (tx.version != VERSION) return BAD_VERSION;
+  if (tx.flags || tx.price || tx.qty || tx.pad || tx.nonce || tx.reserved[1] || tx.reserved[2]) return BAD_FORMAT;
+  if (tx.market != m.market) return BAD_MARKET;
+  if (tx.side) return BAD_SIDE;
+  if (m.credit_owner == CREDIT_NONE || tx.account != m.credit_owner) return BAD_ACCOUNT;
+  const uint64_t amount = tx.reserved[0];
+  if (amount == 0) return BAD_QTY;
+  if (r.phase != PHASE_FINAL || amount != house_revenue(m) || m.oracle_in + amount < m.oracle_in ||
+      tx.target != m.oracle_in + amount) return ORACLE_OUT_ORDER;
+  return OK;
+}
+// Its effect (reason OK): the credit owner's row and the total down by the amount, oracle_in = n.
+TC_FN void house_revenue_apply(MarketState& m, const TxVector& tx) {
+  m.accounts[m.credit_owner].collateral -= int64_t(tx.reserved[0]);
+  m.total_collateral -= tx.reserved[0];
+  m.oracle_in = tx.target;
+}
+#endif
 // The rulebook's reason for an import row (settle.cuh import_reason for close and
 // settle). OP_ORACLE_PRICE: the same field rules with side 0; valid while Open only.
 TC_FN uint8_t chain_import_reason(const MarketState& m, const Record& r, const TxVector& tx) {
+#if TC_SPOT
+  // A spot market takes no import: no close, no settlement, no oracle price (docs/markets.md
+  // section 1: nothing settles or expires). Refused, its position taken, the market Open as before.
+  (void)m; (void)r; (void)tx;
+  return UNKNOWN_OP;
+#endif
 #if TC_CREDIT
   if (tx.op == OP_CREDIT) return credit_import_reason(m, r, tx);
 #endif
 #if TC_ORACLE_CASH
   if (tx.op == OP_ORACLE_OUT) return oracle_out_reason(m, tx);
+#endif
+#if TC_CREDIT && TC_ORACLE_CASH
+  if (tx.op == OP_HOUSE_REVENUE) return house_revenue_reason(m, r, tx);
 #endif
   if (tx.op != OP_ORACLE_PRICE) return import_reason(m, r, tx);
   if (tx.version != VERSION) return BAD_VERSION;
@@ -367,7 +422,10 @@ static __device__ __noinline__ void empty_book_scalar(MarketState& m, uint32_t& 
 static __device__ __noinline__ void settle_scalar(MarketState& m, Record& r, const Terms& t, uint64_t n, uint8_t source,
                                                   uint64_t value) {
   uint64_t s = per_lot(t, value);
-#if TC_COLLATERAL
+#if TC_SPOT
+  // A spot market never settles (chain_import_reason refuses every import): no row has a position to pay. The record
+  // alone, as written below, should this ever be reached.
+#elif TC_COLLATERAL
   // Collateral (spec section 3.6): payout = collateral + net_lots * s, paid into
   // the row's collateral; net_lots = 0; the row keeps its 32-byte form.
   for (uint32_t a = 0; a < ACCOUNTS; ++a) {

@@ -29,7 +29,7 @@ This documentation says which files run in production.
 | Hot key | An Ed25519 key that a validator's Falcon root key grants for one term. Votes and result certificates are signed with hot keys. |
 | Bundle | The built production artifact: cubins, host libraries and the driver, with a `SHA256SUMS` file. |
 | Core B | The name of the current pipeline: ranges are ordered and voted on first, then executed. Files named `core_b_*` belong to it. |
-| USDC, AMBA | The two Solana tokens the bridge carries. USDC is the markets' cash; AMBA is the project's token, which stakers delegate to oracle sources and which backs the house maker's credit line. |
+| USDC, AMBA | The two Solana tokens the bridge carries. USDC is the markets' cash; AMBA is the project's token, the base asset of the AMBA/USDC spot market and the stake of Worm VM v2 owners, which stakers delegate to oracle sources and which backs the house maker's credit line. |
 
 ## Architecture
 
@@ -128,9 +128,9 @@ The host does these things, and they are where a reader should look for trust ou
 | [receipts.md](receipts.md) | Reply rows, result certificates, row proofs, arrival evidence |
 | [transactions.md](transactions.md) | Request formats, kinds, signatures, nonces, sessions |
 | [state-commitments.md](state-commitments.md) | State roots, receipt roots, the opening hash, the term-end statement |
-| [markets.md](markets.md) | Products, ticks, the book, collateral, settlement |
+| [markets.md](markets.md) | Products, ticks, the book, collateral, settlement, quarter markets, USDC between markets, the AMBA/USDC spot market |
 | [keys-and-identity.md](keys-and-identity.md) | Account keys, validator root and hot keys, SLH-DSA identity |
-| [oracle.md](oracle.md) | The oracle services, imports, marks and settlement values |
+| [oracle.md](oracle.md) | The oracle services, board definitions, imports, marks, settlement values, the house's revenue |
 | [bridge.md](bridge.md) | Moving assets between Solana and the L1 |
 | [runtime.md](runtime.md) | How a validator runs: kernels, host programs, genesis, terms, durability |
 | [building.md](building.md) | How the production bundle is built, its known reproducibility gaps, and testing |
@@ -162,8 +162,10 @@ means a written specification exists but production does not run it. "Absent" me
 | Oracle on the validators, settlement at expiry | Implemented | CPU services, GPU imports; see [oracle.md](oracle.md) |
 | Bridge to Solana | Implemented | See [bridge.md](bridge.md) |
 | House maker (worm slot 0) through the on-chain guard | Implemented | `TC_WORM_VIEW=1`, `TC_WORM_GUARD=1` |
-| Staked third-party worm slots | Designed | Nothing built for registration, staking or activation |
-| Worm VM v2 | Reference implementation only | Rust and CUDA references, Python SDK; not wired into production |
+| Worm VM v2: owners' maker models run in consensus | Implemented | `TC_WORM_VM=1` in the VM-on production profiles: upload, registration, the tick, stake from bridged AMBA, owner ops and `RETIRE`; see [worm.md](worm.md) |
+| AMBA/USDC spot market | Implemented | `TC_SPOT=1`, its own market chain; see [markets.md](markets.md) |
+| Quarter markets and USDC between markets | Implemented | A market per product and quarter, listed ahead of its quarter; shared USDC (`TC_MARKET_TRANSFER=1`) moves users' USDC between futures markets; see [markets.md](markets.md) |
+| Oracle boards as data, one per quarter | Implemented | Board definition files; the house's revenue funds its market's board; see [oracle.md](oracle.md) |
 | Stake-weighted committee, outside validators | Absent | Production weights are fixed at 1, 1, 1, 1 |
 | Agreed on-chain time | Absent | Host clock stands in |
 | Fees and ingress allowances | Absent | |

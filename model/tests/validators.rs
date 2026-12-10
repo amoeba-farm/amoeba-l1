@@ -520,8 +520,8 @@ fn a_slash_is_held_and_ends_membership() {
     );
 }
 
-/// Approval is the stakers' (owner, 17 November: "council is really just
-/// stakers"): stake counts as it stood when the validator registered, once
+/// Approval is the stakers' (the council is the stakers):
+/// stake counts as it stood when the validator registered, once
 /// a staker; stake acquired after does not count.
 #[test]
 fn approval_counts_the_snapshot_once_a_staker() {

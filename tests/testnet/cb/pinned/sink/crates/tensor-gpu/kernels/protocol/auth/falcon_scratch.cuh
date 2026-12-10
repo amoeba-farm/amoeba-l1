@@ -37,10 +37,23 @@ static_assert(sizeof(FalconKey) % 16 == 0 && offsetof(FalconKey, tag) == 4 && of
               offsetof(FalconKey, account) + 4 == sizeof(FalconKey),
               "a Falcon key entry: version, tag, key (checkpoint layout words 54..57)");
 #ifndef TC_FALCON_KEY_POOL
-#define TC_FALCON_KEY_POOL 4096
+#define TC_FALCON_KEY_POOL 16384
+#endif
+// The Falcon session keys a term may install (PoolCounts.falcon: those its opening carried in and those its grants
+// wrote): a Falcon grant past it is a market rejection, NO_FREE_SLOT (apply_with). Below the pool by the room a
+// discarded speculation's entries may take; no cap when the pool holds both ways of every session slot.
+#ifndef TC_FALCON_INSTALL_CAP
+#define TC_FALCON_INSTALL_CAP (TC_FALCON_KEY_POOL / 4 * 3)   // three quarters of the pool: 12,288 of 16,384
 #endif
 static_assert(TC_FALCON_KEY_POOL > 0);
 constexpr uint32_t FALCON_POOL_CAP = TC_FALCON_KEY_POOL < FALCON_SLOTS * 2 ? TC_FALCON_KEY_POOL : FALCON_SLOTS * 2;
+static_assert(FALCON_POOL_CAP == FALCON_SLOTS * 2 || TC_FALCON_INSTALL_CAP < FALCON_POOL_CAP,
+              "the Falcon keys' cap below the pool");
+#ifdef TC_BREAK_KEY_POOL_CAPS
+constexpr uint32_t FALCON_INSTALL_CAP = UINT32_MAX;   // Broken build: no cap.
+#else
+constexpr uint32_t FALCON_INSTALL_CAP = FALCON_POOL_CAP == FALCON_SLOTS * 2 ? UINT32_MAX : TC_FALCON_INSTALL_CAP;
+#endif
 __device__ FalconKey falcon_keys_pool[FALCON_POOL_CAP];
 __device__ uint32_t falcon_key_index[FALCON_SLOTS][2], falcon_key_count;
 TC_FN FalconKey* falcon_key_ptr(uint32_t a, uint32_t way) {
@@ -360,7 +373,21 @@ TC_FN void init(State<R,S,H>& s, const Genesis<R>& genesis, uint32_t market) {
   // A Falcon-512 public key starts with its header byte 9 (committee.cuh configure); a keyless slot is all zero.
   for (uint32_t a = 0; a < R; ++a) s.roots[a].keyed = genesis.keys[a][0] == 9;
   s.deprecated = genesis.deprecated;
-#if TC_COLLATERAL
+#if TC_SPOT
+  {
+    // The spot market's genesis (Genesis above): each root's base and quote, both totals, the grid, the faucet flag.
+    uint64_t base = 0, quote = 0;
+    for (uint32_t a = 0; a < R; ++a) {
+      const uint64_t b = read64(genesis.base[a]), q = read64(genesis.quote[a]);
+      s.market.accounts[a].base = int64_t(b); s.market.accounts[a].quote = int64_t(q);
+      base += b; quote += q;
+    }
+    s.market.total_base = base; s.market.total_quote = quote;
+    s.market.grid_lo = read64(genesis.grid_lo); s.market.grid_step = read64(genesis.grid_step);
+    s.market.grid_lot = read64(genesis.grid_lot);
+    s.market.test_faucet = genesis.test_faucet;
+  }
+#elif TC_COLLATERAL
   {
     uint64_t total = 0;
     for (uint32_t a = 0; a < R; ++a) {
@@ -382,6 +409,13 @@ TC_FN void init(State<R,S,H>& s, const Genesis<R>& genesis, uint32_t market) {
 #endif
 #if TC_WORM_GUARD
   worm::table_init(s.worm);  // no slot assigned (assignment: the sink's tc_live_sink_worm_assign before any range)
+#endif
+#if TC_WORM_VM
+  // No funds, allocations or parameters until the opening's (tc_live_sink_worm_vm_open): every v2 request is refused.
+  tc_worm::coreb::init(s.worm_vm, genesis.id, market);
+  s.worm_vm_margin_bps = 10000;
+  s.worm_vm_units = s.worm_vm_mark_n = 0;
+  s.worm_vm_open = 0;
 #endif
   merkle::transcript_init(s.transcript);
 #if TC_FORMAT_B

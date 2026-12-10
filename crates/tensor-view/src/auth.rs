@@ -30,9 +30,20 @@
 //! commitment is a paired root's, and one without is a Falcon-only root's;
 //! once the history has shown which (`State::paired`), the other form is
 //! MALFORMED, as on the device (`paired != committed`).
+//!
+//! A market opened with Worm VM v2 (`State::open` with a `worm::Opening`) is
+//! a funded Core B market of `market::ACCOUNTS` root slots that also takes
+//! kinds 19-22 (`crate::worm`), in the sink's order: a request from a bound
+//! sub-account is refused, REGISTER and a root CONTROL are root requests and a
+//! hot CONTROL a session request (their signature, retry and nonce rules as
+//! any other's), a TICK takes its position and its placements' after it (9
+//! December: no slot rows; kind 23 parses as no request does), and a refused
+//! v2 row takes no position. Without an opening the kinds are MALFORMED, as in
+//! a build without `TC_WORM_VM`.
 use crate::framing::{u32_at, u64_at};
 use crate::journal::{domain, Id};
 use crate::market::{Market, Outcome, Tx};
+use crate::worm::{self, Opening, WormVm, WORM_CONTROL, WORM_REGISTER, WORM_TICK};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -153,9 +164,12 @@ pub struct Parsed {
 
 /// The kinds whose header may carry an R commitment (auth_wire.cuh
 /// `r_commit_kind`: the root-signed ones; CASH too on the device, which this
-/// reader does not parse).
+/// reader does not parse; a root WORM_CONTROL's depends on its body, `parse`).
 fn r_commit_kind(kind: u32) -> bool {
-    matches!(kind, GRANT | REVOKE | GRANT_KEYED | ROOT_CHANGE)
+    matches!(
+        kind,
+        GRANT | REVOKE | GRANT_KEYED | ROOT_CHANGE | WORM_REGISTER
+    )
 }
 
 /// The header's R commitment words, `None` when both are zero.
@@ -178,11 +192,14 @@ pub fn parse(b: &[u8]) -> Option<Parsed> {
     }
     let kind = u32_at(b, 64);
     let r_commit = r_commitment(b);
-    if r_commit.is_some() && !r_commit_kind(kind) {
+    let root_control =
+        kind == WORM_CONTROL && b.len() >= HEADER_BYTES + 64 + 2 && b[HEADER_BYTES + 1] == 1;
+    if r_commit.is_some() && !r_commit_kind(kind) && !root_control {
         return None;
     }
     if !(GRANT..=TRADE).contains(&kind)
         && !matches!(kind, KEY | GRANT_KEYED | SLH_PART | ROOT_CHANGE | OPEN_PAIR)
+        && !worm::is_kind(kind)
     {
         return None;
     }
@@ -201,6 +218,7 @@ pub fn parse(b: &[u8]) -> Option<Parsed> {
         KEY => KEY_BODY_BYTES,
         SLH_PART if session < SLH_PIECES => 32 + slh_piece_bytes(session),
         SLH_PART => return None,
+        worm::WORM_UPLOAD_PART => tensor_worm_vm::coreb::wire::PART_BODY_BYTES,
         _ => 64,
     };
     let granted = kind == GRANT || kind == GRANT_KEYED;
@@ -220,8 +238,8 @@ pub fn parse(b: &[u8]) -> Option<Parsed> {
     if sig_len > MAX_SIGNATURE || b.len() != signed_len + 2 + sig_len {
         return None;
     }
-    // KEY and SLH_PART are unsigned; every other kind is signed.
-    let unsigned = kind == KEY || kind == SLH_PART;
+    // KEY, SLH_PART, an upload part and the leader's TICK are unsigned; every other kind is signed.
+    let unsigned = matches!(kind, KEY | SLH_PART | worm::WORM_UPLOAD_PART | WORM_TICK);
     if (unsigned && sig_len != 0) || (!unsigned && sig_len < 2) {
         return None;
     }
@@ -233,6 +251,36 @@ pub fn parse(b: &[u8]) -> Option<Parsed> {
     // A keyed grant: byte 0 the scheme (checked in `apply`: SchemeRefused),
     // bytes 1..31 zero, bytes 32..63 the key or its hash.
     if kind == GRANT_KEYED && body[1..32].iter().any(|&x| x != 0) {
+        return None;
+    }
+    // v2 forms (auth_wire.cuh parse, TC_WORM_VM): REGISTER and a root CONTROL
+    // sign with the root (session 0), a hot CONTROL (PAUSE only) names its
+    // session; a TICK carries account 0, session 0 and a zero body but its
+    // time.
+    if kind == WORM_REGISTER && (body[36..].iter().any(|&x| x != 0) || session != 0) {
+        return None;
+    }
+    if kind == WORM_CONTROL {
+        let (op, authority) = (body[0], body[1]);
+        let used = match op {
+            2 => 32,
+            3 => 10,
+            4 => 9,
+            _ => 0,
+        };
+        if body[2..8].iter().any(|&x| x != 0)
+            || body[16 + used..].iter().any(|&x| x != 0)
+            || op > 4
+            || authority > 1
+            || (op == 4 && body[24] > 1)
+            || (authority == 0 && (op != 0 || session == 0 || r_commit.is_some()))
+            || (authority == 1 && session != 0)
+        {
+            return None;
+        }
+    }
+    if worm::leader_row(kind) && (body[8..].iter().any(|&x| x != 0) || account != 0 || session != 0)
+    {
         return None;
     }
     let mut trade = None;
@@ -499,6 +547,16 @@ pub enum Refused {
     /// another request, out of order, or whose context's nonce is no longer
     /// the account's next (auth.cuh BACKUP_REFUSED, 20).
     BackupRefused,
+    /// Worm VM v2: a v2 rule refused the row (the device's WORM_REFUSED: no
+    /// position, no nonce used); `control` is the reply's `cls << 8 | code`.
+    WormRefused {
+        control: u32,
+    },
+    /// Worm VM v2: a body or part the v2 layer finds malformed (MALFORMED,
+    /// class 1 in `control`): no position.
+    WormMalformed {
+        control: u32,
+    },
 }
 
 /// What one admitted event did.
@@ -512,6 +570,11 @@ pub struct Applied {
     pub control: u32,
     /// Trades only.
     pub outcome: Option<Outcome>,
+    /// The request id its receipt keeps (and its leaf binds): the piece's for
+    /// an `SLH_PART`, the last piece's for a root request applied at it.
+    pub request: Id,
+    /// A v2 row's summary (a VM-on market).
+    pub worm: Option<Box<worm::WormEvent>>,
 }
 
 /// One market's ordered state: the market, the root nonce cursors, the
@@ -520,7 +583,9 @@ pub struct Applied {
 pub struct State {
     pub genesis: Id,
     pub market: Market,
-    roots: [Cursor; ROOTS as usize],
+    /// One cursor per root slot: `ROOTS` on a legacy market, `market::ACCOUNTS`
+    /// on a VM-on one.
+    roots: Vec<Cursor>,
     pub sessions: Vec<Session>,
     receipts: Vec<Receipt>,
     receipt_count: usize,
@@ -534,9 +599,14 @@ pub struct State {
     /// to a non-zero SLH half, `Some(false)` from a root request applied
     /// without an R commitment or a ROOT_CHANGE to a zero half, `None`
     /// before either (no genesis SLH section is read here).
-    pub paired: [Option<bool>; ROOTS as usize],
+    pub paired: Vec<Option<bool>>,
     /// Deprecated schemes bitmask (`1 << scheme_id`, `auth.cuh State::deprecated`).
     pub deprecated: u32,
+    /// Worm VM v2's bank, tick parameters and history: a VM-on market only.
+    pub worm: Option<Box<WormVm>>,
+    /// Session slots: `SESSIONS` on a legacy market; on a VM-on market one per
+    /// root slot (Core B's own count is a build parameter this reader lacks).
+    session_slots: usize,
 }
 
 /// A request's id (`sha256("amoeba/tensor/request/v1" || signed bytes)`).
@@ -553,15 +623,39 @@ impl State {
         State {
             genesis,
             market: Market::new(market),
-            roots: [Cursor::default(); ROOTS as usize],
+            roots: vec![Cursor::default(); ROOTS as usize],
             sessions: Vec::new(),
             receipts: vec![Receipt::default(); RECEIPTS],
             receipt_count: 0,
             pending: BTreeMap::new(),
             backup: BTreeMap::new(),
-            paired: [None; ROOTS as usize],
+            paired: vec![None; ROOTS as usize],
             deprecated: 0,
+            worm: None,
+            session_slots: SESSIONS,
         }
+    }
+
+    /// A market's state from its opening: the legacy model without one; with
+    /// a v2 opening, a funded Core B market of `market::ACCOUNTS` root slots
+    /// holding the opening's collateral rows and v2 bank (`WormVm::open`).
+    pub fn open(genesis: Id, market: u32, opening: Option<&Opening>) -> Result<State, String> {
+        let Some(o) = opening else {
+            return Ok(State::new(genesis, market));
+        };
+        let slots = crate::market::ACCOUNTS as usize;
+        let mut s = State::new(genesis, market);
+        s.market = Market::funded(market);
+        s.roots = vec![Cursor::default(); slots];
+        s.paired = vec![None; slots];
+        s.session_slots = slots;
+        s.worm = Some(Box::new(WormVm::open(genesis, o, &mut s.market)?));
+        Ok(s)
+    }
+
+    /// The root slots this state takes requests from.
+    pub fn root_slots(&self) -> u32 {
+        self.roots.len() as u32
     }
 
     pub fn scheme_deprecated(&self, scheme: u8) -> bool {
@@ -634,6 +728,8 @@ impl State {
             parsed: p,
             control: AWAITING_BACKUP,
             outcome: None,
+            request: id,
+            worm: None,
         })
     }
 
@@ -693,6 +789,8 @@ impl State {
             parsed: p,
             control: AWAITING_BACKUP,
             outcome: None,
+            request: piece_id,
+            worm: None,
         })
     }
 
@@ -791,6 +889,8 @@ impl State {
             parsed: p,
             control: CONTROL_OK,
             outcome: None,
+            request: id,
+            worm: None,
         })
     }
 
@@ -845,17 +945,44 @@ impl State {
     }
 
     /// `apply_with`, in its order of checks, signatures taken as checked
-    /// (their form against the session's scheme excepted).
+    /// (their form against the session's scheme excepted). On a VM-on market
+    /// every applied row's event leaf becomes the history (`WormVm::recorded`).
     pub fn apply(&mut self, bytes: &[u8]) -> Result<Applied, Refused> {
+        let mut a = self.apply_row(bytes)?;
+        if let Some(w) = self.worm.as_deref_mut() {
+            w.recorded(&mut a);
+        }
+        Ok(a)
+    }
+
+    fn apply_row(&mut self, bytes: &[u8]) -> Result<Applied, Refused> {
         let p = parse(bytes).ok_or(Refused::Malformed)?;
+        // A build without TC_WORM_VM parses no v2 kind.
+        if worm::is_kind(p.kind) && self.worm.is_none() {
+            return Err(Refused::Malformed);
+        }
         if bytes[32..64] != self.genesis {
             return Err(Refused::WrongGenesis);
         }
         if p.market != self.market.market {
             return Err(Refused::WrongMarket);
         }
-        if p.account >= ROOTS {
+        if p.account >= self.root_slots() {
             return Err(Refused::UnknownAccount);
+        }
+        if let Some(w) = self.worm.as_deref_mut() {
+            // A worm's sub-account is the VM's alone; a leader row's account names no signer.
+            if !worm::leader_row(p.kind) && w.bound(p.account) {
+                return Err(Refused::WormRefused {
+                    control: 2 << 8
+                        | u32::from(tensor_worm_vm::coreb::bundle::refusal_code(
+                            tensor_worm_vm::coreb::registry::Refusal::SubAccountBound,
+                        )),
+                });
+            }
+            if matches!(p.kind, worm::WORM_UPLOAD_PART | WORM_TICK) {
+                return self.apply_worm_row(bytes, p);
+            }
         }
         match p.kind {
             KEY => return self.apply_key_part(bytes, p),
@@ -874,12 +1001,67 @@ impl State {
         self.apply_with(p, id, false)
     }
 
+    /// An upload part or a TICK (`worm_vm_positioned`): the v2 effect, then
+    /// the position and a receipt that no root or session retry matches; a
+    /// TICK at P that placed n orders also takes P + 1 ..= P + n, each with its
+    /// own such receipt (`auth/record.cuh worm_vm_placed`: account 0, its
+    /// request the tick id and index's binding). Refused: no position.
+    fn apply_worm_row(&mut self, bytes: &[u8], p: Parsed) -> Result<Applied, Refused> {
+        if self.market.executed == u64::MAX {
+            return Err(Refused::PositionExhausted);
+        }
+        let w = self.worm.as_deref_mut().ok_or(Refused::Malformed)?;
+        let mut event = worm::WormEvent::default();
+        let (code, position) = match p.kind {
+            WORM_TICK => {
+                let time_ms = u64_at(&p.body, 0);
+                let (code, o) = w.tick(&mut self.market, time_ms)?;
+                event.tick = Some(worm::TickSummary {
+                    tick_id: o.position,
+                    time_ms,
+                    admitted: o.admitted,
+                    tripped: o.tripped,
+                    intents: o.intent_outcomes.len(),
+                    clearing_tick: o.clearing_tick,
+                    fills: o.fills,
+                    placements: o.placements.len(),
+                    dropped_crossing: o.dropped_crossing.len(),
+                });
+                (code, o.position)
+            }
+            _ => {
+                let code = w.upload(bytes)?;
+                self.market.executed += 1;
+                (code, self.market.executed)
+            }
+        };
+        let id = request_id(bytes, &p);
+        self.keep_receipt(position, p.account, RECEIPT_KEY, 0, p.nonce, id);
+        if p.kind == WORM_TICK {
+            for j in 1..=code {
+                let request = tensor_worm_vm::coreb::leaf::placement_request(position, j);
+                self.keep_receipt(position + u64::from(j), 0, RECEIPT_KEY, 0, 0, request);
+            }
+        }
+        // An applied v2 row's control is 0; its code rides in its leaf's `rested`.
+        event.code = code;
+        Ok(Applied {
+            position,
+            parsed: p,
+            control: CONTROL_OK,
+            outcome: None,
+            request: id,
+            worm: Some(Box::new(event)),
+        })
+    }
+
     /// The rest of `apply_with` for a root or session request whose id is
     /// `id`. `backup`: the root request of a backup context whose last piece
     /// arrived (no R commitment rule, no second context; the context is
     /// freed once it applied).
     fn apply_with(&mut self, p: Parsed, id: Id, backup: bool) -> Result<Applied, Refused> {
-        let root = p.kind != TRADE;
+        // A WORM_CONTROL signed with the owner's hot session (authority byte 0: PAUSE) is a session request.
+        let root = p.kind != TRADE && !(p.kind == WORM_CONTROL && p.body[1] == 0);
         let granted = p.kind == GRANT || p.kind == GRANT_KEYED;
         let session = self
             .sessions
@@ -977,7 +1159,7 @@ impl State {
             None
         };
         let mut slot = Some(self.sessions.len());
-        if granted && self.sessions.len() == SESSIONS {
+        if granted && self.sessions.len() == self.session_slots {
             slot = None;
             for (i, s) in self.sessions.iter().enumerate() {
                 if !s.active
@@ -997,8 +1179,20 @@ impl State {
         }
         let mut control = CONTROL_OK;
         let mut outcome = None;
+        let mut worm_event = None;
         if let Some(tx) = p.trade {
             outcome = Some(self.market.apply(&tx));
+        } else if p.kind == WORM_REGISTER || p.kind == WORM_CONTROL {
+            // Every v2 rule before the first change (refused: no position, the
+            // nonce unused); applied: the effects, then the position.
+            // Applied: control 0, the code in the row's summary (its leaf's `rested`).
+            let w = self.worm.as_deref_mut().ok_or(Refused::Malformed)?;
+            let code = w.signed(&mut self.market, p.account, p.kind, &p.body)?;
+            worm_event = Some(Box::new(worm::WormEvent {
+                code,
+                ..Default::default()
+            }));
+            self.market.executed += 1;
         } else {
             self.market.executed += 1;
             // As the device (auth.cuh apply_with, 6 December): a keyed grant
@@ -1083,6 +1277,8 @@ impl State {
             parsed: p,
             control,
             outcome,
+            request: id,
+            worm: worm_event,
         })
     }
 }

@@ -265,6 +265,137 @@ fn equal_split_and_the_one_percent_band() {
     assert!(moved(1, 0), "falls to 0");
 }
 
+/// The next quarter's market joins the pool after its genesis
+/// (`docs/markets.md`): its line 1 on the line that
+/// lists it, then the equal split over the open markets; the market before it
+/// leaves the split in its expiry window and stays on record; a second listing
+/// of a market, or one expiring before its listing, is refused.
+#[test]
+fn a_market_listed_after_the_genesis_joins_the_split() {
+    let a = hex_id(ALICE);
+    // Market 1 (the quarter now) expires at T0 + 200_000: its window opens at T0 + 113_600.
+    let q4 = T0 + 200_000;
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{q4}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=300000000000"),
+        // The first hour done: 300_000 to market 1 alone.
+        format!("5 {} price price=1000000000", T0 + 3_600),
+        // Market 2 (the next quarter) listed: line 1 at 150_000, market 1 down to 150_000.
+        format!("6 {} list market=2 expiry={FAR}", T0 + 3_600),
+        // Refused: listed already; a genesis market; an expiry not after the line.
+        format!("7 {} list market=2 expiry={FAR}", T0 + 3_600),
+        format!("8 {} list market=1 expiry={FAR}", T0 + 3_600),
+        format!("9 {} list market=3 expiry={}", T0 + 3_600, T0 + 3_600),
+        // Market 1's window: market 2 alone takes the capacity; market 1 is 0.
+        format!("10 {} price price=1000000000", T0 + 113_600),
+    ];
+    for line in &log {
+        assert_eq!(parse_line(line).unwrap().text(), *line);
+    }
+    let mut replay = Replay::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+    }
+    assert_eq!(
+        rows_of(&replay),
+        vec![
+            (1, 1, 0),
+            (1, 2, 300_000),
+            (1, 3, 150_000),
+            (2, 1, 150_000),
+            (1, 4, 0),
+            (2, 2, 300_000),
+        ]
+    );
+    let refused: Vec<(u64, &str)> = replay.refused.iter().map(|r| (r.pos, r.reason)).collect();
+    assert_eq!(
+        refused,
+        vec![
+            (7, "the pool has this market"),
+            (8, "the pool has this market"),
+            (9, "a listed market expires after its listing"),
+        ]
+    );
+    let pool = replay.pool().unwrap();
+    assert_eq!(pool.open(), vec![2]);
+    assert_eq!(pool.markets().len(), 2, "market 1 stays on record");
+    for bad in [
+        "9 9 list market=2",
+        "9 9 list expiry=5",
+        "9 9 list market=2 expiry=5 x=1",
+    ] {
+        assert!(parse_line(bad).is_err(), "{bad}");
+    }
+}
+
+/// A quarter's market listed ahead of its quarter (`opens`): its line goes to 0
+/// and the market that trades takes the whole split until the opening time,
+/// then the split is equal again; an `opens` for a market the pool lacks is
+/// refused; a log with no `opens` line keeps its fingerprint.
+#[test]
+fn a_market_listed_ahead_of_its_quarter_lends_nothing_until_it_opens() {
+    let a = hex_id(ALICE);
+    let q4 = T0 + 200_000;
+    let opens = T0 + 50_000;
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{q4}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=300000000000"),
+        format!("5 {} price price=1000000000", T0 + 3_600),
+        // Listed now (its board opens): the split is equal at once.
+        format!("6 {} list market=2 expiry={FAR}", T0 + 3_600),
+        // Held until its quarter: market 1 takes the whole split again, market 2 goes to 0.
+        format!("7 {} opens market=2 at={opens}", T0 + 3_600),
+        format!("8 {} opens market=3 at={opens}", T0 + 3_600),
+        format!("9 {} price price=1000000000", T0 + 10_000),
+        // The quarter: the split is equal again.
+        format!("10 {opens} price price=1000000000"),
+    ];
+    for line in &log {
+        assert_eq!(parse_line(line).unwrap().text(), *line);
+    }
+    let mut replay = Replay::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+    }
+    assert_eq!(
+        rows_of(&replay),
+        vec![
+            (1, 1, 0),
+            (1, 2, 300_000),
+            (1, 3, 150_000),
+            (2, 1, 150_000),
+            (1, 4, 300_000),
+            (2, 2, 0),
+            (1, 5, 150_000),
+            (2, 3, 150_000),
+        ]
+    );
+    let refused: Vec<(u64, &str)> = replay.refused.iter().map(|r| (r.pos, r.reason)).collect();
+    assert_eq!(refused, vec![(8, "the pool has no such market")]);
+    assert_eq!(replay.pool().unwrap().open(), vec![1, 2]);
+    // The same log without its `opens` lines hashes as before they existed.
+    let mut plain = Replay::new();
+    let mut without = Replay::new();
+    for line in log.iter().take(6) {
+        plain.feed(line).unwrap();
+        without.feed(line).unwrap();
+    }
+    assert_eq!(plain.fingerprint(), without.fingerprint());
+    without.feed(&log[6]).unwrap();
+    assert_ne!(plain.fingerprint(), without.fingerprint());
+    for bad in [
+        "9 9 opens market=2",
+        "9 9 opens at=5",
+        "9 9 opens market=2 at=5 x=1",
+    ] {
+        assert!(parse_line(bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn no_new_credit_in_the_window_before_expiry() {
     // Market 1 expires at T0 + 200_000, so its window opens at T0 + 113_600.
@@ -1504,4 +1635,175 @@ fn the_genesis_stakes_feed_and_owner_read_back() {
         .1
         .is_ok());
     assert_ne!(plain.fingerprint(), replay.fingerprint());
+}
+
+// ------------------------------------ AMBA to a market chain's staking list
+// The pool's side of the oracle's AMBA (credit.rs module documentation):
+// `oracle_in` takes free AMBA, `oracle_out` gives back the list's payouts in
+// order and never more than went to that chain. Values by hand.
+
+const CHAIN_A: [u8; 32] = [0xc1; 32];
+const CHAIN_B: [u8; 32] = [0xc2; 32];
+
+fn oracle_in(who: u8, market: u32, chain: [u8; 32], account: u32, amount: u64) -> Event {
+    Event::OracleIn {
+        id: id(who),
+        market,
+        chain,
+        account,
+        amount,
+    }
+}
+
+fn oracle_out(who: u8, chain: [u8; 32], account: u32, n: u64, amount: u64) -> Event {
+    Event::OracleOut {
+        id: id(who),
+        market: 1,
+        chain,
+        account,
+        n,
+        amount,
+    }
+}
+
+#[test]
+fn oracle_in_takes_free_amba_only_and_out_returns_it_in_order() {
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    r.ok(
+        T0,
+        Event::TestAmba {
+            id: id(ALICE),
+            amount: 1_000,
+        },
+    );
+    r.ok(
+        T0,
+        Event::TestAmba {
+            id: id(BOB),
+            amount: 500,
+        },
+    );
+    r.ok(
+        T0,
+        Event::Stake {
+            id: id(BOB),
+            amount: 500,
+        },
+    );
+    // Beyond free AMBA, staked shares (Bob's 500 are all staked), no market 2, nothing: refused, nothing moves.
+    for e in [
+        oracle_in(ALICE, 1, CHAIN_A, 7, 1_001),
+        oracle_in(BOB, 1, CHAIN_A, 8, 1),
+        oracle_in(ALICE, 2, CHAIN_A, 7, 1),
+        oracle_in(ALICE, 1, CHAIN_A, 7, 0),
+    ] {
+        assert!(r.at(T0, e).is_err(), "{e:?}");
+    }
+    assert_eq!(r.pool.free(&id(ALICE)), 1_000);
+    // 600 to chain A's list for account 7: free 1,000 - 600 = 400; the supply 1,500 - 600 = 900 = what the pool holds.
+    r.at(T0, oracle_in(ALICE, 1, CHAIN_A, 7, 600)).unwrap();
+    assert_eq!(r.pool.free(&id(ALICE)), 400);
+    assert_eq!(r.pool.supply(), 900);
+    assert_eq!(r.pool.supply(), r.pool.total());
+    // Account 7 on chain A moves for Alice now: Bob may not send for it (once he has free AMBA).
+    r.at(
+        T0,
+        Event::TestAmba {
+            id: id(BOB),
+            amount: 50,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        r.at(T0, oracle_in(BOB, 1, CHAIN_A, 7, 50)),
+        Err(Error(
+            "that market chain's account moves AMBA for another id"
+        ))
+    );
+    // Back: n is the running total. 250 (n 250), then a resend of it, a skipped total, past what went there, to
+    // another id, from chain B (nothing went there): refused.
+    r.at(T0, oracle_out(ALICE, CHAIN_A, 7, 250, 250)).unwrap();
+    assert_eq!(r.pool.free(&id(ALICE)), 650);
+    for e in [
+        oracle_out(ALICE, CHAIN_A, 7, 250, 250),
+        oracle_out(ALICE, CHAIN_A, 7, 400, 100),
+        oracle_out(ALICE, CHAIN_A, 7, 601, 351),
+        oracle_out(BOB, CHAIN_A, 7, 300, 50),
+        oracle_out(ALICE, CHAIN_B, 7, 1, 1),
+    ] {
+        assert!(r.at(T0, e).is_err(), "{e:?}");
+    }
+    // The rest, 350 (n 600 = all that went there).
+    r.at(T0, oracle_out(ALICE, CHAIN_A, 7, 600, 350)).unwrap();
+    assert_eq!(r.pool.free(&id(ALICE)), 1_000);
+    let f = r.pool.oracle_flows()[&(1, CHAIN_A)];
+    assert_eq!((f.sent, f.returned), (600, 600));
+    let a = r.pool.oracle_of(&id(ALICE));
+    assert_eq!((a.sent, a.returned), (600, 600));
+    assert_eq!(r.pool.supply(), 1_550);
+    assert_eq!(r.pool.supply(), r.pool.total());
+    assert_eq!(u128::from(r.pool.minted()), r.pool.total());
+}
+
+#[test]
+fn oracle_lines_read_back_and_parse_strictly() {
+    let a = hex_id(0xaa);
+    let c = hex_id(0xc1);
+    for line in [
+        format!("9 9 oracle_in id={a} market=1 chain={c} account=7 amount=600"),
+        format!("9 9 oracle_out id={a} market=1 chain={c} account=7 n=600 amount=350"),
+    ] {
+        assert_eq!(parse_line(&line).unwrap().text(), line);
+    }
+    for bad in [
+        format!("9 9 oracle_in id={a} market=1 account=7 amount=600"),
+        format!("9 9 oracle_in id={a} market=1 chain=c1 account=7 amount=600"),
+        format!("9 9 oracle_in id={a} market=1 chain={c} account=7 amount=600 n=1"),
+        format!("9 9 oracle_out id={a} market=1 chain={c} account=7 amount=350"),
+    ] {
+        assert!(parse_line(&bad).is_err(), "{bad}");
+    }
+}
+
+/// A market chain's oracle service reads only the moves into its own list that the pool applied.
+#[test]
+fn the_pool_feed_gives_only_applied_moves_into_its_chain() {
+    let (a, b) = (hex_id(0xaa), hex_id(0xbb));
+    let (ca, cb) = (hex_id(0xc1), hex_id(0xc2));
+    let log = format!(
+        "1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR},2:{FAR}\n\
+         2 {T0} test_amba id={a} amount=1000\n\
+         3 {T0} oracle_in id={a} market=1 chain={ca} account=7 amount=600\n\
+         4 {T0} oracle_in id={a} market=1 chain={ca} account=7 amount=600\n\
+         5 {T0} oracle_in id={a} market=1 chain={cb} account=7 amount=100\n\
+         6 {T0} oracle_in id={a} market=2 chain={ca} account=7 amount=100\n\
+         7 {T0} test_amba id={b} amount=10\n\
+         8 {T0} oracle_in id={b} market=1 chain={ca} account=9 amount=10\n\
+         9 {T0} oracle_in id={a} market=1 chain={ca} account=7 amount=1"
+    );
+    let mut feed = tensor_model::credit::PoolFeed::new();
+    // Line 4 is refused (400 left), 5 and 6 are other lists; line 9 has no newline yet.
+    assert_eq!(
+        feed.read(log.as_bytes(), 1, &CHAIN_A),
+        vec![(3, 7, 600), (8, 9, 10)]
+    );
+    let more = format!("{log}\n");
+    assert_eq!(feed.read(more.as_bytes(), 1, &CHAIN_A), vec![(9, 7, 1)]);
+    assert_eq!(feed.read(more.as_bytes(), 1, &CHAIN_A), vec![]);
+    assert_eq!(
+        feed.pool().unwrap().free(&id(0xaa)),
+        1000 - 600 - 100 - 100 - 1
+    );
+    // A log without these lines keeps its fingerprint (a_log_without_vault_events_keeps_its_fingerprint); one changes
+    // it and shows the chains.
+    let mut replay = Replay::new();
+    assert!(replay.feed_bytes(more.as_bytes()).1.is_ok());
+    let status = replay.status_json(&[]);
+    assert!(
+        status.contains("\"toOracle\":801,\"fromOracle\":0")
+            && status.contains(&format!(
+                "{{\"market\":1,\"chain\":\"{ca}\",\"sent\":611,\"returned\":0}}"
+            )),
+        "{status}"
+    );
 }

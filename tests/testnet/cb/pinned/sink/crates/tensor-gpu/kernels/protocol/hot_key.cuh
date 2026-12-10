@@ -87,6 +87,11 @@ TC_FN bool hot_permits(uint64_t purpose, const uint8_t* message, size_t length) 
   { const uint8_t deposit[32] = "amoeba/bridge/deposit/v1"; if (purpose == HOT_RECEIPTS && length == 80 && equal(message, deposit, 32)) return true; }
   // An opening deposit's observation (bridge_chain.cuh deposit_key_message): 112 bytes, the key hash after the total.
   { const uint8_t opening[32] = "amoeba/bridge/deposit-key/v1"; if (purpose == HOT_RECEIPTS && length == 112 && equal(message, opening, 32)) return true; }
+#if TC_WORM_VM
+  // A bridged-AMBA observation (bridge_chain.cuh deposit_amba_message; worm stake, a kind-23 WORM_FUND's figure): 80 bytes
+  // under its own domain, checked on the chain against the genesis hot keys as a deposit's.
+  { const uint8_t amba[32] = "amoeba/bridge/deposit-amba/v1"; if (purpose == HOT_RECEIPTS && length == 80 && equal(message, amba, 32)) return true; }
+#endif
   return purpose == HOT_RECEIPTS && length >= 32 && equal(message, receipts, 32);
 }
 

@@ -61,6 +61,46 @@ static __device__ __noinline__ void receipt_rolling_levels(
   const uint32_t split = blockIdx.x / receipt_stride;
   const uint32_t receipt_blocks = (gridDim.x + receipt_stride - 1) / receipt_stride;
   const bool fixed = tc_receipt_rolling_fusion == 2;
+#if TC_PACKED_PENDING_REPLACE
+  if constexpr (std::is_same_v<G, parallel::GridGroup>) {
+    if (blockDim.x >= 64) {
+      const uint32_t rt = applied >= 2 ? (applied + 63) / 64 : 0;
+      const uint64_t first_tile = begin >> 6;
+      // Ceiling division without adding 63 to a possibly terminal stream position.
+      const uint32_t gt = x.in.count ? uint32_t(rolling_first_block(end, 6) - first_tile) : 0;
+      const uint32_t ready = prefilled ? PREFILL_ROLLING_ROWS : rolling_prefix;
+      for (uint32_t t = blockIdx.x; t < rt + gt; t += gridDim.x) {
+        if (t < rt) {
+          window_receipt_tile(scratch->leaves, scratch->nodes, applied, t);
+        } else {
+          const uint64_t base = (first_tile + (t - rt)) << 6;
+          const uint32_t lo = base < begin ? uint32_t(begin - base) : 0;
+          const uint32_t hi = uint32_t(min(uint64_t(64), end - base));
+          const uint32_t lane = threadIdx.x;
+          if (lane >= lo && lane < hi) {
+            const uint32_t i = uint32_t(base + lane - begin);
+            if (i >= ready) receipt_rolling_make_leaf(x, w, scratch, begin, i, fixed);
+            merkle::copy32(engine::range_workspace.tree.cur[lane], rolling.leaves[i]);
+          }
+          fold_window_tile(lo, hi, [&](uint32_t level, uint32_t i) {
+            const uint64_t block = (base >> level) + i;
+            return rolling.nodes[rolling.offset(level) + uint32_t(block - rolling_first_block(begin, level))];
+          });
+        }
+      }
+      g.sync();
+      if (!blockIdx.x) window_receipt_upper(scratch->nodes, applied);
+      if (blockIdx.x == (gridDim.x > 1 ? 1u : 0u)) {
+        for (uint32_t level = 7; rolling_first_block(begin, level) < (end >> level); ++level) {
+          rolling.build_level(begin, end, level, threadIdx.x, blockDim.x);
+          __syncthreads();
+        }
+      }
+      g.sync();
+      return;
+    }
+  }
+#endif
   if (prefilled) {
     for (uint32_t i = PREFILL_ROLLING_ROWS + g.rank(); i < x.in.count; i += g.size())
       receipt_rolling_make_leaf(x, w, scratch, begin, i, fixed);

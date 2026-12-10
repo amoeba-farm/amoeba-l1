@@ -14,7 +14,9 @@
 //   keyless slot is to open with (82 + 32 bytes). Checked: the slot keyless, both KEY parts of that key pending for
 //   it in the committed state, the slot bound to no other key (auth.cuh open_funded), and the ledger's recipient that
 //   key's (the same derivation). Message: bridge_chain.cuh deposit_key_message (112 bytes, the key hash last).
-// RELEASE: `data` is a withdraw request, `position` where it committed, `destination` the token account.
+// RELEASE: `data` is a withdraw request (then optionally its fact, then optionally the release floor: the domain
+//   "amoeba/bridge/release-floor/v1" padded to 32 bytes and a u64), `position` where it committed, `destination` the
+//   token account.
 //   Checked: the request is a CASH withdraw of this account (its bytes' id is the committed receipt's at that
 //   position, applied, for its amount: the chain verified its root signature there), whose destination
 //   commitment is the destination's; the account's outbound total after it is the one the withdraw scan queued
@@ -33,6 +35,24 @@
 //   request id (32) || amount (u64) || outbound total after (u64) || position (u64) (128 bytes), written into one
 //   of the board's last FACT_SLOTS slots for the ordering module to sign with the bridge key; the host keeps the
 //   signed facts across terms (the validator's own record, which only its bridge key could have signed).
+// With the worm VM (TC_WORM_VM; docs/worm.md), the config's fourth 32 bytes are the AMBA mint
+// (all zero: both AMBA jobs NOT_CONFIGURED), and two more jobs:
+// OBSERVE_AMBA: `data` is the account's AMBA Ledger (kind 3, bump, mint, recipient, deposited, released, staked,
+//   unbond_ts; 98 bytes). Checked: kind 3 and staked <= deposited (else NOT_A_LEDGER), the AMBA mint, the recipient the
+//   account's immutable bridge recipient (as OBSERVE; no opening form: a keyless slot is WRONG_RECIPIENT), and the
+//   worm-stake figure deposited - staked (carryover AMBA a Claim marked staked counts in the credit pool, never here)
+//   above the bank's amba[account].received (else NOTHING_NEW). Message: bridge_chain.cuh deposit_amba_message (80
+//   bytes, "amoeba/bridge/deposit-amba/v1") for the figure; purpose HOT_DEPOSIT_AMBA (the hot key, as a deposit's).
+// RELEASE_AMBA: `data` is an owner's FUNDS_OUT (a kind-21 CONTROL, op 7: its signed bytes, header and body, 168), then
+//   for a paired root the signed bytes of its last SLH_PART piece (where it applied), then optionally the release
+//   floor; `position` where it applied. Checked: the request a root FUNDS_OUT of this account, chain and market
+//   (worm id 0, amount > 0, after >= amount), the receipt at `position` this account's applied v2 CONTROL (control 0,
+//   CONTROL_STATUS, filled 21, code 0) of the request's nonce whose request id is the request's (root 1), or the last
+//   piece's whose body names the request's id (root 2), and `after` within the bank's amba[account].sent; `destination`
+//   the request's. Message: the release (as RELEASE, the AMBA mint in place of the collateral mint) for `after` and the
+//   amount (from the floor as RELEASE's); purpose BRIDGE_RELEASE. FUNDS_OUT names its own `after` (its owner's sent
+//   once it applied), so no fact is needed; once its receipt left the ring, a later FUNDS_OUT's release from the floor
+//   pays it too.
 #include "core_b_bridge_board.cuh"
 #include "core_b_bridge_facts.cuh"
 
@@ -40,7 +60,7 @@ namespace tc::bridge_sink {
 namespace bb = tc::bridge_board;
 namespace bc = tc::bridge_chain;
 __device__ bb::Board* board;
-__device__ uint8_t config[bb::CONFIG_BYTES];   // chain id, program, mint
+__device__ uint8_t config[bb::CONFIG_BYTES];   // chain id, program, mint (with the worm VM: then the AMBA mint)
 __device__ uint32_t configured;
 __device__ uint64_t scanned;          // the last committed position whose withdraw (if any) is queued
 #if TC_MARKET_TRANSFER
@@ -49,8 +69,13 @@ __device__ uint64_t transfer_scanned; // the last committed position whose TRANS
 __device__ unsigned long long fact_counts[3];   // facts written, positions no longer in the ring (gaps), scans
 namespace bf = tc::bridge_facts;
 __device__ bf::Queue fact_queue;                   // withdraws scanned, their facts not written yet (core_b_bridge_facts.cuh)
+#if TC_SPOT
+__device__ uint32_t tally_stamp[2 * runtime::ROOTS], tally_pass;   // the scan's running totals, one an account's asset
+__device__ uint64_t tally_run[2 * runtime::ROOTS];
+#else
 __device__ uint32_t tally_stamp[runtime::ROOTS], tally_pass;   // the scan's per-account running totals
 __device__ uint64_t tally_run[runtime::ROOTS];
+#endif
 __device__ bf::Counts scan_counts;
 #define TC_BRIDGE_FACT_DOMAIN "amoeba/bridge/withdraw-fact/v1"
 __device__ bb::Verdicts verdicts;              // what the ordering module may sign (device memory, never mapped)
@@ -111,7 +136,12 @@ __device__ inline bool is_applied_withdraw(const auth::Receipt& r) {
   // (a backup_open receipt has CONTROL_STATUS != STATUS_ACCEPTED and notional 0, so it never matches). The op is the
   // receipt's session word (auth.cuh root_receipt_word): oracle cash (OP_ORACLE_IN) has a withdraw's outcome but
   // does not raise `sent` (security review finding 3).
+#if TC_SPOT
+  // A spot market's word carries the asset above the op (auth.cuh root_receipt_word): the op is its low byte.
+  return (r.root == 1u || r.root == 2u) && r.result.kind == auth::CASH && (r.session & 0xffu) == OP_WITHDRAW &&
+#else
   return (r.root == 1u || r.root == 2u) && r.result.kind == auth::CASH && r.session == OP_WITHDRAW &&
+#endif
          r.result.trade.status == STATUS_ACCEPTED && r.result.trade.notional != 0;
 }
 __device__ inline bool withdraw_receipt_id(const auth::Receipt& r, uint8_t out[32]) {
@@ -162,7 +192,11 @@ __device__ uint32_t observe(bb::Job& j, const St& st, const G& genesis) {
               : !::bridge_recipient_of(st, genesis, config, j.account, who)) return bb::WRONG_RECIPIENT;
   if (!bc::same(j.data + 34, who, 32)) return bb::WRONG_RECIPIENT;
   const uint64_t deposited = bc::rd64(j.data + 66);
+#if TC_SPOT
+  if (deposited <= st.market.accounts[j.account].quote_received) return bb::NOTHING_NEW;   // USDC: the quote's
+#else
   if (deposited <= st.market.accounts[j.account].received) return bb::NOTHING_NEW;
+#endif
   if (opening) bc::deposit_key_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, deposited, named);
   else bc::deposit_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, deposited);
   j.message_length = opening ? bc::KEY_MESSAGE_BYTES : bc::MESSAGE_BYTES;
@@ -197,11 +231,28 @@ __device__ uint32_t observe_transfer(bb::Job& j,const St& st,const G& genesis) {
   return bb::OK;
 }
 #endif
+#if TC_SPOT
+// The spot market (docs/markets.md): a withdraw names its asset in its side,
+// and each asset has its own outbound total (quote_sent, base_sent), receipt word (auth.cuh root_receipt_word: the
+// asset above the op), withdraw facts (core_b_bridge_facts.cuh lanes) and mint (the collateral mint config[64..96] for
+// USDC, the AMBA mint config[96..128] for AMBA).
+__device__ inline uint32_t receipt_asset(const auth::Receipt& r) { return uint32_t(r.session >> 8) & 1u; }
+__device__ inline bool amba_configured() {
+  uint8_t any = 0;
+  for (uint32_t i = 0; i < 32; ++i) any |= config[96 + i];
+  return any != 0;
+}
+#endif
 template<typename St, typename G>
 __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Parsed& p) {
   if (st.market.test_faucet) return bb::FAUCET_BUILD;  // a faucet deposit's receipt reads as a withdraw's
   if (!auth::parse(j.data, j.length, p) || p.kind != auth::CASH || p.trade.op != OP_WITHDRAW ||
       p.account != j.account || p.market != MARKET) return bb::NOT_A_WITHDRAW;
+#if TC_SPOT
+  if (p.trade.side > 1) return bb::NOT_A_WITHDRAW;
+  const uint32_t asset = p.trade.side;   // 0 USDC (the quote), 1 AMBA (the base)
+  if (asset == 1 && !amba_configured()) return bb::NOT_CONFIGURED;
+#endif
   const uint64_t amount = p.trade.reserved[0];
   // The commitment (reserved[1..2], little-endian words: the hash's first 16 bytes in order).
   uint8_t commitment[32];
@@ -237,16 +288,44 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
   uint8_t req_id[32];
   if (!r || r->account != j.account || !is_applied_withdraw(*r) || !withdraw_receipt_id(*r, req_id) ||
       !bc::same(req_id, id, 32) || r->result.trade.notional != amount || !amount) return bb::NOT_COMMITTED;
+#if TC_SPOT
+  if (receipt_asset(*r) != asset) return bb::NOT_COMMITTED;
+#endif
   uint64_t later = 0;
   for (uint64_t q = j.position; q < st.market.executed;) {
     ++q;
     const auto* x = auth::receipt_at(st, q);
     if (!x) return bb::TOO_OLD;
+#if TC_SPOT
+    if (x->account == j.account && is_applied_withdraw(*x) && receipt_asset(*x) == asset) later += x->result.trade.notional;
+#else
     if (x->account == j.account && is_applied_withdraw(*x)) later += x->result.trade.notional;
+#endif
   }
+#if TC_SPOT
+  const uint64_t sent = asset ? st.market.accounts[j.account].base_sent : st.market.accounts[j.account].quote_sent;
+#else
   const uint64_t sent = st.market.accounts[j.account].sent;
+#endif
   if (later > sent || sent - later < amount) return bb::NOT_COMMITTED;
   after = sent - later;
+  }
+  if (after < amount) return bb::NOT_COMMITTED;
+  // The release floor (optional, after the request and its fact): what Solana has released to this account so far.
+  // The release then pays from the floor up to this withdraw's committed total: Solana pays it only when its ledger
+  // stands exactly at the floor (after - amount == released), and never past `after`, a committed total of this
+  // chain. It catches up withdraws an earlier chain committed whose own releases can no longer be signed (a
+  // re-anchor: their facts are under a dead chain and their receipts are not in this chain's ring).
+  uint64_t paid = amount;
+  {
+    uint32_t at = j.length;
+    if (j.length + bb::FACT_BYTES + 64 <= bb::DATA_BYTES && bc::same(fact, fact_domain, 32)) at += bb::FACT_BYTES + 64;
+    const uint8_t floor_domain[32] = "amoeba/bridge/release-floor/v1";
+    if (at + 40 <= bb::DATA_BYTES && bc::same(j.data + at, floor_domain, 32)) {
+      const uint64_t floor = bc::rd64(j.data + at + 32);
+      if (floor > after - amount) return bb::NOT_COMMITTED;
+      paid = after - floor;
+    }
   }
   // The account's immutable bridge recipient (never moves on ROOT_CHANGE).
   uint8_t who[32];
@@ -255,14 +334,147 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
   uint8_t* m = j.message; uint32_t at = 0;
   for (uint32_t i = 0; i + 1 < sizeof(domain); ++i) m[at++] = domain[i];
   for (uint32_t i = 0; i < 32; ++i) m[at++] = config[32 + i];   // program
+#if TC_SPOT
+  for (uint32_t i = 0; i < 32; ++i) m[at++] = config[(asset ? 96 : 64) + i];   // the asset's mint
+#else
   for (uint32_t i = 0; i < 32; ++i) m[at++] = config[64 + i];   // mint
+#endif
   for (uint32_t i = 0; i < 32; ++i) m[at++] = who[i];
-  bc::wr64(m + at, after); at += 8; bc::wr64(m + at, amount); at += 8;
+  bc::wr64(m + at, after); at += 8; bc::wr64(m + at, paid); at += 8;
   for (uint32_t i = 0; i < 32; ++i) m[at++] = j.destination[i];
   bc::wr64(m + at, j.set_version); at += 8;
-  j.message_length = at; j.total = after; j.amount = amount; j.purpose = bb::BRIDGE_RELEASE;
+  j.message_length = at; j.total = after; j.amount = paid; j.purpose = bb::BRIDGE_RELEASE;
   return bb::OK;
 }
+#if TC_SPOT
+// OBSERVE_AMBA on a spot market: an AMBA Ledger (98 bytes) whose figure, deposited - staked, is above the account's
+// base_received, signed as "amoeba/bridge/deposit-amba/v1" (80 bytes; kind 23 credits the base). With a key hash after
+// the ledger (130 bytes) an AMBA opening deposit of a keyless slot whose pending KEY pair holds that key, as OBSERVE's
+// opening (opening_recipient), signed as "amoeba/bridge/open-amba/v1" (112 bytes; bridge_chain.cuh open_amba_message).
+template<typename St, typename G>
+__device__ uint32_t observe_amba(bb::Job& j, const St& st, const G& genesis) {
+  constexpr uint32_t LEDGER = 98;   // kind, bump, mint, recipient, deposited, released, staked, unbond_ts
+  if (!amba_configured()) return bb::NOT_CONFIGURED;
+  if ((j.length != LEDGER && j.length != LEDGER + 32) || j.data[0] != 3) return bb::NOT_A_LEDGER;
+  const uint64_t deposited = bc::rd64(j.data + 66), staked = bc::rd64(j.data + 82);
+  if (staked > deposited) return bb::NOT_A_LEDGER;
+  if (!bc::same(j.data + 2, config + 96, 32)) return bb::WRONG_MINT;
+  const bool opening = j.length == LEDGER + 32;
+  const uint8_t* named = j.data + LEDGER;
+  uint8_t zero = 0;
+  for (uint32_t i = 0; opening && i < 32; ++i) zero |= named[i];
+  if (opening && !zero) return bb::WRONG_RECIPIENT;
+  uint8_t who[32];
+  if (opening ? !opening_recipient(st, j.account, named, who)
+              : !::bridge_recipient_of(st, genesis, config, j.account, who)) return bb::WRONG_RECIPIENT;
+  if (!bc::same(j.data + 34, who, 32)) return bb::WRONG_RECIPIENT;
+  const uint64_t figure = deposited - staked;
+  if (figure <= st.market.accounts[j.account].base_received) return bb::NOTHING_NEW;
+  if (opening) bc::open_amba_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, figure, named);
+  else bc::deposit_amba_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, figure);
+  j.message_length = opening ? bc::KEY_MESSAGE_BYTES : bc::MESSAGE_BYTES;
+  j.total = figure; j.amount = 0; j.purpose = bb::HOT_DEPOSIT_AMBA;
+  return bb::OK;
+}
+#endif
+#if TC_WORM_VM
+// The AMBA mint (config[96..128]); all zero when the service named none.
+__device__ inline bool amba_configured() {
+  uint8_t any = 0;
+  for (uint32_t i = 0; i < 32; ++i) any |= config[96 + i];
+  return any != 0;
+}
+// OBSERVE_AMBA (see the header): an AMBA Ledger's worm-stake figure, deposited - staked.
+template<typename St, typename G>
+__device__ uint32_t observe_amba(bb::Job& j, const St& st, const G& genesis) {
+  constexpr uint32_t LEDGER = 98;   // kind, bump, mint, recipient, deposited, released, staked, unbond_ts
+  if (!amba_configured()) return bb::NOT_CONFIGURED;
+  if (j.length != LEDGER || j.data[0] != 3) return bb::NOT_A_LEDGER;
+  const uint64_t deposited = bc::rd64(j.data + 66), staked = bc::rd64(j.data + 82);
+  if (staked > deposited) return bb::NOT_A_LEDGER;
+  if (!bc::same(j.data + 2, config + 96, 32)) return bb::WRONG_MINT;
+  // The account's immutable bridge recipient, as OBSERVE's (no opening form: AMBA funds a keyed owner).
+  uint8_t who[32];
+  if (!::bridge_recipient_of(st, genesis, config, j.account, who) || !bc::same(j.data + 34, who, 32))
+    return bb::WRONG_RECIPIENT;
+  const uint64_t figure = deposited - staked;
+  if (figure <= tc_worm::coreb::amba_received(st.worm_vm, j.account)) return bb::NOTHING_NEW;
+  bc::deposit_amba_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, figure);
+  j.message_length = bc::MESSAGE_BYTES; j.total = figure; j.amount = 0; j.purpose = bb::HOT_DEPOSIT_AMBA;
+  return bb::OK;
+}
+// RELEASE_AMBA (see the header): an applied FUNDS_OUT's release from the AMBA vault.
+template<typename St, typename G>
+__device__ uint32_t release_amba(bb::Job& j, const St& st, const G& genesis) {
+  constexpr uint32_t SIGNED = auth::HEADER_BYTES + 64;
+  if (!amba_configured()) return bb::NOT_CONFIGURED;
+  const uint8_t* q = j.data;
+  const uint8_t auth_domain[32] = "amoeba/tensor/auth/v1";
+  // The request: a root CONTROL of this account, chain and market, session 0, a 64-byte body (bytes 76..80 and
+  // 100..104 are a paired root's R commitment), its body FUNDS_OUT as the chain parses it (worm id 0, amount > 0).
+  if (j.length < SIGNED || !bc::same(q, auth_domain, 32) || !bc::same(q + 32, auth::signing_chain(genesis.id), 32) ||
+      bc::rd32(q + 64) != auth::WORM_CONTROL || bc::rd32(q + 68) != MARKET || bc::rd32(q + 72) != j.account ||
+      bc::rd64(q + 88) || bc::rd32(q + 96) != 64) return bb::NOT_A_WITHDRAW;
+  tc_worm::coreb::Control c{};
+  if (tc_worm::coreb::parse_control(q + auth::HEADER_BYTES, c) || c.op != tc_worm::coreb::OP_FUNDS_OUT ||
+      c.authority != tc_worm::coreb::AUTH_ROOT || c.worm_id || !c.magnitude || c.after < c.magnitude)
+    return bb::NOT_A_WITHDRAW;
+  const uint64_t amount = c.magnitude, after = c.after, nonce = bc::rd64(q + 80);
+  if (!bc::same(j.destination, c.destination, 32)) return bb::WRONG_DESTINATION;
+  const uint8_t request_domain[32] = "amoeba/tensor/request/v1";
+  uint8_t id[32];
+  { Sha256 h; sha_init(&h); sha_update(&h, request_domain, 32); sha_update(&h, q, SIGNED); sha_final(&h, id); }
+  // The receipt at its position: this account's applied v2 CONTROL of that nonce (control 0, the v2 leaf's status and
+  // kind, code 0). A Falcon-only root's (root 1) keeps the request's id; a paired root's applied at its last SLH piece
+  // (root 2), whose id the receipt keeps and whose body names the request's (its backup context's) id.
+  const auto* r = auth::receipt_at(st, j.position);
+  if (!r || r->account != j.account || r->nonce != nonce || r->result.kind != auth::WORM_CONTROL ||
+      r->result.control != 0 || r->result.trade.status != auth::CONTROL_STATUS ||
+      r->result.trade.filled != auth::WORM_CONTROL || r->result.trade.rested != 0) return bb::NOT_COMMITTED;
+  uint32_t end = SIGNED;
+  if (j.length == SIGNED) {
+    if (r->root != 1u || !bc::same(r->request, id, 32)) return bb::NOT_COMMITTED;
+  } else {
+    const uint8_t* piece = q + SIGNED;
+    const uint32_t length = j.length - SIGNED;
+    if (length < auth::HEADER_BYTES + 32 || !bc::same(piece, auth_domain, 32) ||
+        !bc::same(piece + 32, auth::signing_chain(genesis.id), 32) || bc::rd32(piece + 64) != auth::SLH_PART ||
+        bc::rd32(piece + 68) != MARKET || bc::rd32(piece + 72) != j.account || bc::rd64(piece + 80) != nonce ||
+        bc::rd64(piece + 88) != auth::SLH_PIECES - 1 || auth::HEADER_BYTES + bc::rd32(piece + 96) != length ||
+        !bc::same(piece + auth::HEADER_BYTES, id, 32)) return bb::NOT_COMMITTED;
+    uint8_t piece_id[32];
+    { Sha256 h; sha_init(&h); sha_update(&h, request_domain, 32); sha_update(&h, piece, length); sha_final(&h, piece_id); }
+    if (r->root != 2u || !bc::same(r->request, piece_id, 32)) return bb::NOT_COMMITTED;
+    end = j.length;
+  }
+  // `after` is a committed total: the bank's sent only grows past it.
+  if (after > tc_worm::coreb::amba_sent(st.worm_vm, j.account)) return bb::NOT_COMMITTED;
+  // No withdraw fact goes with an AMBA release (give() would take one along).
+  const uint8_t fact_domain[32] = TC_BRIDGE_FACT_DOMAIN;
+  if (end + 32 <= bb::DATA_BYTES && bc::same(q + end, fact_domain, 32)) return bb::BAD_FACT;
+  // The release floor (optional, after the request and its piece), as RELEASE's: Solana's released total so far.
+  uint64_t paid = amount;
+  const uint8_t floor_domain[32] = "amoeba/bridge/release-floor/v1";
+  if (end + 40 <= bb::DATA_BYTES && bc::same(q + end, floor_domain, 32)) {
+    const uint64_t floor = bc::rd64(q + end + 32);
+    if (floor > after - amount) return bb::NOT_COMMITTED;
+    paid = after - floor;
+  }
+  uint8_t who[32];
+  if (!::bridge_recipient_of(st, genesis, config, j.account, who)) return bb::NOT_COMMITTED;
+  const uint8_t domain[] = TC_BRIDGE_RELEASE_DOMAIN;
+  uint8_t* m = j.message; uint32_t at = 0;
+  for (uint32_t i = 0; i + 1 < sizeof(domain); ++i) m[at++] = domain[i];
+  for (uint32_t i = 0; i < 32; ++i) m[at++] = config[32 + i];   // program
+  for (uint32_t i = 0; i < 32; ++i) m[at++] = config[96 + i];   // the AMBA mint
+  for (uint32_t i = 0; i < 32; ++i) m[at++] = who[i];
+  bc::wr64(m + at, after); at += 8; bc::wr64(m + at, paid); at += 8;
+  for (uint32_t i = 0; i < 32; ++i) m[at++] = c.destination[i];
+  bc::wr64(m + at, j.set_version); at += 8;
+  j.message_length = at; j.total = after; j.amount = paid; j.purpose = bb::BRIDGE_RELEASE;
+  return bb::OK;
+}
+#endif
 __device__ auth::Parsed parsed;
 
 // The scan's view of the committed state (core_b_bridge_facts.cuh).
@@ -274,7 +486,18 @@ template<typename St> struct ScanView {
   __device__ bool id(const auth::Receipt& r, uint8_t out[32]) const { return withdraw_receipt_id(r, out); }
   __device__ uint32_t account(const auth::Receipt& r) const { return r.account; }
   __device__ uint64_t amount(const auth::Receipt& r) const { return r.result.trade.notional; }
+#if TC_SPOT
+  // One running total an account's asset (core_b_bridge_facts.cuh lanes): lane = account * 2 + asset.
+  __device__ uint64_t sent(uint32_t a) const { return st.market.accounts[a].quote_sent; }
+  __device__ uint32_t lane(const auth::Receipt& r) const { return r.account * 2u + receipt_asset(r); }
+  __device__ uint64_t sent_lane(uint32_t k) const {
+    const auto& row = st.market.accounts[k / 2];
+    return k % 2 ? row.base_sent : row.quote_sent;
+  }
+  __device__ uint32_t lanes() const { return 2 * runtime::ROOTS; }
+#else
   __device__ uint64_t sent(uint32_t a) const { return st.market.accounts[a].sent; }
+#endif
   __device__ uint32_t accounts() const { return runtime::ROOTS; }
 };
 
@@ -347,7 +570,8 @@ __device__ void write_transfer_facts(const St& st) {
 #endif
 } // namespace tc::bridge_sink
 
-// The board and the configuration (chain id, program, mint: 96 bytes), once, before the first job. A null board
+// The board and the configuration (chain id, program, mint: 96 bytes; with the worm VM 128, the AMBA mint last: the host
+// always passes 128, an off build reads its 96), once, before the first job. A null board
 // with a null config reads back the board's size. out: [configured, board bytes, hot keys loaded, the verdicts'
 // device address (for tc_term_bridge_attach)].
 extern "C" __global__ void tc_live_sink_bridge_config(tc::bridge_board::Board* target, const uint8_t* bytes, uint64_t* out
@@ -412,6 +636,13 @@ extern "C" __global__ void tc_live_sink_bridge_turn(uint64_t* out, uint32_t at_e
       else if (work.kind == bb::OBSERVE) status = observe(work, st, genesis);
 #if TC_MARKET_TRANSFER
       else if (work.kind==bb::OBSERVE_TRANSFER) status=observe_transfer(work,st,genesis);
+#endif
+#if TC_SPOT
+      else if (work.kind == bb::OBSERVE_AMBA) status = observe_amba(work, st, genesis);   // the base side's deposits
+#endif
+#if TC_WORM_VM
+      else if (work.kind == bb::OBSERVE_AMBA) status = observe_amba(work, st, genesis);
+      else if (work.kind == bb::RELEASE_AMBA) status = release_amba(work, st, genesis);
 #endif
       else if (work.kind == bb::RELEASE) status = release(work, st, genesis, parsed);
       else status = bb::BAD_JOB;

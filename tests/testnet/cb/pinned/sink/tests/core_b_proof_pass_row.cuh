@@ -15,6 +15,14 @@ struct alignas(8) Row {
   uint64_t number, client;
   uint32_t admission, slot, fill_at, fill_n, id_valid;
   uint8_t request_id[32];
+#if TC_WORM_VM
+  // An applied v2 row's (worm/worm_vm_proof.cuh): the manifest head its leaf bound, as the sink kept it when the row
+  // executed (head_valid 0: none kept, the row goes unproven), and a TICK's two leader fields (its number and time,
+  // from its bytes; 0 for any other row), which its TC/api-proof/v3 entry carries.
+  uint32_t head_valid, worm_vm_pad;
+  uint8_t head[32];
+  uint64_t tick_number, tick_time;
+#endif
 
   template<class State> TC_FN void snapshot_id(const auth::Request& r, const State& committed) {
     // Trade and cancel share TRADE. Admission already bound their exact signed
@@ -36,5 +44,21 @@ struct alignas(8) Row {
     copy32(out, request_id);
     return true;
   }
+#if TC_WORM_VM
+  // After result and admission are copied, in the execution job right after the range executed: the head its v2 leaf
+  // bound (by the row's position; the build checks it against the receipt) and, for a TICK, its leader fields.
+  TC_FN void snapshot_worm_vm(const auth::Request& r) {
+    head_valid = 0; worm_vm_pad = 0; tick_number = tick_time = 0;
+    if (admission != auth::APPLIED || result.control || !auth::worm_vm_leaf_kind(result.kind)) return;
+    head_valid = auth::worm_vm_head_at(result.position, head);
+    if (result.kind == auth::WORM_TICK && r.length <= sizeof(r.bytes))
+      auth::worm_vm_tick_fields(r.bytes, r.length, tick_number, tick_time);
+  }
+  TC_FN bool read_head(uint8_t* out) const {
+    if (!head_valid) return false;
+    copy32(out, head);
+    return true;
+  }
+#endif
 };
 } // namespace proof_pass

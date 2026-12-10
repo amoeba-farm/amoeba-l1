@@ -87,7 +87,7 @@ static __device__ __noinline__ void scan_admitted(Work<R,S,H>* a, uint32_t begin
 template<uint32_t R, uint32_t S, uint32_t H, typename Out, typename W>
 static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
     const auth::Genesis<R>* genesis, const auth::Request* requests, uint32_t begin, uint32_t end,
-    Out* outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
+    Out outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
     ReceiptLease* lease) {
   auto& a = w->admit;
   const uint32_t rank = grid.rank(), lanes = grid.size(), count = end - begin;
@@ -127,7 +127,10 @@ static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
     const auto& opening = s->roots[account];
     const uint64_t nonce = a.nonce[i];
     const bool head = i == begin || account != a.account[i - 1];
-    if (nonce < opening.revoked ||
+    // The per-account session cap (auth::session_caps_reached): an account's grants run end to end here (walked), so
+    // one with SESSION_ACCOUNT_CAP before it in its run is past the cap: apply_with decides the window.
+    if ((i - begin >= auth::SESSION_ACCOUNT_CAP && a.account[i - auth::SESSION_ACCOUNT_CAP] == account) ||
+        nonce < opening.revoked ||
         (head && (opening.exhausted || nonce != opening.next || atomicOr(&a.walked[account], 1u))) ||
         (!head && (a.nonce[i - 1] == UINT64_MAX || nonce != a.nonce[i - 1] + 1))) {
       atomicOr(&a.mixed_bad, 1u);
@@ -185,7 +188,7 @@ static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
       cursor.next = nonce;
       auth::consume(cursor);
     }
-    auto& out = outputs[i];
+    auto&& out = outputs[i];
     out.admission = auth::APPLIED;
     out.result = {};
     out.result.position = position;
@@ -200,8 +203,8 @@ static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
     if (!auth::control_leaf(out.result, receipt.request)) out.admission = auth::CORRUPT_STATE;
     for (uint32_t b = 0; b < 32; ++b) {
       out.result.history[b] = out.result.trade.digest[b];
-      out.hash[b] = 0;
     }
+    finish_output(outputs, i);
     receipt.result = out.result;
   }
   grid.sync();
@@ -233,10 +236,13 @@ static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
 // walk_slots_window's (hash). Every thread of the grid calls it.
 template<bool Deferred,uint32_t R,uint32_t S,uint32_t H,typename Out,typename W>
 static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Genesis<R>* genesis, const auth::Request* requests,
-    uint32_t begin, uint32_t end, Out* outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
-    ReceiptLease* lease=nullptr, uint32_t prepared_slots=0) {
+    uint32_t begin, uint32_t end, Out outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
+    ReceiptLease* lease, uint32_t prepared_slots, bool cached_falcon_parses) {
   using A = Work<R,S,H>;
   A* a = &w->admit;
+#if TC_AUTH_MERKLE_AUTHORITY
+  if (!grid.rank()) a->admit_exact = 0;
+#endif
 #if defined(TC_ADMIT_DIAG) && TC_ADMIT_DIAG
   unsigned long long t_ = 0;
   if (!grid.rank()) t_ = diag_now();
@@ -252,6 +258,8 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
   // Controls can replace a key or revoke it. Locate them once from immutable
   // request headers, then authenticate each trade only in its own run.
   if (!grid.rank()) {
+    a->barrier = end;
+    a->fallback = a->static_refused = 0;
     a->grant_count = 0;
 #if TC_CB_NONCE_PREFIX && !TC_MAKER_SLOTS
     a->mixed_grants = 0;
@@ -294,7 +302,7 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
 #if TC_CB_NONCE_PREFIX && !TC_MAKER_SLOTS
   if constexpr (!Deferred) {
     if (certified_nonce_prefix && blockDim.x >= 32 && !(blockDim.x % 32) &&
-        mixed_grant_window(s, genesis, requests, begin, end, outputs, w, facts, scratch, grid, lease)) return;
+        mixed_grant_window(s, genesis, requests, begin, end, outputs, w, facts, scratch, grid, lease, cached_falcon_parses)) return;
     if (lease && lease->failed) return;
   }
 #endif
@@ -309,25 +317,39 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
 #else
     constexpr bool probe_nonce=false;
 #endif
+#if TC_CB_NONCE_PREFIX && !TC_MAKER_SLOTS
+    const bool controls = a->mixed_grants != 0;
+#else
+    constexpr bool controls = true;
+#endif
     if (!probe_nonce)
       for (uint32_t j = grid.rank(); j < 2 * H; j += grid.size()) a->table[j] = 0;
-    if (!grid.rank()) { a->barrier = end; a->fallback = 0; }
-    grid.sync();
+    if (b != begin && !grid.rank()) {
+      a->barrier = end;
+      if (!controls) a->fallback = a->static_refused = 0;
+    }
+    if (!probe_nonce || b != begin || controls) grid.sync();
     if (!probe_nonce) {
       if (!materialize<H>(lease,s->receipts,grid,true)) return;
       ring_build(s, a, rc0 < H ? rc0 : H, grid);
+      grid.sync();
     }
-    grid.sync();
-    for (uint32_t i = b + grid.rank(); i < end; i += grid.size())
+    uint32_t trade_end = end;
+    if (controls) {
+      // The join above retires every reader of a failed mixed-window verdict.
+      // Publish the fresh run flags at the control scan's existing join.
+      if (!grid.rank()) a->fallback = a->static_refused = 0;
+      for (uint32_t i = b + grid.rank(); i < end; i += grid.size()) {
 #if TC_CB_REFUSED_CONTROLS
-      // A control refused on this state stays in the run (admit_static puts it on its root chain).
-      if (a->control_at[i] && !refused_control(s, genesis, &requests[i], &facts[i], &scratch[i], &a->control_at[i]))
-        atomicMin(&a->barrier, i);
+        if (a->control_at[i] && !refused_control(s, genesis, &requests[i], &facts[i], &scratch[i], &a->control_at[i]))
 #else
-      if (a->control_at[i]) atomicMin(&a->barrier, i);
+        if (a->control_at[i])
 #endif
-    grid.sync();
-    const uint32_t trade_end = *reinterpret_cast<volatile uint32_t*>(&a->barrier);
+          atomicMin(&a->barrier, i);
+      }
+      grid.sync();
+      trade_end = *reinterpret_cast<volatile uint32_t*>(&a->barrier);
+    }
     TC_ADMIT_SPAN(0);
 #ifdef TC_ADMIT_BREAK_STALE
     if (fresh)
@@ -365,7 +387,9 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
       }
     }
     if (x > b && !serial) {
-      compact_active_chains(a, b, x, grid);
+      // A failed consecutive proof uses nonce_highest for its tile counts.
+      const bool bitmap_ready = probe_nonce && !prepared_slots;
+      compact_active_chains(s, a, b, x, grid, bitmap_ready ? s->session_count : 0);
       bool direct=false;
       bool consecutive=false;
 #if TC_CB_SPARSE_NONCE_CONFLICT && TC_CB_NONCE_PREFIX && TC_S5C_RECEIPT_SKIP
@@ -374,8 +398,8 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
 #if TC_CB_NONCE_PREFIX
       if (probe_nonce) {
         consecutive = prepared_slots && try_consecutive_nonces(s, a, b, x, prepared_slots, grid);
-        direct = consecutive || try_nonce_bitmap(s, a, b, x, s->session_count, grid) ||
-                 ((!TC_CB_SPARSE_ADMISSION || !(a->nonce_bitmap_bad & NONCE_NOT_ALL_APPLIED)) &&
+        direct = consecutive || try_nonce_bitmap(s, a, b, x, s->session_count, grid, bitmap_ready) ||
+                 ((!TC_CB_SPARSE_ADMISSION || !((a->nonce_phase1_bad | a->nonce_bitmap_bad) & NONCE_NOT_ALL_APPLIED)) &&
                   try_nonce_prefix(s, a, b, x, s->session_count, grid));
         if (!direct) {
           bool projected = false;
@@ -450,11 +474,21 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
           const uint32_t first = a->chain_first[c], end = a->chain_end[c];
           if (first < end) chain(s, a, c, b, first, end, base, lease);
         }
+        grid.sync();
       }
-      grid.sync();
       TC_ADMIT_SPAN(2);
-      if (!consecutive) scan_admitted(a, b, x, base, direct);
-      grid.sync();
+      // A successful full nonce proof applies every chain row. The other
+      // rows before x are exactly the static refusals.
+      const bool all_applied = consecutive || (direct && !a->static_refused);
+      if (!all_applied) {
+        scan_admitted(a, b, x, base, direct);
+        grid.sync();
+      } else if (!consecutive && !grid.rank()) {
+        a->applied = x - b;
+#if TC_CB_NONCE_PREFIX
+        nonce_fast_events += x - b;
+#endif
+      }
 #if TC_CB_REFINE_RECEIPT_VISIBILITY
       if (!direct) refine_receipt_visibility(s, a, b, x, A::CHAINS, base, grid, lease);
 #endif
@@ -467,24 +501,26 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
           else { ++a->fb_two; atomicAdd(&stats[6], 1ull); }
         }
       } else {
-        const uint32_t K = *reinterpret_cast<volatile uint32_t*>(&a->applied);
+        const uint32_t K = all_applied ? x - b : *reinterpret_cast<volatile uint32_t*>(&a->applied);
         if (lease && !can_cover<H>(*lease,base,K)) return;
         // C1: retries read the ring before anything here writes it.
-        for (uint32_t i = b + grid.rank(); !consecutive && i < x; i += grid.size()) {
-          if (a->adm[i] != auth::RETRY) continue;
-          const uint32_t m = a->match[i];
-          if (m & FROM_RING) outputs[i].result = opening_receipt<H>(s->receipts, m & ~FROM_RING, lease).result;
-          else {
-            const uint32_t j = m - 1;
-            auth::Result r = {}; r.position = base + a->k[j] + 1; r.kind = a->kind[j]; r.trade.position = r.position;
-            outputs[i].result = r;
+        if (!direct) {
+          for (uint32_t i = b + grid.rank(); i < x; i += grid.size()) {
+            if (a->adm[i] != auth::RETRY) continue;
+            const uint32_t m = a->match[i];
+            if (m & FROM_RING) outputs[i].result = opening_receipt<H>(s->receipts, m & ~FROM_RING, lease).result;
+            else {
+              const uint32_t j = m - 1;
+              auth::Result r = {}; r.position = base + a->k[j] + 1; r.kind = a->kind[j]; r.trade.position = r.position;
+              outputs[i].result = r;
+            }
           }
+          grid.sync();
         }
-        grid.sync();
         // C2: results, deferred trades and receipts at their positions.
         for (uint32_t i = b + grid.rank(); i < x; i += grid.size()) {
-          auto& out = outputs[i];
-          const uint32_t adm = a->adm[i], k = a->k[i];
+          auto&& out = outputs[i];
+          const uint32_t adm = a->adm[i], k = all_applied ? i - b : a->k[i];
           out.admission = auth::Admission(adm);
           if (adm == auth::APPLIED) {
             const uint64_t position = base + k + 1;
@@ -498,7 +534,11 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
             auto& saved = s->receipts[(position - 1) % H];
             saved = {}; saved.account = a->account[i]; saved.root = root; saved.nonce = a->nonce[i];
             // A root receipt's session word: a CASH request's op (auth.cuh root_receipt_word).
+#if TC_SPOT
+            saved.session = root ? auth::root_receipt_word(a->kind[i], a->trade[i].op, a->trade[i].side) : a->session[i];
+#else
             saved.session = root ? auth::root_receipt_word(a->kind[i], a->trade[i].op) : a->session[i];
+#endif
 #if TC_COLLATERAL
             if (a->kind[i] == auth::CASH) saved.cash_op = a->trade[i].op;   // a transfer's fact (core_b_bridge_sink.cuh)
 #endif
@@ -506,8 +546,8 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
             saved.result = r;
           } else if (adm != auth::RETRY) out.result = auth::Result{};
           const uint32_t took = adm == auth::APPLIED;
-          if (Deferred) { out.error = 0; w->event_positions[i] = base + k + took; w->event_trades[i] = tc0 + k + took; }
-          else for (unsigned q = 0; q < 32; ++q) out.hash[q] = 0;
+          if constexpr (Deferred) { out.error = 0; w->event_positions[i] = base + k + took; w->event_trades[i] = tc0 + k + took; }
+          else finish_output(outputs, i);
         }
         const uint32_t nactive_wb = a->active_chain_count;
         for (uint32_t idx = grid.rank(); idx < nactive_wb; idx += grid.size()) {
@@ -524,6 +564,9 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
         if (!grid.rank()) {
 #if TC_SETTLEMENT && TC_FORMAT_B
           auth::settle_rebase(*s);  // what each request's apply_with does first (once is the same)
+#endif
+#if TC_AUTH_MERKLE_AUTHORITY
+          a->admit_exact = b == begin && x == end;
 #endif
           s->market.executed = base + K;
           s->receipt_count = rc0 + K < H ? rc0 + K : H;
@@ -570,7 +613,7 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
 // entry may stage new session headers while their canonical tables are pending.
 template<bool Deferred,uint32_t R,uint32_t S,uint32_t H,typename Out,typename W>
 static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Genesis<R>* genesis,
-    const auth::Request* requests, uint32_t begin, uint32_t end, Out* outputs, W* w,
+    const auth::Request* requests, uint32_t begin, uint32_t end, Out outputs, W* w,
     const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid, ReceiptLease* lease,
     uint32_t prepared_slots, const GrantIndex<H>* deferred_grants) {
   auto& a = w->admit;
@@ -579,6 +622,9 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
     window<Deferred>(s, genesis, requests, begin, end, outputs, w, facts, scratch, grid, lease, prepared_slots);
     return;
   }
+#if TC_AUTH_MERKLE_AUTHORITY
+  if (!grid.rank()) a.admit_exact = 0;
+#endif
   bool accepted = false;
 #if TC_CB_NONCE_PREFIX && !TC_MAKER_SLOTS
   if constexpr (!Deferred) {
@@ -641,6 +687,7 @@ TC_FN void copy_words(const void* from, void* to, uint64_t bytes, GridGroup grid
 }
 template<uint32_t R,uint32_t S,uint32_t H>
 TC_FN void work_reset(Work<R,S,H>& a) {
+  a.scalar_admission = 0;
   a.runs = a.par_runs = a.par_events = a.serial_events = a.barriers = a.fb_assumed = a.fb_two = a.fb_closed = a.fb_state = 0;
   for (auto& x : a.spans) x = 0;
 }

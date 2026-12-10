@@ -9,7 +9,9 @@
 //!   earlier ones; the newest market's trades and candles continue the same
 //!   market id's history from earlier geneses, each trade labelled with its
 //!   genesis;
-//! * accounts are `l1-account-0` and `l1-account-1`.
+//! * accounts are `l1-account-0` and `l1-account-1` (any slot of a Worm VM
+//!   v2 market, whose rows are collateral in quote atoms);
+//! * a VM-on market's v2 state is `/v1/markets/:m/worms` (`worms`).
 use crate::chain::{Fill, MarketChain};
 use crate::journal::hex;
 use crate::market::{Resting, BID};
@@ -155,6 +157,7 @@ pub fn trade_json(mirror: &Mirror, gi: usize, id: u32, f: &Fill, key: &str) -> V
         "taker": owner(f.taker_account),
         "maker": owner(f.maker_account),
         "makerSlot": f.maker_position,
+        "batch": f.batch,
         "final": f.final_,
         "genesis": g.chain.id_hex(),
         "market": key,
@@ -427,13 +430,16 @@ pub fn account(mirror: &Mirror, names: &Names, who: &str) -> Value {
     let account = who
         .strip_prefix(ACCOUNT_PREFIX)
         .and_then(|n| n.parse::<u32>().ok())
-        .filter(|&a| a < crate::auth::ROOTS);
+        .filter(|&a| a < crate::market::ACCOUNTS);
     if let (Some(a), Some(gi)) = (account, mirror.geneses.len().checked_sub(1)) {
         let g = &mirror.geneses[gi];
         for (&id, m) in &g.chain.markets {
             let Some(symbol) = names.symbol(id) else {
                 continue;
             };
+            if a >= m.state.root_slots() {
+                continue;
+            }
             let b = m.state.market.accounts[a as usize];
             let rest: Vec<Resting> = m
                 .state
@@ -473,11 +479,81 @@ pub fn account(mirror: &Mirror, names: &Names, who: &str) -> Value {
                 "trader": {"slot": a, "free": (i128::from(b.cash_ticks) * i128::from(K as u32)).to_string(), "reserved": "0", "paidOut": "0"},
                 "orders": rest.iter().map(|r| order_json(r, placed_ms(m, r.position))).collect::<Vec<_>>(),
                 "claims": claims, "ladder": null, "lp": null,
-                "l1": {"netLots": b.net_lots, "cashTicks": b.cash_ticks, "committedPosition": m.head_position()},
+                "l1": if m.state.market.funded {
+                    json!({"netLots": b.net_lots, "collateral": b.cash_ticks, "committedPosition": m.head_position()})
+                } else {
+                    json!({"netLots": b.net_lots, "cashTicks": b.cash_ticks, "committedPosition": m.head_position()})
+                },
             }));
         }
     }
     json!({"owner": who, "usdc": "0", "usdcAta": "", "usdcAtaExists": false, "markets": markets})
+}
+
+/// `GET /v1/markets/:m/worms`: a VM-on market's Worm VM v2 state at its
+/// committed position (the bank: worms with owner, sub-account, stake and
+/// status; owners' funds; manifest head and active subroot, comparable with
+/// the validators' `worm vm watch` lines), and its ticks, newest first, each
+/// with the manifest head and subroot after it. `vm: false` on any other.
+pub fn worms(mirror: &Mirror, gi: usize, id: u32, key: &str, limit: usize) -> Value {
+    let m = &mirror.geneses[gi].chain.markets[&id];
+    let Some(w) = m.state.worm.as_deref() else {
+        return json!({"market": key, "vm": false});
+    };
+    let b = &w.bank;
+    let worms: Vec<Value> = b
+        .worms
+        .values()
+        .map(|x| {
+            let h = &x.header;
+            json!({
+                "wormId": h.worm_id.to_string(), "owner": x.owner, "subAccount": x.sub_account,
+                "stake": h.staked_amba.to_string(), "tier": h.tier,
+                "status": crate::worm::status(h.active, h.staked_amba),
+                "maxPositionNotional": h.max_position_notional.to_string(), "maxDrawdownBps": h.max_drawdown_bps,
+                "faults": x.faults, "orders": x.orders.len(),
+                "row": {"netLots": m.state.market.row(x.sub_account).net_lots,
+                        "collateral": m.state.market.row(x.sub_account).collateral.to_string()},
+            })
+        })
+        .collect();
+    let funds: Vec<Value> = b
+        .funds
+        .iter()
+        .map(|(o, f)| {
+            json!({"owner": o, "available": f.available.to_string(),
+                             "unstaking": f.unstaking.to_string(), "unlockEpoch": f.unlock_epoch})
+        })
+        .collect();
+    let ticks: Vec<Value> = m
+        .events
+        .iter()
+        .rev()
+        .filter_map(|e| {
+            let v = e.worm.as_deref()?;
+            let t = v.tick.as_ref()?;
+            Some(json!({
+                "position": e.position, "timeMs": t.time_ms, "admitted": t.admitted.len(),
+                "tripped": t.tripped.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+                "intents": t.intents, "clearingTick": t.clearing_tick, "fills": t.fills.len(),
+                "placements": t.placements, "droppedCrossing": t.dropped_crossing,
+                "activeAfter": v.active, "manifestHead": hex(&v.head),
+                "subroot": v.subroot.map(|r| hex(&r)),
+            }))
+        })
+        .take(limit)
+        .collect();
+    let encoded = tensor_worm_vm::coreb::manifest::encode(b);
+    json!({
+        "market": key, "vm": true, "position": m.state.market.executed,
+        "activeCount": b.active_count(),
+        "manifestHead": hex(&tensor_worm_vm::coreb::manifest::head_of(&encoded)),
+        "manifestLength": encoded.len(),
+        "subroot": crate::worm::subroot(b).map(|r| hex(&r)),
+        "mark": b.mark, "lastTick": b.last_tick, "epoch": b.epoch, "stagedParts": b.staging.len(),
+        "rowsNotApplied": m.worm_refused,
+        "worms": worms, "funds": funds, "ticks": ticks,
+    })
 }
 
 pub const VERIFIED: &[&str] = &[

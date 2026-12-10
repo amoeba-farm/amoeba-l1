@@ -446,3 +446,103 @@ fn no_event_makes_or_loses_amba() {
         assert!(awarded_total <= taken_total);
     }
 }
+
+// ------------------------------------------- AMBA from the credit pool and back
+// `FromPool` (the pool's applied oracle_in; the batch check that backs it is
+// user.rs's) and `ToPool` (back to the pool, a payout the gateway turns into
+// the pool's oracle_out line). Values by hand.
+
+#[test]
+fn amba_from_the_pool_backs_a_source_and_only_that_much_goes_back() {
+    use tensor_model::stake::{Lock, LockMode, PoolPayout};
+    use tensor_model::user::account_id;
+    let none = Shown::default();
+    let (u7, u8_) = (account_id(7), account_id(8));
+    let mut l = list().with_lock(Some(Lock {
+        mode: LockMode::BondAndVote,
+        accounts: vec![u8_],
+    }));
+    let genesis_total = l.total().unwrap();
+    // Only a chain account's; nothing is nothing.
+    assert!(l
+        .apply(&id(ALICE), &Event::FromPool { amount: 5 }, &none)
+        .is_err());
+    assert!(l.apply(&u7, &Event::FromPool { amount: 0 }, &none).is_err());
+    l.apply(&u7, &Event::FromPool { amount: 900 }, &none)
+        .unwrap();
+    assert_eq!(l.amba(&u7), 900);
+    assert_eq!(l.total().unwrap(), genesis_total + 900);
+    // Staked and pointed like any AMBA.
+    l.apply(&u7, &Event::Stake { amount: 600 }, &none).unwrap();
+    let target = Target::Source(source(0));
+    l.apply(
+        &u7,
+        &Event::Point {
+            target,
+            amount: 400,
+        },
+        &none,
+    )
+    .unwrap();
+    assert_eq!((l.amba(&u7), l.free(&u7)), (300, 200));
+    assert_eq!(l.pointings_of(&u7), vec![(source(0), 400)]);
+    // Back to the pool: only AMBA that is not staked (300), never a genesis account's, never past what came.
+    assert_eq!(
+        l.apply(&u7, &Event::ToPool { amount: 301 }, &none),
+        Err(Error("not that much AMBA (unstake first)"))
+    );
+    assert!(l
+        .apply(&id(ALICE), &Event::ToPool { amount: 1 }, &none)
+        .is_err());
+    l.apply(&u7, &Event::ToPool { amount: 100 }, &none).unwrap();
+    l.apply(&u7, &Event::Unstake { amount: 200 }, &none)
+        .unwrap();
+    l.apply(&u7, &Event::ToPool { amount: 400 }, &none).unwrap();
+    assert_eq!(l.amba(&u7), 0);
+    assert_eq!(l.pool_moved(), (900, 500));
+    assert_eq!(
+        l.pool_payouts(),
+        &[
+            PoolPayout {
+                account: 7,
+                amount: 100,
+                n: 100
+            },
+            PoolPayout {
+                account: 7,
+                amount: 400,
+                n: 500
+            }
+        ]
+    );
+    assert_eq!(l.total().unwrap(), genesis_total + 900 - 500);
+    // A locked account's AMBA never leaves; and the list never pays the pool more than it sent (400 left of 900).
+    l.apply(&u8_, &Event::FromPool { amount: 10 }, &none)
+        .unwrap();
+    assert_eq!(
+        l.apply(&u8_, &Event::ToPool { amount: 10 }, &none),
+        Err(Error("locked AMBA cannot be withdrawn"))
+    );
+    let u9 = account_id(9);
+    let mut m = l.clone();
+    m.apply(&u9, &Event::FromPool { amount: 1 }, &none).unwrap();
+    // u9 got 410 more some other way (here: the pool, 409 more), the list sent 910 + 410 - 500 = 820 back at most.
+    m.apply(&u9, &Event::FromPool { amount: 409 }, &none)
+        .unwrap();
+    m.apply(&u9, &Event::ToPool { amount: 410 }, &none).unwrap();
+    assert_eq!(m.pool_moved(), (1_320, 910));
+    // Without the pool's AMBA a list's genesis AMBA cannot be sent: 0 came, nothing goes.
+    let mut g = StakeList::genesis([(u9, 1_000)]).unwrap();
+    assert_eq!(
+        g.apply(&u9, &Event::ToPool { amount: 1 }, &none),
+        Err(Error("more than the credit pool sent this list"))
+    );
+    // The pool's totals are state: two lists alike but for them differ.
+    let mut x = list();
+    x.apply(&u7, &Event::FromPool { amount: 2 }, &none).unwrap();
+    x.apply(&u7, &Event::ToPool { amount: 1 }, &none).unwrap();
+    let mut y = list();
+    y.apply(&u7, &Event::FromPool { amount: 1 }, &none).unwrap();
+    assert_eq!(x.amba(&u7), y.amba(&u7));
+    assert_ne!(x.fingerprint_bytes(), y.fingerprint_bytes());
+}

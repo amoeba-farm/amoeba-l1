@@ -77,6 +77,12 @@ __device__ __noinline__ bool state_commitment(const MarketState& m, uint8_t* out
   hash_u32(h, m.market); hash_u64(h, m.executed); sha_update(&h, m.digest, 32);
   hash_u32(h, TICKS); hash_u32(h, ORDERS); hash_u32(h, ACCOUNTS); hash_u32(h, m.live);
   for (uint32_t a = 0; a < ACCOUNTS; ++a) {
+#if TC_SPOT
+    // Format 1 is not a spot format either: kept compiling (the spot rows' first two words), never used as a root
+    // with the spot market on.
+    hash_u64(h, uint64_t(m.accounts[a].base));
+    hash_u64(h, uint64_t(m.accounts[a].quote));
+#else
     hash_u64(h, uint64_t(m.accounts[a].net_lots));
 #if TC_COLLATERAL
     // Format 1 is not a collateral format: kept compiling (the collateral rows'
@@ -84,6 +90,7 @@ __device__ __noinline__ bool state_commitment(const MarketState& m, uint8_t* out
     hash_u64(h, uint64_t(m.accounts[a].collateral));
 #else
     hash_u64(h, uint64_t(m.accounts[a].cash_ticks));
+#endif
 #endif
   }
   for (uint32_t side = 0; side < 2; ++side) {

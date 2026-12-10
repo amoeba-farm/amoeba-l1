@@ -486,6 +486,18 @@ class Live:
         # The worm guard's slots (TC_WORM_GUARD sinks): the same assignment on every validator, before any range.
         from worm_host import assign_slots
         assign_slots(self)
+        # Worm VM v2's opening (TC_WORM_VM cubins): the same on every validator, before any range; nothing unless
+        # TC_TERM_WORM_VM_OPEN is set or the opening carries a bank (`worm_vm`, installed by tc_live_sink_init; Slice 3:
+        # then it is checked and the leader's ticks set) (worm_vm_host.py).
+        if os.environ.get('TC_TERM_WORM_VM_OPEN') or m.get('worm_vm'):
+            from worm_vm_host import open_bank as open_worm_vm
+            print(f'worm vm: opened, manifest head {open_worm_vm(self, U32, U64)}', flush=True)
+        from worm_vm_host import optional_watch as optional_worm_vm_watch
+        self.worm_vm_watch = optional_worm_vm_watch(self)   # TEST evidence; None unless TC_TERM_WORM_VM_WATCH is set
+        # The leader's idle ticks (worm_vm_host.py Arm): armed from its own sink's v2 bank; None on followers and
+        # without an opening.
+        from worm_vm_host import optional_arm as optional_worm_vm_arm
+        self.worm_vm_arm = optional_worm_vm_arm(self, args.role)
         if group:
             # Preserve the executed slot rules with this vote holder's bodies. Replay never runs a maker model.
             from bridge_validators import write_whole
@@ -529,6 +541,9 @@ class Live:
             if args.role == 0:
                 from transfer_public_archive import PublicArchive
                 self.public_archive = PublicArchive(self)
+        report = gpu.vram_report(args.role) if hasattr(gpu, 'vram_report') else None
+        if report is not None:      # TC_TERM_VRAM_REPORT=1 (TEST): this validator's card memory once set up
+            print(json.dumps(report), flush=True)
 
     def launch_joint_worker(self):
         self.sink.launch_async(self.joint_stream, 'tc_live_joint_build_rows', threads=128, blocks=256)
@@ -573,13 +588,15 @@ class Live:
 
     def credit_export(self):
         """Whether this term's sink is a TC_CREDIT one (its opening named the credit line, credit_opening): its export
-        then ends with the credit line's CREDIT_WORDS words (service_state.py format v5)."""
-        return 'credit_owner' in self.manifest
+        then ends with the credit line's CREDIT_WORDS words (service_state.py format v5). Never a spot market's (TC_SPOT
+        refuses TC_CREDIT)."""
+        return 'credit_owner' in self.manifest and not self.manifest.get('spot')
 
     def oracle_export(self):
         """Whether this term's sink is a TC_ORACLE_CASH one (its opening named the oracle totals, oracle_opening): its
-        export then ends with the credit line and the oracle's ORACLE_WORDS words (service_state.py format v6)."""
-        return 'oracle_in' in self.manifest
+        export then ends with the credit line and the oracle's ORACLE_WORDS words (service_state.py format v6). Never
+        a spot market's."""
+        return 'oracle_in' in self.manifest and not self.manifest.get('spot')
 
     def authority_words(self, gpu):
         """tc_live_sink_authority's words (export_state's second half), as a ctypes array."""
@@ -821,19 +838,37 @@ class Live:
         stats['certificate_signers'] = masks
         return stats
 
+    def book_words(self, market_cap, orders):
+        """tc_live_sink_book's words at most: a futures market's 4 x (1 + accounts + orders), a TC_SPOT market's
+        spot_state.market_words (13 + 6 x accounts + 4 x orders)."""
+        if self.manifest.get('spot'):
+            import spot_state
+            return spot_state.market_words(market_cap, orders)
+        return 4 * (1 + market_cap + orders)
+
     def export_state(self, gpu, values, market_cap, book_words, last_row, stop=None, ranges=None):
         """Write this validator's state export (service_state.write_export): the book words `values`
         (tc_live_sink_book, already checked against `last_row`'s state root), then the committed authority."""
         from service_state import write_export
         market_words = 4 * (1 + market_cap + values[2])
+        if self.manifest.get('spot'):   # a TC_SPOT sink's export words (spot_state.words; core_b_spot.cuh export_market)
+            import spot_state
+            market_words = spot_state.market_words(market_cap, values[2])
         if market_words > book_words:
             raise RuntimeError('live CBX resting order count exceeds the exported book')
         carried = self.authority_words(gpu)
+        # A TC_WORM_VM market's opened v2 bank, last (worm_vm_host.export_words; none otherwise: Slice 3).
+        from worm_vm_host import export_words as worm_vm_words
+        bank = worm_vm_words(self, gpu)
         from service_state import FORMAT, FORMAT_V5, FORMAT_V6, FORMAT_V7
         export_format = FORMAT_V6 if self.oracle_export() else FORMAT_V5 if self.credit_export() else FORMAT
         if 'marketTransfer' in self.manifest:
             export_format = FORMAT_V7
-        return write_export(self.bodies.store.parent, self.bodies.role, list(values[:market_words]) + list(carried),
+        if self.manifest.get('spot'):
+            from service_state import FORMAT_SPOT
+            export_format = FORMAT_SPOT
+        return write_export(self.bodies.store.parent, self.bodies.role,
+                            list(values[:market_words]) + list(carried) + bank,
                             self.manifest['genesis'], self.manifest.get('market'), market_cap, last_row,
                             stop=stop, ranges=ranges, format=export_format)
 
@@ -941,8 +976,30 @@ class Live:
                 print(json.dumps(dict(term_end_statement=self.bodies.role, next_validators='unreadable: this committee')), flush=True)
             args = (self.end_leaves, self.end_pairs, next_set if len(section)==SET_BYTES else U64(0), U32(add), fields)
             approved = os.environ.get('TC_TERM_TRANSFER_ACTIVATION')
-            if approved:
-                from bridge_validators import activation_proofs, parse_group, board_config, sha
+            if approved and 'marketTransfer' in self.manifest:
+                # An activated (v7) chain's registry upgrade (docs/markets.md):
+                # the approved G' adds markets to the running registry G; the card checks it again
+                # (core_b_transfer_activation.cuh upgrade) and signs nothing on a refusal (ok 0).
+                from bridge_validators import group_upgrade, parse_group, board_config, sha
+                public = self._bridge.bridge_public if self._bridge else getattr(self, 'bridge_public', None)
+                group = Path(approved).read_bytes()
+                running = bytes.fromhex(self.manifest['marketTransfer']['group'])
+                registry, config = parse_group(group), board_config()
+                group_upgrade(running, group)
+                if (public is None or not self.sink.has_function('tc_live_sink_upgrade_transfer') or
+                        sha(running).hex() != config.get('transferGroup') or
+                        sha(group).hex() != config.get('transferUpgrade') or
+                        registry['program'].hex() != config['program'] or registry['mint'].hex() != config['mint'] or
+                        registry['keys'][self.bodies.role] != public):
+                    raise ValueError('registry upgrade differs from validator custody, role or bundle')
+                registry_ptr = gpu.alloc(len(group))
+                try:
+                    gpu.write(registry_ptr, ctypes.c_char_p(group), len(group))
+                    self.sink.run('tc_live_sink_upgrade_transfer', *args, registry_ptr, U64(len(group)))
+                finally:
+                    gpu.free(registry_ptr)
+            elif approved:
+                from bridge_validators import term_activation_proofs, parse_group, board_config, sha
                 public = self._bridge.bridge_public if self._bridge else getattr(self, 'bridge_public', None)
                 if 'marketTransfer' in self.manifest or public is None:
                     raise ValueError('activation requires a base-format predecessor and its validator bridge')
@@ -951,8 +1008,7 @@ class Live:
                 if (sha(group).hex() != config.get('transferGroup') or registry['program'].hex() != config['program'] or
                         registry['mint'].hex() != config['mint'] or registry['keys'][self.bodies.role] != public):
                     raise ValueError('activation registry differs from validator custody or role')
-                proofs = activation_proofs(Path(os.environ['TC_BRIDGE_FACTS']).parent, self.bodies.role,
-                                           bytes.fromhex(config['chainId']))
+                proofs = term_activation_proofs(self.manifest, self.bodies.role)
                 registry_ptr = gpu.alloc(len(group))
                 proof_ptr = gpu.alloc(len(proofs)) if proofs else U64(0)
                 try:
@@ -1039,7 +1095,7 @@ class Live:
                     **{name: raw[72 + 32 * i:104 + 32 * i].hex() for i, name in enumerate(('node', 'state_root'))})
         if last['ordered'] != position:
             raise RuntimeError(f'the last executed range ends at {last["ordered"]}, the sink at {position}')
-        book_words = 4 * (1 + market_cap + market_orders(len(self.manifest['collateral'])))
+        book_words = self.book_words(market_cap, market_orders(len(self.manifest['collateral'])))
         book, root = gpu.alloc(8 * book_words), gpu.alloc(32)
         self.sink.run('tc_live_sink_book', book, root)
         values = (U64 * book_words)()
@@ -1130,6 +1186,10 @@ class Live:
             self.worm.tick()  # yields: only while this validator's own execution stream has nothing queued
         if self.worm_stats is not None:
             self.worm_stats.tick()
+        if self.worm_vm_watch is not None:
+            self.worm_vm_watch.tick()
+        if self.worm_vm_arm is not None:
+            self.worm_vm_arm.tick()
         self.advance_proofs()
         if self.joint_polled and self.joint_stream is not None and not self.joint_start:
             # Only inspect the once-per-session GPU resource notification.
@@ -1245,7 +1305,7 @@ class Live:
             raise RuntimeError(f'the last executed range ends at {rows[-1]["ordered"]}, the term at {target}')
         from commitment_v2_model import market_accounts, market_orders, sha
         market_cap = market_accounts(len(self.manifest['collateral']))
-        book_words = 4 * (1 + market_cap + market_orders(len(self.manifest['collateral'])))
+        book_words = self.book_words(market_cap, market_orders(len(self.manifest['collateral'])))
         book = gpu.alloc(8 * book_words)
         root = gpu.alloc(32)
         self.sink.run('tc_live_sink_book', book, root)
@@ -1310,6 +1370,9 @@ class Live:
             base['live_cbx']['ring'] = dict(slots=ring, count=n, lowest_row=lowest)
         if deferred_arrival:
             market_words = 4 * (1 + market_cap + values[2])
+            if self.manifest.get('spot'):      # a TC_SPOT sink's market words (spot_state.market_words)
+                import spot_state
+                market_words = spot_state.market_words(market_cap, values[2])
             if market_words > book_words:
                 raise RuntimeError('live CBX resting order count exceeds the exported book')
             market = struct.pack(f'<{market_words}Q', *values[:market_words])

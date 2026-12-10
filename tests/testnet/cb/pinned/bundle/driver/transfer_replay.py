@@ -51,7 +51,7 @@ def archive_range(data, genesis, market, begin, parent):
 
 
 class ReplaySink:
-    def __init__(self, gpu, corpus, manifest, role, archives, empty):
+    def __init__(self, gpu, corpus, manifest, role, archives, empty, successor=None):
         from cb_live_term_gpu import economics_bytes, transfer_opening
         self.gpu = self.sink = gpu
         self.info = self.results = gpu.alloc(64)
@@ -74,7 +74,10 @@ class ReplaySink:
                 gpu.run('tc_live_sink_bind_market_state', U32(0), U32(market), gpu.alloc(state_bytes),
                         U64(state_bytes), self.info)
                 self.expect(1)
-        section, group = transfer_opening(manifest)
+        section, group = transfer_opening(manifest, successor)
+        # The successor's registry when this term's end upgraded it (section 2a of
+        # docs/markets.md): the replayed end then hashes the upgraded opening.
+        self.upgrade = successor if successor is not None and successor != group else None
         economics = economics_bytes(manifest, section)
         authority = (corpus/'authority.bin').read_bytes()
         genesis = bytes.fromhex(manifest['genesis'])
@@ -92,6 +95,9 @@ class ReplaySink:
         gpu.run('tc_live_sink_check_opening', self.upload(self.proof), U32(len(self.proof)), leaves, self.pairs, self.info)
         self.expect(0)
         if manifest.get('sessions'):
+            # tc_live_sink_open_sessions adds its counts onto the result words (atomicAdd), and the opening check left
+            # its signers' weight in the second: clear them first, as the live path does (cb_live_term_listener.py).
+            gpu.clear(self.info, 0, 16)
             gpu.run('tc_live_sink_open_sessions', self.info, threads=128, blocks=64)
             if self.words() != [len(manifest['sessions']), 0]:
                 raise ValueError('transfer replay could not restore the opening sessions')
@@ -144,13 +150,19 @@ class ReplaySink:
                 gpu.free(ptr)
 
     def end(self, deprecated):
-        self.gpu.run('tc_live_sink_transfer_replay_end', self.pairs, U32(deprecated), self.info)
+        group = self.upload(self.upgrade) if self.upgrade else U64(0)
+        try:
+            self.gpu.run('tc_live_sink_transfer_replay_end', self.pairs, U32(deprecated), self.info, group,
+                         U64(len(self.upgrade or b'')))
+        finally:
+            if self.upgrade:
+                self.gpu.free(group)
         digest = (c.c_ubyte*32)()
         self.gpu.read(digest, self.info, 32)
         return bytes(digest)
 
 
-def replay_term(image, corpus, manifest, mirrors, role, target, deprecated, journal):
+def replay_term(image, corpus, manifest, mirrors, role, target, deprecated, journal, successor=None):
     genesis, position, anchor, opening = target
     if genesis.hex() != manifest['genesis']:
         raise ValueError('transfer replay archive names another term')
@@ -160,7 +172,7 @@ def replay_term(image, corpus, manifest, mirrors, role, target, deprecated, jour
     for first in (mirrors or ([corpus] if position == 0 else [])):
         gpu = Gpu(image)
         try:
-            sink = ReplaySink(gpu, corpus, manifest, role, (first, *mirrors), not position)
+            sink = ReplaySink(gpu, corpus, manifest, role, (first, *mirrors), not position, successor)
             k, ordered, node = 0, 0, genesis
             with tempfile.TemporaryFile(dir=journal.path.parent) as spool:
                 while ordered < position:
@@ -226,6 +238,7 @@ def restore(live, journal, manifest, proof, role):
     for directory, candidate in archived_terms(dirs, source.hex()):
         terms.setdefault(candidate['genesis'], []).append((directory, candidate))
     wanted = manifest['marketTransfer']
+    successor = bytes.fromhex(wanted['group'])   # the registry of the term after the one replayed next
     seen = set()
     try:
         while (not journal.covers(source, manifest['marketTransfer']) or
@@ -240,13 +253,14 @@ def restore(live, journal, manifest, proof, role):
             for corpus, prior in terms[term]:
                 try:
                     proof = replay_term(live.sink_image, corpus, prior, mirrors, role, target,
-                                        int(manifest.get('deprecated') or 0), journal)
+                                        int(manifest.get('deprecated') or 0), journal, successor)
                     break
                 except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
                     errors.append(str(error))
             else:
                 raise RuntimeError(f'transfer replay pending for {term}: {errors}')
             manifest = prior
+            successor = bytes.fromhex(prior['marketTransfer']['group'])
         if not journal.covers(source, wanted) or journal.needs_positions(source, wanted):
             raise RuntimeError('transfer replay pending: journal does not reach the verified opening')
     finally:

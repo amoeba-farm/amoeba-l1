@@ -23,6 +23,10 @@
 # L1SVC_BRIDGE=devnet:CONFIG or mainnet:CONFIG (bridge/carryover/LIVE-BRIDGE.md) and optionally L1SVC_BRIDGE_SOURCES): the
 # loop first runs service.py --check-profile
 # with the same arguments and does not start if the profile refuses them (event profile-refused in service.log).
+# The AMBA/USDC spot market (docs/markets.md, service_spot.py): an L1SVC_MARKETS entry
+# SYMBOL=ID:DEVICES:CLIENT_PORT:spot runs on its own bundle, L1SVC_SPOT_BUNDLE (else bundle-m<ID>; never L1SVC_BUNDLE, the
+# futures build), and L1SVC_SPOT_CENTRE (SYMBOL=USDC_PER_AMBA) is its first grid's centre (--spot-centre; a new chain only).
+# Its house maker runs beside the service: start_house_maker.sh (L1SVC_SPOT_MAKER_*).
 # L1SVC_RANGE_RING=R runs every term on the range ring (service.py --range-ring R, in place of --spares 512): the
 # card reuses its R range slots and a term runs until an admin rollover, a restart or a failure. It needs bundles
 # built with TC_CB_TERM_RANGE_RING=1 (docs/runtime.md).
@@ -158,7 +162,8 @@ fi
 [[ ${L1SVC_PRODUCTION_ROOTS:-0} == 1 ]] || KEYS="$KEYS --test-recipe-roots"
 RANGES="--spares 512"
 [[ -n ${L1SVC_RANGE_RING:-} && ${L1SVC_RANGE_RING} != 0 ]] && RANGES="--range-ring $L1SVC_RANGE_RING"
-BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARKETS:-} STATE=${L1SVC_STATE:-state3} RANGES=$RANGES \
+[[ -n ${L1SVC_SPOT_CENTRE:-} ]] && PROFILE_FLAGS+=" --spot-centre $L1SVC_SPOT_CENTRE"
+SPOT_BUNDLE=${L1SVC_SPOT_BUNDLE:-} BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARKETS:-} STATE=${L1SVC_STATE:-state3} RANGES=$RANGES \
   EXTRA="$KEYS $MULTIHOST $FAUCET $PROFILE_FLAGS ${L1SVC_EXTRA:-}" CHECK=${L1SVC_PROFILE:+--check-profile} nohup bash -c '
   echo $$ > "$0/loop.pid"
   trap "exit 0" TERM
@@ -170,6 +175,11 @@ BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARKETS:-} STATE=${L1SVC_STATE:-state3}
       RAMX) args+=(--market "RAMX=1:${BUNDLE:-$0/bundle-m1}:0,1,2,3:9311") ;;
       NANDX) args+=(--market "NANDX=2:${BUNDLE:-$0/bundle-m2}:1,2,3,0:9312") ;;
       BATX) args+=(--market "BATX=3:${BUNDLE:-$0/bundle-m3}:2,3,0,1:9313") ;;
+      # Any other market as SYMBOL=ID:DEVICES:CLIENT_PORT, e.g. the 2027-Q1 contract RAMX-27Q1=3:0,1,2,3:9314
+      # (docs/markets.md); its bundle is L1SVC_BUNDLE, else bundle-m<ID>.
+      # A spot market (SYMBOL=ID:DEVICES:CLIENT_PORT:spot): its own bundle, SPOT_BUNDLE (L1SVC_SPOT_BUNDLE).
+      *=*:*:*:spot) id=${m#*=}; id=${id%%:*}; args+=(--market "${m%%=*}=$id:${SPOT_BUNDLE:-$0/bundle-m$id}:${m#*=$id:}") ;;
+      *=*:*:*) id=${m#*=}; id=${id%%:*}; args+=(--market "${m%%=*}=$id:${BUNDLE:-$0/bundle-m$id}:${m#*=$id:}") ;;
     esac
   done
   # exec: run & leaves service.pid the service itself (start.sh stop kills it); the check runs in a subshell.

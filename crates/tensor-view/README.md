@@ -19,6 +19,12 @@ tensor-view serve --mirror MIRROR_DIR --listen 127.0.0.1:4710 \
 tensor-view check SAMPLE_DIR --market 1=RAMX   # one pass, printed summary
 ```
 
+`--worm-vm-open ID=SPEC` (repeatable, optional) marks market `ID` as a Worm
+VM v2 market and gives its opening: `TC_TERM_WORM_VM_OPEN`'s form
+(`funds;allocations;units;margin_bps[;params[;mark]]`) and then this reader's
+own seventh field, `rows` (`account=collateral atoms,...`), the funded
+market's opening collateral. Neither is in `genesis.json` yet.
+
 ## Inputs
 
 `--mirror` is either a directory of genesis directories (each with
@@ -50,6 +56,19 @@ the mirror at start. Nothing in the mirror is written, renamed or deleted.
    and says why. Fills and outcomes are not stored by the chain (only their
    hashes), so this replay is how the trade list and book are shown. It is
    for display and cross-checking only.
+   A market opened with `--worm-vm-open` replays as a funded Core B market
+   (`co_admits`, collateral fills) with Worm VM v2's kinds 19-22
+   (`worm.rs`): uploads, REGISTER, CONTROL, and the leader's TICK rows go
+   through the reference crate's own transitions (`tensor_worm_vm::coreb`:
+   staging, registry, `apply_tick`), and their effects are written back to
+   the book as the sink's market view writes them. A TICK at P places its
+   orders inside its own event, the j-th at P + j (since 9 December; kind 23,
+   the slot rows before that, is MALFORMED). There a row that is not applied
+   takes no position, as on the chain (counted, `rowsNotApplied`); the node
+   must still end at its position. Each position's format B event leaf is
+   kept as the history (a TICK's binds the manifest head after the whole
+   tick, each placement's `coreb::leaf::placement_leaf`), which a TICK takes
+   as its block hash.
 5. **Tentative**: stored nodes that extend the committed node along a single
    path are replayed on a copy and shown with `final: false`.
 6. **Cross-check** (`report.rs`): for every `runtime-start`, `-progress` and
@@ -76,6 +95,11 @@ verified (the same list `/v1/l1/status` gives as `notVerified`):
 - A CATCH_UP_COMMIT's covered node is approximated, without signatures.
 - Tentative events are shown only along one unambiguous path of stored nodes
   extending the committed node; they may never be committed.
+- Worm VM v2 markets: this journal reader is format A (node ids, history),
+  and a VM-on market is format B, so such a market is replayed from rows, not
+  yet from its journals. CASH, bridge deposits (12), imports (7, the mark
+  among them) and placements (8) are not decoded; Core B's root and session
+  counts are build parameters, taken here as one per account slot.
 
 Times are when this VM received the archive file carrying a node
 (`arrivals.tsv`, else the file's mtime); the chain has no timestamps.
@@ -122,5 +146,6 @@ Times are when this VM received the archive file carrying a node
 | `GET /v1/wallets/:owner/usdc` | a zero balance |
 | `GET /v1/oracle/public-snapshot` | 503 `ORACLE_SNAPSHOT_PREPARING` |
 | `GET /v1/stream?market=` | SSE `book` on connect and on change, `trade` per new fill, keep-alive every 15 s; `?owner=` alone: keep-alive only |
+| `GET /v1/markets/:m/worms[?limit=]` | a Worm VM v2 market's bank at its committed position: active count, manifest head and length, subroot (zero when none is active, as the validators' `worm vm watch` lines), worms (owner, sub-account, stake, status active/paused/stopped), owners' funds; its ticks newest first with the manifest head and subroot after each; `vm: false` on any other market |
 | `GET /v1/l1/status` | per market: committed/tentative positions, each validator's reported committed/executed/view/state and its journal as read, the observer, the cross-check counters, replay issues; mirror progress and age; what is and is not verified; earlier geneses |
 | everything else, and every POST | 404 |

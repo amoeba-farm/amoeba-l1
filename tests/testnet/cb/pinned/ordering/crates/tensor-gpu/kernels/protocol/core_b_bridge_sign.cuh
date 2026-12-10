@@ -4,7 +4,9 @@
 //
 // - its term hot key (keys[who], derived on the card at identity): signs a deposit observation the sink checked,
 //   under the receipts purpose (hot_key.cuh hot_permits admits "amoeba/bridge/deposit/v1", 80 bytes); the chain
-//   checks it against the genesis hot keys (bridge_chain.cuh);
+//   checks it against the genesis hot keys (bridge_chain.cuh); with the worm VM also an AMBA observation
+//   ("amoeba/bridge/deposit-amba/v1", 80 bytes, purpose HOT_DEPOSIT_AMBA: a kind-23 WORM_FUND's figure, or on a spot
+//   market its base side's deposit) and a spot market's AMBA opening deposit ("amoeba/bridge/open-amba/v1", 112 bytes);
 // - its bridge key: an Ed25519 key derived here, the same in every term and every market chain (Solana's attester
 //   set names it once); the host never computes it. From the validator's key holder's bridge secret (production,
 //   pinned/bundle/driver/validator_keys.py: 32 bytes of getrandom() that live as long as the holder, not the
@@ -89,6 +91,17 @@ __device__ inline bool permitted(uint32_t purpose, const uint8_t* m, uint32_t le
     return ((length == 80 && same(m, domain, 32)) || (length == 112 && same(m, opening, 32))) &&
            same(m + 32, auth::signing_chain(members.genesis), 32) && rd32(m + 64) == MARKET;
   }
+#if TC_WORM_VM
+  if (purpose == bb::HOT_DEPOSIT_AMBA) {
+    // A bridged-AMBA observation (80 bytes, bridge_chain.cuh deposit_amba_message: worm stake,
+    // docs/worm.md), the hot key's third domain (hot_key.cuh hot_permits); or a spot market's
+    // AMBA opening deposit (112 bytes, open_amba_message: the key hash after the figure; amba-spot design 11.2).
+    const uint8_t domain[32] = "amoeba/bridge/deposit-amba/v1", opening[32] = "amoeba/bridge/open-amba/v1";
+    return ((length == 80 && same(m, domain, 32)) || (length == 112 && same(m, opening, 32))) &&
+           hot_permits(HOT_RECEIPTS, m, length) && same(m + 32, auth::signing_chain(members.genesis), 32) &&
+           rd32(m + 64) == MARKET;
+  }
+#endif
   if (purpose == bb::BRIDGE_FACT) {
     const uint8_t domain[32] = "amoeba/bridge/withdraw-fact/v1";
     return length == bb::FACT_BYTES && same(m, domain, 32) && same(m + 32, auth::signing_chain(members.genesis), 32) &&
@@ -207,6 +220,9 @@ extern "C" __global__ void tc_term_bridge_turn() {
     if (purpose==bb::HOT_TRANSFER_IN) key=&keys[live.who];
     if (purpose==bb::BRIDGE_TRANSFER_FACT && have_bridge_key) key=&bridge_key;
 #endif
+#if TC_WORM_VM
+    if (purpose == bb::HOT_DEPOSIT_AMBA) key = &keys[live.who];   // an AMBA observation: the hot key, as a deposit's
+#endif
     if (!key || !permitted(purpose, verdict_message, length)) {
       *reinterpret_cast<volatile uint32_t*>(&verdicts->slots[s].armed)=0;
       j.status = key ? bb::BAD_MESSAGE : bb::NO_KEY; ++counts[2];
@@ -219,7 +235,11 @@ extern "C" __global__ void tc_term_bridge_turn() {
     j.message_length = length; j.purpose = purpose;
     for (uint32_t i = 0; i < 32; ++i) j.signer_key[i] = key->public_key[i];
     j.signer = live.who; j.status = bb::OK;
+#if TC_WORM_VM
+    ++counts[purpose == bb::HOT_DEPOSIT || purpose == bb::HOT_DEPOSIT_AMBA ? 0 : purpose == bb::BRIDGE_RELEASE ? 1 : 3];
+#else
     ++counts[purpose == bb::HOT_DEPOSIT ? 0 : purpose == bb::BRIDGE_RELEASE ? 1 : 3];
+#endif
     bb::publish_state(j, bb::SIGNED);
   }
   ++board->sign_turns;

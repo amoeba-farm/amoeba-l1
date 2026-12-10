@@ -264,6 +264,18 @@ TC_FN bool walk_slots_barrier(const auth::Request& r,const auth::State<R,S,H>& s
     const auto refused=auth::deposit_refusal(s,genesis,r.bytes,r.length,scratch);
     return refused==auth::APPLIED||refused==auth::CORRUPT_STATE;
   }
+#if TC_SPOT
+  if(kind==23u) {  // a spot market's observed AMBA (bridge_chain.cuh): as kind 12
+    const auto refused=auth::deposit_refusal(s,genesis,r.bytes,r.length,scratch);
+    return refused==auth::APPLIED||refused==auth::CORRUPT_STATE;
+  }
+#endif
+#if TC_WORM_VM
+  if(kind==23u) {  // WORM_FUND (worm/worm_vm_fund.cuh): as kind 12
+    const auto refused=auth::fund_refusal(s,genesis,r.bytes,r.length,scratch);
+    return refused==auth::APPLIED||refused==auth::CORRUPT_STATE;
+  }
+#endif
 #else
   (void)s;(void)genesis;(void)scratch;
   if(kind==12u)return true;

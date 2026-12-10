@@ -4,7 +4,10 @@
 
 extern "C" __global__ void tc_live_sink_set_market(uint32_t market_id, uint64_t* out) {
   if (blockIdx.x || threadIdx.x) return;
-  if (!local.queue && !local.rows) MARKET = market_id;
+  if (!local.queue && !local.rows) {
+    invalidate_checked_book();
+    MARKET = market_id;
+  }
   if (out) out[0] = MARKET;
 }
 
@@ -26,6 +29,7 @@ extern "C" __global__ void tc_live_sink_bind_market_state(uint32_t slot, uint32_
   out[0] = 0;
   if (slot >= MAX_MARKETS || !state_ptr || bytes != sizeof(XT::State) ||
       (reinterpret_cast<uint64_t>(state_ptr) & 15) || market_slots[slot].committed_state || market_slots[slot].paged || storage_used(state_ptr,bytes)) return;
+  invalidate_checked_book();
   auto* st = static_cast<XT::State*>(state_ptr);
   market_slots[slot].committed_state = st;
   market_slots[slot].market_id = market_id;
@@ -51,6 +55,12 @@ extern "C" __global__ void tc_live_sink_init_market(uint32_t slot, uint32_t mark
   // The funded service loads each market into its own module through tc_live_sink_init/check_opening.
   return;
 #endif
+#if TC_SPOT
+  // A spot build loads its one market through tc_live_sink_init/check_opening (spot economics); this fixture's
+  // additional markets are futures markets' collateral rows.
+  (void)slot; (void)market_id; (void)expected; (void)economics;
+  return;
+#else
   if (!local.queue || slot >= MAX_MARKETS || !validator.genesis_ptr || !expected || !economics) return;
   auto& ms = market_slots[slot];
   if (ms.market_id!=market_id || (!ms.committed_state && !ms.paged) || ms.active) return;
@@ -63,6 +73,7 @@ extern "C" __global__ void tc_live_sink_init_market(uint32_t slot, uint32_t mark
   }
   auto& gen = *validator.genesis_ptr;
   if (ms.paged && !page_market(slot,cmp::Single{},true)) return;
+  invalidate_checked_book();
   auth::init(*ms.committed_state, gen, market_id);
   for (uint32_t i=0;i<runtime::ROOTS;++i) ms.committed_state->market.accounts[i].collateral=economics[3+i];
   ms.committed_state->market.total_collateral=total;
@@ -82,6 +93,7 @@ extern "C" __global__ void tc_live_sink_init_market(uint32_t slot, uint32_t mark
   for (auto& byte : ms.chain_id) byte = 0;
   if(ms.paged) { activate_market(slot); reset_market_scratch(); }
   out[0] = 0;
+#endif
 }
 
 // Export is a snapshot. A null destination queries its exact size. A cold

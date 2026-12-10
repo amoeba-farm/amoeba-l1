@@ -183,16 +183,18 @@ def check_withdraw_request(request, account, amount, destination):
         raise Refused('the withdraw request commits to another destination')
 
 
-def check_cash_request(request, account, market, op, amount, destination=None):
+def check_cash_request(request, account, market, op, amount, destination=None, asset=0):
     """Refused unless `request` (an account's own signed request, not yet sent) is a CASH `op` of `account` in
     `market` for `amount`, committing to `destination` (a withdraw to Solana) or to none (a deposit, a move back to
-    cash)."""
+    cash). `asset`: its side (a spot market's: 0 USDC, 1 AMBA; a futures market's 0)."""
     if len(request) < HEADER_BYTES + 64:
         raise Refused('the cash request is too short')
     kind, in_market, who = (int.from_bytes(request[64 + 4 * i:68 + 4 * i], 'little') for i in range(3))
     body = request[HEADER_BYTES:HEADER_BYTES + 64]
     if kind != CASH_KIND or body[1] != op or who != account or in_market != market:
         raise Refused("the request is not this account's cash request for this market")
+    if body[2] != asset:
+        raise Refused('the cash request names another asset')
     if int.from_bytes(body[40:48], 'little') != amount:
         raise Refused('the cash request names another amount')
     if body[48:64] != (bytes(16) if destination is None else destination_commitment(key32(destination))):
@@ -215,10 +217,51 @@ class Refused(Exception):
     pass
 
 
+class StateFileError(RuntimeError):
+    """A state file the service keeps is there but not whole JSON."""
+
+
+def load_state(path, default):
+    """A state file the service keeps across restarts: its JSON, or `default` when it was never written. Its writers
+    sync it (save_json), but a file left empty or torn by a power loss before that, or by a disk fault, stops the
+    start with its name: starting empty would forget what it holds (the owed releases live only in
+    bridge-validators.json)."""
+    path = Path(path)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return default
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        raise StateFileError(
+            f'{path} is {len(text.encode())} bytes and not whole JSON ({error}); the service will not start without '
+            f'it. Put it back from the newest off-box copy (service/backup.sh) or rebuild it by hand, then start '
+            f'again; never delete it to start empty') from None
+
+
+def save_json(path, value, indent=None, newline=False):
+    """`value` as JSON into `path` with service_state.durable_write: synced and renamed whole into place."""
+    import service_state as SS
+    SS.durable_write(path, (json.dumps(value, indent=indent) + ('\n' if newline else '')).encode())
+
+
 # Back-off between tries of a release Solana refused or that failed (review of 1 December, finding 1: a refused record
 # was sent again on every pass, about 6 RPC calls a second, for ever). Not a limit on what is paid: the record waits 4 s,
 # doubling up to 10 minutes, between tries, and a restart of the gateway tries every record again at once.
 RELEASE_RETRY_S, RELEASE_RETRY_MAX_S = 4.0, 600.0
+
+
+NO_TOKEN_ACCOUNT = ('the destination has no token account for the mint: open it in the wallet (receive any of the '
+                    'token there, or keep its account open) and the withdrawal goes')
+
+
+def token_account_missing(source, asset, destination):
+    """True when the source can tell the destination token account does not exist. The bridge never pays to make one
+    (12-08: the payer made a wallet's USDC account at each release, the wallet closed it after and kept the rent, and
+    the payer ran out of SOL, stopping every release): a withdrawal waits until the wallet opens its account."""
+    ready = getattr(source, 'token_account_ready', None)
+    return ready is not None and not ready(asset, destination)
 
 
 class Retry:
@@ -262,8 +305,15 @@ def payable(destination):
 class FakeSolana:
     """TEST ONLY: `amoeba_bridge` on a Solana chain, as a JSON file (one writer at a time, flock). The release
     checks are the program's: attester weight at the threshold under the current set version, each attester
-    once, `outbound_after - amount == released`, amount > 0 and within the vault."""
+    once, `outbound_after - amount == released`, amount > 0 and within the vault.
+
+    The token's transfer fee (enable_transfer_fees: the file's `transferFeeBps`; mainnet AMBA is Token-2022 with 25 bps,
+    TRANSFER_FEE_BPS): a deposit of `amount` credits what arrived in the vault, amount - fee (the program's Deposit
+    credits vault_after - vault_before), and a release pays `amount` out of the vault, the destination getting amount -
+    fee. Off unless enabled (the gateway's own cash list, Bridge, keeps its fee-free tests); the validators' bridge
+    (ValidatorBridge) enables it. USDC has none."""
     poll_s = POLL_S
+    TRANSFER_FEE_BPS = {'AMBA': 25}
 
 
     def __init__(self, path, attesters=None, threshold=1):
@@ -310,6 +360,18 @@ class FakeSolana:
         with self.locked() as s:
             return self.apply_deposit(s, asset, wallet, who, amount)
 
+    def enable_transfer_fees(self):
+        """The tokens' transfer fees from here on (TRANSFER_FEE_BPS; kept in the file, so every reader of it agrees)."""
+        with self.locked() as s:
+            if 'transferFeeBps' not in s:
+                s['transferFeeBps'] = dict(self.TRANSFER_FEE_BPS)
+
+    @staticmethod
+    def transfer_fee(s, asset, amount):
+        """Token-2022's fee on a transfer of `amount` (ceil(amount * bps / 10,000)); 0 with fees off or for USDC."""
+        bps = (s.get('transferFeeBps') or {}).get(asset, 0)
+        return (amount * bps + 9_999) // 10_000
+
     @staticmethod
     def apply_deposit(s, asset, wallet, who, amount):
         if amount <= 0:
@@ -318,11 +380,13 @@ class FakeSolana:
         if w.get(wallet, 0) < amount:
             raise Refused('the wallet holds less than the amount')
         w[wallet] -= amount
+        # What arrived in the vault (the program credits vault_after - vault_before): the transfer fee is never credited.
+        arrived = amount - FakeSolana.transfer_fee(s, asset, amount)
         m = s['mints'][asset]
-        m['vault'] += amount
-        m['deposited_total'] += amount
+        m['vault'] += arrived
+        m['deposited_total'] += arrived
         ledger = s['ledgers'][asset].setdefault(who.hex(), dict(deposited=0, released=0))
-        ledger['deposited'] += amount
+        ledger['deposited'] += arrived
         return ledger['deposited']
 
     def ledgers(self, asset, recipients=None):
@@ -457,10 +521,12 @@ class FakeSolana:
             m['vault'] -= amount
             m['released_total'] += amount
             ledger['released'] = outbound_after
+            # The vault pays `amount`; the destination gets it less the token's transfer fee (enable_transfer_fees).
+            fee = self.transfer_fee(s, asset, amount)
             w = s['wallets'][asset]
-            w[destination] = w.get(destination, 0) + amount
+            w[destination] = w.get(destination, 0) + amount - fee
             s['releases'].append(dict(asset=asset, recipient=who.hex(), outbound_after=outbound_after, amount=amount,
-                                      destination=destination))
+                                      destination=destination, **({'fee': fee} if fee else {})))
 
     # -- a site wallet's token account (as DevnetSolana: derived, made by the payer only for a committed withdrawal) --
     RENT = 2_039_280                  # a token account's rent-exempt lamports (what the payer spends making one)
@@ -474,8 +540,29 @@ class FakeSolana:
             s.setdefault('derived_accounts', {}).setdefault(asset, {}).setdefault(b58encode(raw), False)
         return raw
 
+    def token_account_ready(self, asset, destination):
+        """False only for a wallet's derived token account that was never made (as the cluster: no such account)."""
+        with self.locked() as s:
+            derived = s.get('derived_accounts', {}).get(asset, {})
+            return derived.get(destination, True)
+
+    def open_wallet_account(self, asset, wallet):
+        """TEST: the wallet opens its own token account (it pays the rent, not the bridge's payer)."""
+        name = b58encode(self.wallet_account(asset, wallet))
+        with self.locked() as s:
+            s['derived_accounts'][asset][name] = True
+        return name
+
+    def close_wallet_account(self, asset, wallet):
+        """TEST: the wallet closes its token account (it takes the rent back)."""
+        name = b58encode(self.wallet_account(asset, wallet))
+        with self.locked() as s:
+            s['derived_accounts'][asset][name] = False
+        return name
+
     def ensure_wallet_account(self, asset, wallet):
-        """Make the wallet's token account if it has none (the payer pays its rent: counted in `payer_rent`)."""
+        """TEST tools only (never a release): make the wallet's token account if it has none (the payer pays its rent:
+        counted in `payer_rent`)."""
         name = b58encode(self.wallet_account(asset, wallet))
         with self.locked() as s:
             derived = s['derived_accounts'][asset]
@@ -561,7 +648,7 @@ class Bridge:
     def __init__(self, hub, source, key_cache):
         self.hub, self.source, self.key_cache = hub, source, Path(key_cache)
         self.path = hub.root / 'bridge.json'
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(accounts={})
+        self.state = load_state(self.path, dict(accounts={}))
         signer = getattr(source, 'attester', None)      # a real cluster's attester key file, else the recipe
         self.key, self.public = (signer.private, signer.public) if signer else attester_key()
         # Every attester key the gateway holds (a cluster config's `attesterKeys`: e.g. the carryover program's devnet
@@ -575,9 +662,7 @@ class Bridge:
 
     # -- state --
     def save(self):
-        draft = self.path.with_suffix('.tmp')
-        draft.write_text(json.dumps(self.state, indent=1))
-        draft.replace(self.path)
+        save_json(self.path, self.state, indent=1)
 
     def entry(self, account, asset):
         a = self.state['accounts'].setdefault(str(account), {})
@@ -843,12 +928,8 @@ class Bridge:
                 who = self.recipient_of(account)
                 released = self.source.released(asset, who)
                 if released < w['after']:
-                    if w.get('wallet') and not w.get('accountReady') and hasattr(self.source, 'ensure_wallet_account'):
-                        # The wallet's token account, made now: the withdrawal is committed, checked and recorded.
-                        self.source.ensure_wallet_account(asset, w['wallet'])
-                        with self.hub.lock:
-                            w['accountReady'] = True
-                            self.save()
+                    if token_account_missing(self.source, asset, w['destination']):
+                        raise Refused(NO_TOKEN_ACCOUNT)       # waits (back-off) until the wallet opens it
                     self.source.release(asset, who, w['after'], w['amount'], w['destination'],
                                         self.sign(asset, who, w, account))
                 # else: paid already (a resubmission after a restart)
@@ -1023,6 +1104,23 @@ class Bridge:
         return out
 
 
+# Worm stake from bridged AMBA (ValidatorBridge on a VM-on market; docs/worm.md): an applied v2
+# CONTROL's reply row (worm_vm_auth.cuh: control 0, CONTROL_STATUS, filled = its kind 21) and the admissions of a
+# relayed WORM_FUND (kind 23) that say the bank holds its total (applied, or ALREADY_EXECUTED).
+WORM_CONTROL_KIND, CONTROL_STATUS, FUND_HELD = 21, 2, (0, 14)
+
+
+def funds_out_applied(reply):
+    """Whether a FUNDS_OUT's reply (a paired root's: its last piece's) says the CHAIN applied it: admitted (APPLIED, or
+    an exact retry answered from the ring with its position) and its row an applied v2 CONTROL (control 0, its
+    leaf's status CONTROL_STATUS and kind 21, code 0): the bank's sent is then its `after`."""
+    if not reply or reply.get('admission') not in (0, RETRY_ADMISSION) or not reply.get('position'):
+        return False
+    row = reply.get('chain') or {}
+    return (row.get('kind') == WORM_CONTROL_KIND and row.get('status') == CONTROL_STATUS and not row.get('control')
+            and row.get('filled') == WORM_CONTROL_KIND and not row.get('rested'))
+
+
 class ValidatorBridge:
     """The production bridge (docs/bridge.md; pinned/bundle/driver/bridge_validators.py):
     the validators observe Solana and sign releases; this gateway only relays and reads. It holds no cash list
@@ -1036,14 +1134,20 @@ class ValidatorBridge:
       (`release-*.json`); their release signatures (bridge keys) are checked against Solana's attester set and
       sent to Solana in one Ed25519 instruction once their weight reaches the threshold.
     It cannot forge either: a deposit needs 3 hot-key signatures over the validators' own reads, and a release 3
-    bridge-key signatures over the validators' own committed state."""
+    bridge-key signatures over the validators' own committed state.
+
+    Worm stake from bridged AMBA (a VM-on market whose validators' config names the AMBA mint;
+    docs/worm.md): the validators' signed AMBA observations (`signed-amba-obs-*.json`) are
+    joined into a WORM_FUND (kind 23, relay_funds) as USDC ones into kind 12, and an owner's FUNDS_OUT (withdraw_amba) is
+    released from the AMBA vault as a USDC withdraw is (`amba-release-*.json`, kept in the state's `amba`). The AMBA
+    counters are the bank's (amba_counters)."""
     mode = 'validators'
     FINAL_REFUSALS = ('not-a-withdraw', 'not-committed', 'wrong-destination', 'bad-fact', 'bad-job', 'faucet-build')
 
     def __init__(self, hub, source, key_cache, asset=MARKET_ASSET):
         self.hub, self.source, self.key_cache, self.asset = hub, source, Path(key_cache), asset
         self.path = hub.root / 'bridge-validators.json'
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(accounts={}, withdrawals=[])
+        self.state = load_state(self.path, dict(accounts={}, withdrawals=[]))
         self.public = b''
         self.recipients = {}           # market symbol -> {recipient: account}
         self.shared = None
@@ -1054,8 +1158,7 @@ class ValidatorBridge:
         # Bridge attester continuity (docs/keys-and-identity.md): every bridge key a validator's cards
         # reported, kept across restarts; the recipe validators' keys are added by service.py (known_keys).
         self.keys_path = hub.root / 'validator-bridge-keys.json'
-        self.known = {int(v): set(bytes.fromhex(k) for k in keys) for v, keys in
-                      (json.loads(self.keys_path.read_text()) if self.keys_path.exists() else {}).items()}
+        self.known = {int(v): set(bytes.fromhex(k) for k in keys) for v, keys in load_state(self.keys_path, {}).items()}
         self.attester_check = dict(status='unchecked')
         self.checked = (None, 0.0)     # (the cards' keys, when Solana's set was last read)
         self.retry = Retry()           # owed releases' back-off (finding 1)
@@ -1065,20 +1168,66 @@ class ValidatorBridge:
         # backing(): each account's Solana ledger as last read, with the chain counters it was checked against:
         # (symbol, account) -> ((received, sent), (deposited, released)); and where the rotating re-read is.
         self.ledger_cache, self.sweep_at = {}, {}
+        # Worm stake from bridged AMBA: the state's `amba` (amba_state, made at its first write) keeps the AMBA
+        # withdrawals (FUNDS_OUT releases) and, per chain id, the highest WORM_FUND total the chain answered as held
+        # (applied or ALREADY_EXECUTED): a floor under the bank's received (amba_counters) while the replay's bank
+        # lags, so one total is not relayed again and again.
+        if hasattr(source, 'enable_transfer_fees'):
+            source.enable_transfer_fees()   # TEST (FakeSolana): AMBA's transfer fee, as the mainnet token's
 
     # -- state --
     def save(self):
-        draft = self.path.with_suffix('.tmp')
-        draft.write_text(json.dumps(self.state, indent=1))
-        draft.replace(self.path)
+        save_json(self.path, self.state, indent=1)
+
+    def amba_state(self):
+        return self.state.setdefault('amba', dict(withdrawals=[], held={}))
+
+    def amba_withdrawals(self):
+        """The AMBA withdrawals (read: a gateway that never had one keeps its state file as it was)."""
+        return self.state.get('amba', {}).get('withdrawals', [])
+
+    def withdrawals_of(self, w):
+        """The list a withdrawal record is kept in: the worm stake's AMBA ones apart (FUNDS_OUT: their own job files);
+        a spot market's AMBA withdraw (a CASH withdraw, `cash`) with the USDC ones."""
+        return self.amba_withdrawals() if w.get('asset') == 'AMBA' and not w.get('cash') else self.state['withdrawals']
+
+    def amba_on(self, chain):
+        """Whether `chain` is a VM-on market (a v2 opening, or a bank its term carries) or a spot market (its base side,
+        service_spot.py) and this bridge's source has an AMBA mint: its validators then observe and release AMBA
+        (service_terms.bridge_config `ambaMint`)."""
+        term = chain.term
+        if not (getattr(chain, 'worm_vm_spec', None) or getattr(chain, 'spot', False) or
+                (term is not None and term.manifest.get('worm_vm'))):
+            return False
+        try:
+            return bool(self.source.mint('AMBA'))
+        except (KeyError, ValueError, AttributeError):
+            return False
+
+    def amba_counters(self, chain, account):
+        """(received, sent) of the account's bridged AMBA in the market's v2 bank (amba[owner]), as the replies show it
+        (service_link.ChainLink.amba_counters); received no less than a WORM_FUND total the chain answered as held on
+        this chain. Hub lock held."""
+        received, sent = chain.amba_counters(account) if hasattr(chain, 'amba_counters') else (0, 0)
+        if chain.term is not None:
+            held = self.state.get('amba', {}).get('held', {}).get(chain.term.chain.hex(), {}).get(str(account), 0)
+            received = max(received, held)
+        return received, sent
 
     def touch(self, account):
         self.state['accounts'].setdefault(str(account), {})
 
     def chain_id(self, chain):
-        """The market chain's id: its term 1 genesis id (docs/runtime.md)."""
+        """The market chain's id (docs/runtime.md): its term 1 genesis id, or the id a re-anchor gave it. The running
+        term's; before one runs, the newest term's (term 1's would name the chain from before a re-anchor)."""
         if chain.term is not None:
             return chain.term.chain
+        for directory in sorted((chain.root / 'terms').glob('[0-9]*'), reverse=True):
+            try:
+                manifest = json.loads((directory / 'genesis' / 'manifest.json').read_text())
+            except (OSError, ValueError):
+                continue
+            return bytes.fromhex(manifest.get('chain_id') or manifest['genesis'])
         return bytes.fromhex(json.loads((chain.root / 'terms' / '00001' / 'genesis' / 'manifest.json').read_text())['genesis'])
 
     def root_public(self, account, chain=None):
@@ -1219,13 +1368,65 @@ class ValidatorBridge:
                              signers=[v for _, v, _ in chosen], admission=reply and reply['admission'],
                              credited=reply and (reply.get('outcome') or {}).get('notional'))
                 self.hub.bump()
+            self.relay_funds(c, term)
+
+    def relay_funds(self, c, term):
+        """Worm stake from bridged AMBA (docs/worm.md): every validator's signed AMBA
+        observation (`signed-amba-obs-*.json`, the figure deposited - staked of the account's AMBA ledger) joined into
+        one WORM_FUND (kind 23) once 3 validators observed a figure above the bank's amba[account].received; its total
+        the least of the three (each signer's own figure rides beside its signature). The chain checks the quorum and
+        credits total - received to the owner's worm-stake funds (worm/worm_vm_fund.cuh)."""
+        import bridge_validators as BV
+        spot = getattr(c, 'spot', False)
+        best = {}               # (account, key hash) -> signer -> (figure, signature)
+        for v, _, s in self.signed_files(term, 'amba-obs-'):
+            if 'signature' not in s or s.get('kind') != 'observe-amba':
+                continue
+            message = bytes.fromhex(s['message'])
+            # A spot market's AMBA opening deposit (a keyless slot's key waiting there): the 112-byte open-amba form.
+            opening = spot and len(message) == 112 and message[:32] == BV.OPEN_AMBA_DOMAIN
+            if not (opening or (len(message) == 80 and message[:32] == BV.DEPOSIT_AMBA_DOMAIN)) or \
+                    message[32:64] != term.chain:
+                continue
+            mine = best.setdefault((s['account'], message[80:112] if opening else None), {})
+            if s['signer'] == v and s['total'] > mine.get(v, (0, b''))[0]:
+                mine[v] = (s['total'], bytes.fromhex(s['signature']))
+        for (account, named), signers in best.items():
+            with self.hub.lock:
+                received = self.amba_counters(c, account)[0]
+            fresh = sorted(((o, v, sig) for v, (o, sig) in signers.items() if o > received), reverse=True)
+            if len(fresh) < BV.QUORUM:
+                continue
+            chosen = fresh[:BV.QUORUM]
+            total = min(o for o, _, _ in chosen)
+            inflight = self.submitted.get(('AMBA', c.symbol, account))
+            if inflight and inflight[0] >= total and time.time() - inflight[1] < 10:
+                continue
+            request = BV.fund_request(term.chain, c.market_id, account, total, [(v, o, sig) for o, v, sig in chosen],
+                                      named)
+            self.submitted[('AMBA', c.symbol, account)] = (total, time.time())
+            with self.hub.lock:
+                self.touch(account)
+                self.save()
+            pend = c._submit(account, request, 'bridge-in-amba')
+            reply = pend.reply or {}
+            admission, control = reply.get('admission'), (reply.get('chain') or {}).get('control')
+            if admission in FUND_HELD:
+                with self.hub.lock:
+                    held = self.amba_state()['held'].setdefault(term.chain.hex(), {})
+                    held[str(account)] = max(held.get(str(account), 0), total)
+                    self.save()
+            self.hub.log('bridge-fund', market=c.symbol, account=account, total=total,
+                         signers=[v for _, v, _ in chosen], admission=admission, position=reply.get('position'),
+                         **({'control': control} if control else {}))
+            self.hub.bump()
 
     # -- out --
-    def withdraw_market(self, account, chain, amount, destination, request=None, wallet=None):
+    def withdraw_market(self, account, chain, amount, destination, request=None, wallet=None, asset='USDC'):
         """The account's root-signed withdraw out of the market, then the validators' release. `request`: the
         account's own signed withdraw, sent as it is (it must commit to `destination`); without one (dev, legacy
         signing) the gateway signs it with the TEST root key. `wallet`: the owner of `destination` when that is the
-        wallet's derived token account (made when the release goes, never before the withdraw committed).
+        wallet's derived token account (it must exist: the bridge never pays to make one).
 
         Whether the market released the amount is the CHAIN's committed outcome (the certified, proven reply row),
         never the gateway's replay of it: a replay that refused the row (a mismatch, counted and alerted) answered
@@ -1235,13 +1436,16 @@ class ValidatorBridge:
             raise Refused('amount is zero')
         address(destination)
         signed = request
+        side = 1 if asset == 'AMBA' else 0          # a spot market's asset (service_spot.py); a futures market's USDC
+        if side and not getattr(chain, 'spot', False):
+            raise Refused('AMBA leaves a spot market (or a VM-on bank by FUNDS_OUT)')
         with self.hub.lock:
             if not (chain.term and chain.term.open):
                 return None, None
             if signed is not None:
-                check_cash_request(signed, account, chain.market_id, OP_WITHDRAW, amount, destination)
+                check_cash_request(signed, account, chain.market_id, OP_WITHDRAW, amount, destination, side)
             else:
-                request = chain.cash(account, 'withdraw', amount, key32(destination))
+                request = chain.cash(account, 'withdraw', amount, key32(destination), side)
         if self.shared:
             self.shared.remember_withdrawal(self.chain_id(chain),request,destination,wallet)
             position = self.shared.withdrawal_position(self.chain_id(chain),request)
@@ -1256,6 +1460,67 @@ class ValidatorBridge:
         if not chain_released(pend.reply):
             return pend, None
         return pend, self.release_request(chain, pend.reply['position'], request, destination, wallet=wallet)
+
+    def withdraw_amba(self, account, chain, request, destination, wallet=None, pieces=None):
+        """Worm stake back to Solana (docs/worm.md): the owner's own signed FUNDS_OUT (a kind-21
+        CONTROL, op 7, root: amount, after = its AMBA sent once it applies, destination), sent as it is (a paired root's
+        12 SLH_PART pieces after it: the last one's reply is the request's); once the CHAIN applied it
+        (funds_out_applied: the committed row, never the replay's), recorded and released from the AMBA vault as a USDC
+        withdraw is from the collateral's: the validators sign the release from the applied row (bridge_validators
+        RELEASE_AMBA) and it goes to Solana for the AMBA mint. `wallet`: the owner of `destination` when it is that
+        wallet's derived token account. Returns (the request's Pending, the withdrawal or None); (None, None) between
+        terms."""
+        import bridge_validators as BV
+        try:
+            f = BV.parse_funds_out(request)
+        except ValueError as error:
+            raise Refused(str(error)) from None
+        if f['account'] != account or f['market'] != chain.market_id:
+            raise Refused("the request is not this account's FUNDS_OUT for this market")
+        if key32(destination) != f['destination']:
+            raise Refused('the FUNDS_OUT names another destination')
+        with self.hub.lock:
+            if not (chain.term and chain.term.open):
+                return None, None
+            if f['chain'] != self.chain_id(chain):
+                raise Refused('the request names another chain')
+            if not self.amba_on(chain):
+                raise Refused("worm stake (AMBA) is a VM-on market's")
+        pend = chain._submit(account, request, 'worm-control')     # root-signed: no session grant first
+        if pieces:
+            pend = Bridge.submit_pieces(chain, account, pend, pieces)
+        if not funds_out_applied(pend.reply):
+            return pend, None
+        return pend, self.amba_release_request(chain, pend.reply['position'], f, destination, wallet,
+                                               pieces[-1] if pieces else None)
+
+    def amba_release_request(self, chain, position, f, destination, wallet=None, piece=None):
+        """An applied FUNDS_OUT (`f`: bridge_validators.parse_funds_out) to pay out from the AMBA vault: recorded once
+        (by its signed bytes), then posted to the validators (post_release: `amba-release-*.json`, with a paired root's
+        last piece `piece`, where it applied). Its `after` is the request's own (its owner's sent once it applied): a
+        release that finds Solana's released at it already marks it paid."""
+        address(destination)
+        signed = f['signed'].hex()
+        with self.hub.lock:
+            existing = next((w for w in self.amba_withdrawals() if w['request'] == signed and not w.get('refused')),
+                            None)
+            if existing:
+                return dict(existing)
+            term = chain.term
+            w = dict(asset='AMBA', market=chain.symbol, account=f['account'], amount=f['amount'], after=f['after'],
+                     destination=destination, destinationKey=f['destination'].hex(), position=position,
+                     term=term.number, run=str(term.run_dir), request=signed, released=False,
+                     ms=int(time.time() * 1000))
+            if piece:
+                w['piece'] = piece[:HEADER_BYTES + int.from_bytes(piece[96:100], 'little')].hex()
+            if wallet is not None:
+                w['wallet'] = wallet
+            self.amba_state()['withdrawals'].append(w)
+            self.touch(f['account'])
+            self.save()
+        self.release_pending()
+        with self.hub.lock:
+            return dict(w)
 
     def committed_at(self, chain, position, request):
         """Whether `request` committed at `position` on this market chain, as far as the gateway's ledgers know
@@ -1373,6 +1638,9 @@ class ValidatorBridge:
                      destinationKey=key32(destination).hex(), position=position, term=term.number,
                      run=str(term.run_dir), request=request.hex(), released=False, ms=int(time.time() * 1000),
                      verified=bool(committed))
+            if getattr(chain, 'spot', False) and request[HEADER_BYTES + 2] == 1:
+                # A spot market's AMBA withdraw (its side 1): released from the AMBA vault, by the CASH release job.
+                w.update(asset='AMBA', cash=True)
             if wallet is not None:
                 w['wallet'] = wallet
             self.state['withdrawals'].append(w)
@@ -1382,9 +1650,12 @@ class ValidatorBridge:
         with self.hub.lock:
             return dict(w)
 
-    def post_release(self, w):
+    def post_release(self, w, floor=None):
         """The release asked of the validators of the term running now: each signs it from its own withdraw fact
-        (kept across terms), so a withdraw of an earlier term is released as well."""
+        (kept across terms), so a withdraw of an earlier term is released as well. `floor`: Solana's released total
+        for the account now; the release then pays from it up to this withdraw's committed total, so it also pays
+        earlier withdraws whose own releases can no longer be signed (a re-anchor). Its job stem: name, version and
+        floor (a release signed for another floor is never sent: Solana would refuse it)."""
         import bridge_validators as BV
         name = hashlib.sha256(bytes.fromhex(w['request'])).hexdigest()[:24]
         version = self.source.set_version()
@@ -1392,15 +1663,24 @@ class ValidatorBridge:
         with self.hub.lock:
             if chain.term and chain.term.open and w.get('run') != str(chain.term.run_dir):
                 w['run'] = str(chain.term.run_dir)
+        # An AMBA withdrawal's job (an applied FUNDS_OUT, released from the AMBA vault): its own files, and a paired
+        # root's last SLH piece (where it applied) beside the request (bridge_validators BoardHost.scan).
+        prefix = 'amba-release-' if w.get('asset') == 'AMBA' and not w.get('cash') else 'release-'
         for v in range(4):
             d = Path(w['run']) / 'bridge' / f'v{v}'
             if not d.exists():
                 continue
-            path = d / f'release-{name}-{version}.json'
+            stem = f'{name}-{version}' + ('' if floor is None else f'-f{floor}')
+            path = d / f'{prefix}{stem}.json'
             if not path.exists():
-                BV.write_whole(path, dict(request=w['request'], position=w['position'], destination=w['destinationKey'],
-                                          setVersion=version))
-        return name, version
+                job = dict(request=w['request'], position=w['position'], destination=w['destinationKey'],
+                           setVersion=version)
+                if w.get('piece'):
+                    job['piece'] = w['piece']
+                if floor is not None:
+                    job['releasedFloor'] = floor
+                BV.write_whole(path, job, durable=True)   # a torn job is refused for good (bad-job)
+        return f'{name}-{version}' + ('' if floor is None else f'-f{floor}')
 
     def release_pending(self):
         with self.releasing:
@@ -1414,8 +1694,8 @@ class ValidatorBridge:
         if self.hold:
             return                            # TEST (/v1/l1/admin/bridge/hold)
         with self.hub.lock:
-            work = [w for w in self.state['withdrawals'] if not w['released'] and not w.get('refused')
-                    and not w.get('failed')]
+            work = [w for w in self.state['withdrawals'] + self.amba_withdrawals() if not w['released']
+                    and not w.get('refused') and not w.get('failed')]
         now = time.monotonic()
         for w in work:
             key = (w['request'], w['destination'])
@@ -1446,13 +1726,15 @@ class ValidatorBridge:
         quorum's final refusal, or sent. Raises what Solana or the RPC raised."""
         chain = self.hub.chain(w['market'])
         who = self.recipient_of(w['account'], chain)
-        if w.get('after') and self.source.released(self.asset, who) >= w['after']:
+        asset = w.get('asset', self.asset)     # an AMBA withdrawal's (a FUNDS_OUT): the AMBA mint's ledger and vault
+        floor = self.source.released(asset, who)
+        if w.get('after') and floor >= w['after']:
             self.mark(w, 'paid already')      # sent before a restart
             return
-        name, version = self.post_release(w)
+        job = self.post_release(w, floor)
         weights, threshold = self.attesters()
         pairs, messages = {}, set()
-        for v, stem, s in self.signed_files_of(w, f'rel-{name}-{version}'):
+        for v, _, s in self.signed_files_of(w, ('amba-rel-' if asset == 'AMBA' and not w.get('cash') else 'rel-') + job):
             if 'signature' not in s:
                 w.setdefault('refusals', {})[str(v)] = s.get('refused')
                 continue
@@ -1474,28 +1756,43 @@ class ValidatorBridge:
                 self.hub.log('bridge-release-dropped', market=w['market'], account=w['account'], refusals=w['refused'])
             return
         message, after, amount = next(iter(messages))
-        if self.source.released(self.asset, who) >= after:
+        if self.source.released(asset, who) >= after:
             w['after'] = after
             self.mark(w, 'paid already')
             return
-        if w.get('wallet') and not w.get('accountReady') and hasattr(self.source, 'ensure_wallet_account'):
-            # The wallet's token account, made only now: the withdraw committed, was checked, recorded and signed by
-            # a quorum of the validators (the payer never spends on an unchecked request: finding 2).
-            self.source.ensure_wallet_account(self.asset, w['wallet'])
-            with self.hub.lock:
-                w['accountReady'] = True
-                self.save()
-        self.source.release(self.asset, who, after, amount, w['destination'], list(pairs.items()))
+        if token_account_missing(self.source, asset, w['destination']):
+            raise Refused(NO_TOKEN_ACCOUNT)               # waits (back-off) until the wallet opens it
+        self.source.release(asset, who, after, amount, w['destination'], list(pairs.items()))
         w['after'] = after
         with self.hub.lock:
             w.pop('lastError', None)
         self.mark(w, 'paid')
+        self.mark_covered(w, after)
+
+    def mark_covered(self, paid, after):
+        """Earlier owed withdrawals of the account that the release up to `after` paid as well (it paid from Solana's
+        released total, the floor, up to the committed total after `paid`): those whose own release could not be
+        signed (dropped) or had not gone yet. Earlier: committed before `paid` (an earlier term, or an earlier position
+        in its term), or a known total within `after`."""
+        def before(w):
+            if w.get('after'):
+                return w['after'] <= after
+            return (int(w.get('term') or 0), int(w['position'])) < (int(paid.get('term') or 0), int(paid['position']))
+        with self.hub.lock:
+            # Only the same asset's (a spot market keeps its USDC and AMBA withdrawals in one list: a release of one
+            # asset pays nothing of the other).
+            covered = [w for w in self.withdrawals_of(paid) if w is not paid and not w['released']
+                       and w['market'] == paid['market'] and w['account'] == paid['account']
+                       and w.get('asset', self.asset) == paid.get('asset', self.asset) and before(w)]
+        for w in covered:
+            self.mark(w, 'paid by a later release')
 
     def stuck(self):
         """Owed releases that cannot go now: never payable (`failed`), or tried and refused or failed. Hub lock."""
         return [dict(market=w['market'], account=w['account'], amount=w['amount'], position=w['position'],
-                     error=w.get('failed') or w.get('lastError'), tries=w.get('tries', 0), final=bool(w.get('failed')))
-                for w in self.state['withdrawals']
+                     error=w.get('failed') or w.get('lastError'), tries=w.get('tries', 0), final=bool(w.get('failed')),
+                     **({'asset': 'AMBA'} if w.get('asset') == 'AMBA' else {}))
+                for w in self.state['withdrawals'] + self.amba_withdrawals()
                 if not w['released'] and not w.get('refused') and (w.get('failed') or w.get('lastError'))]
 
     def signed_files_of(self, w, stem):
@@ -1514,7 +1811,8 @@ class ValidatorBridge:
             w['released'] = True
             self.save()
         self.hub.log('bridge-out', market=w['market'], account=w['account'], amount=w['amount'],
-                     outbound=w.get('after'), destination=w['destination'], how=how)
+                     outbound=w.get('after'), destination=w['destination'], how=how,
+                     **({'asset': 'AMBA'} if w.get('asset') == 'AMBA' else {}))
         self.hub.bump()
 
     def run(self):
@@ -1573,10 +1871,8 @@ class ValidatorBridge:
                 self.known.setdefault(v, set()).update(keys)
                 grew = True
         if grew:
-            draft = self.keys_path.with_suffix('.tmp')
-            draft.write_text(json.dumps({str(v): sorted(k.hex() for k in keys) for v, keys in sorted(self.known.items())},
-                                        indent=1))
-            draft.replace(self.keys_path)
+            save_json(self.keys_path, {str(v): sorted(k.hex() for k in keys) for v, keys in sorted(self.known.items())},
+                      indent=1)
         current, threshold = self.attesters()
         plan = attester_plan(current, threshold, cards, self.known)
         needed = self.hub.root / 'set-attesters-needed.json'
@@ -1600,9 +1896,7 @@ class ValidatorBridge:
                 valid=plan['valid'], instruction=instruction,
                 note='SetAttesters, signed by the bridge authority (never sent by this service); it bumps set_version, '
                      'so release signatures under the old version are asked for again')
-            draft = needed.with_suffix('.tmp')
-            draft.write_text(json.dumps(check, indent=1) + '\n')
-            draft.replace(needed)
+            save_json(needed, check, indent=1, newline=True)
         if (check['status'], check.get('needed')) != (self.attester_check.get('status'), self.attester_check.get('needed')):
             self.hub.log('bridge-attesters-' + check['status'], **{k: v for k, v in check.items() if k != 'status'})
         self.attester_check = check
@@ -1622,8 +1916,36 @@ class ValidatorBridge:
             out[c.symbol] = dict(recipient=who, received=str(received), sent=str(sent),
                                  withdrawals=[{k: v for k, v in w.items() if k != 'request'}
                                               for w in self.state['withdrawals']
-                                              if w['account'] == account and w['market'] == c.symbol][-20:])
-        return {self.asset: dict(decimals=ASSETS[self.asset], markets=out)}
+                                              if w['account'] == account and w['market'] == c.symbol
+                                              and w.get('asset', self.asset) == self.asset][-20:])
+        view = {self.asset: dict(decimals=ASSETS[self.asset], markets=out)}
+        # Worm stake from bridged AMBA (VM-on markets): the bank's amba[owner] counters, with the owner's funds as the
+        # replies show them (service_market.WormVm), and its AMBA withdrawals (FUNDS_OUT releases).
+        amba = {}
+        for c in ([chain] if chain is not None else self.hub.chains):
+            if not self.amba_on(c):
+                continue
+            received, sent = self.amba_counters(c, account)
+            try:
+                who = self.recipient_of(account, c).hex()
+            except (OSError, Refused):
+                who = None
+            vm = c.term.market.worm_vm if c.term is not None else None
+            fund = (getattr(vm, 'funds', None) or {}).get(account)
+            spot = getattr(c, 'spot', False) and c.term is not None
+            amba[c.symbol] = dict(recipient=who, received=str(received), sent=str(sent),
+                                  funds=None if fund is None else dict(available=str(fund['available']),
+                                                                       unstaking=str(fund['unstaking'])),
+                                  # a spot market's base side (service_spot.py): what the account holds and its free
+                                  **({'held': str(c.term.market.held(account, 'AMBA')),
+                                      'free': str(c.term.market.free(account, 'AMBA'))} if spot else {}),
+                                  withdrawals=[{k: v for k, v in w.items() if k not in ('request', 'piece')}
+                                               for w in self.amba_withdrawals() + self.state['withdrawals']
+                                               if w['account'] == account and w['market'] == c.symbol
+                                               and w.get('asset') == 'AMBA'][-20:])
+        if amba:
+            view['AMBA'] = dict(decimals=ASSETS['AMBA'], markets=amba)
+        return view
 
     BACKING_SWEEP = 200        # accounts whose unchanged ledgers backing() reads again a call (in turn)
 
@@ -1648,17 +1970,157 @@ class ValidatorBridge:
 
         Reads: an account's ledger is read again when its chain counters changed since the last read, and
         BACKING_SWEEP unchanged ones a call in turn, so a 100k-account chain costs a few RPC calls a call."""
+        amba = self.amba_backing()
         if self.shared:
-            return self.shared.backing()
+            out = self.shared.backing()
+            if amba is not None and isinstance(out, dict):
+                out = dict(out, AMBA=amba)
+            return out
         solana = self.source.backing(self.asset)
-        known = set(self.known_accounts())
+        markets, held, checks = self.market_backing(self.hub.chains)
+        checks.append(solana['vault'] == solana['depositedTotal'] - solana['releasedTotal'] == solana['ledgersOutstanding'])
+        out = {self.asset: dict(decimals=ASSETS[self.asset], solana=solana, markets=markets, vaultForL1=held,
+                                mode='validators', stuckReleases=self.stuck(), ok=all(checks))}
+        if amba is not None:
+            out['AMBA'] = amba
+        return out
+
+    AMBA_BACKING_S = 15.0      # the VM-on banks' part reads Solana at most once in this many seconds (not cached)
+
+    def _vm_amba_markets(self):
+        """The VM-on markets' worm-stake banks against their AMBA ledgers (docs/worm.md):
+        ({symbol: view}, [ok], {recipient hex: symbol}), or None when no market has a bank with the AMBA mint. Per
+        account with bridged AMBA in a market's bank (amba[owner], as the replies show it: received, sent), its AMBA
+        ledger on Solana (recipient v2 on that market's chain):
+          - deposited(a) - staked(a) >= received(a): the bridge never credited more worm stake than the ledger holds
+            beyond the carryover's staked part (a Claim's AMBA counts in the credit pool, never here);
+          - sent(a) >= released(a): Solana never paid an account more than its FUNDS_OUTs took from the bank.
+        Inbound lag (deposited beyond received) and pending releases (sent beyond released) are shown, not faults.
+        Read at most once in AMBA_BACKING_S (a handful of accounts: the banks' bridged owners)."""
+        cached = getattr(self, '_amba_backing', None)
+        if cached is not None and time.monotonic() - cached[0] < self.AMBA_BACKING_S:
+            return cached[1]
         with self.hub.lock:
             plan = []
             for c in self.hub.chains:
+                if c.term is None or getattr(c, 'spot', False) or not self.amba_on(c):
+                    continue
+                vm = c.term.market.worm_vm
+                rows = {}
+                for a, row in (getattr(vm, 'amba', None) or {}).items():
+                    received, sent = ((int(row['received']), int(row['sent'])) if isinstance(row, dict)
+                                      else (int(row[0]), int(row[1])))
+                    rows[int(a)] = (received, sent)
+                plan.append((c, rows))
+        result = None
+        if plan:
+            markets, checks, recipients = {}, [], {}
+            for c, rows in plan:
+                who = {}
+                for a in rows:
+                    try:
+                        who[self.recipient_of(a, c)] = a
+                    except (OSError, Refused):
+                        pass        # no key: a bridged account always has one (kind 23 credits a keyed slot only)
+                read = self.source.ledgers('AMBA', list(who)) if who else {}
+                stakes = self.source.stakes('AMBA', list(who)) if who and hasattr(self.source, 'stakes') else {}
+                over, unread = [], sorted(a for a in rows if a not in who.values())
+                deposited = released = staked = 0
+                for recipient, a in who.items():
+                    d, r = read.get(recipient, (0, 0))
+                    k = stakes.get(recipient, 0)
+                    rec, snt = rows[a]
+                    deposited, released, staked = deposited + d, released + r, staked + k
+                    if k > d or rec > d - k or r > snt:
+                        over.append(dict(account=a, received=str(rec), deposited=str(d), staked=str(k), sent=str(snt),
+                                         released=str(r)))
+                    if rec or snt:
+                        recipients[recipient.hex()] = c.symbol
+                received = sum(r[0] for r in rows.values())
+                sent = sum(r[1] for r in rows.values())
+                ok = not over and not unread
+                checks.append(ok)
+                markets[c.symbol] = dict(received=str(received), sent=str(sent), solanaDeposited=str(deposited),
+                                         solanaStaked=str(staked), solanaReleased=str(released),
+                                         inboundLag=str(deposited - staked - received),
+                                         pendingReleases=str(sent - released), accountsChecked=len(who),
+                                         accountsUnread=unread[:20], accountsNotBacked=over[:20],
+                                         accountsNotBackedCount=len(over), ok=ok, kind='worm-stake')
+            result = (markets, checks, recipients)
+        self._amba_backing = (time.monotonic(), result)
+        return result
+
+    def amba_backing(self):
+        """The bridged AMBA's 1:1 check, one atom one target, over both places an AMBA ledger's figure can stand (None
+        when neither exists): a spot market's base side (service_spot.py) and a VM-on market's worm-stake bank
+        (_vm_amba_markets). Every AMBA ledger is one chain's (recipient v2: the chain id and the account's key), and a
+        chain is a spot market or a VM-on futures market, never both; a recipient counted by two chains is a fault
+        (recipientsInTwoChains). The figure is deposited - staked everywhere (a carryover claim's staked part counts in
+        the credit pool, never here). A spot account a, its ledger on the spot chain against its base counters:
+          - figure(a) >= base_received(a): the chain never credited more base than the ledger's free figure;
+          - released(a) <= base_sent(a) + staked(a): Solana paid out no more than the spot market sent and the pool's
+            staked part;
+        per spot market total_base = received - sent (the header total, every unit came through the bridge). Solana,
+        once for the mint whatever holds its AMBA: the vault holds at least deposited - released and the carryover's
+        unclaimed entries (vaultCoversOutstanding). The USDC side (the spot quote) is in
+        the USDC view as any market's."""
+        spots = [c for c in self.hub.chains if getattr(c, 'spot', False) and c.term is not None]
+        vm = self._vm_amba_markets()
+        if not spots and vm is None:
+            return None
+        if spots:
+            try:
+                if not self.source.mint('AMBA'):
+                    return dict(ok=False, error='the bridge source has no AMBA mint')
+            except (KeyError, ValueError):
+                return dict(ok=False, error='the bridge source has no AMBA mint')
+            markets, held, checks, seen, shared = self.market_backing(spots, 'AMBA')
+        else:
+            markets, held, checks, seen, shared = {}, 0, [], {}, []
+        if vm is not None:
+            vm_markets, vm_checks, recipients = vm
+            markets.update(vm_markets)
+            checks += vm_checks
+            for who, symbol in recipients.items():
+                if who in seen and seen[who] != symbol:
+                    shared.append(dict(recipient=who, chains=[seen[who], symbol]))
+                seen[who] = symbol
+        try:
+            solana = self.source.backing('AMBA')
+            # The mint's totals (the mainnet reader's ledgersOutstanding is the same difference): every unit deposited
+            # and not released, and the carryover's unclaimed entries, are in the vault.
+            outstanding = solana['depositedTotal'] - solana['releasedTotal']
+            covers = solana['vault'] >= outstanding + solana.get('unclaimed', 0)
+            solana = {k: (str(v) if isinstance(v, int) and not isinstance(v, bool) else v) for k, v in solana.items()}
+        except (KeyError, ValueError, RuntimeError, OSError) as error:
+            solana, covers = dict(error=str(error)[:200]), False
+        checks.append(covers)
+        ok = all(checks) and not shared
+        mode = 'validators' if vm is None else 'worm-stake' if not spots else 'validators+worm-stake'
+        return dict(decimals=ASSETS['AMBA'], mode=mode, solana=solana, markets=markets, vaultForL1=held,
+                    vaultCoversOutstanding=covers, recipientsInTwoChains=shared[:20], ok=ok,
+                    status='ok' if ok else 'not-backed')
+
+    def market_backing(self, chains, asset=None):
+        """Each of `chains`' own 1:1 check against its accounts' Solana ledgers ({symbol: view}, the vault part they
+        hold, [ok...]): every market's without shared USDC, and with it the markets outside the transfer registry (a
+        next quarter's market held out until the registry names it: SharedUsdc.backing). `asset` AMBA: the spot
+        markets' base side (amba_backing), which also returns the recipients each chain read and those two chains
+        both counted."""
+        amba = asset == 'AMBA'
+        asset = asset or self.asset
+        known = set(self.known_accounts())
+        with self.hub.lock:
+            plan = []
+            for c in chains:
                 if not c.term:
                     continue
-                rows = c.term.market.book.rows
-                counters = {a: (r[3], r[2]) for a, r in enumerate(rows) if r[2] or r[3] or a in known}
+                m = c.term.market
+                counters = {}
+                for a in range(len(m.book.rows)):
+                    n = m.counters(a, asset)
+                    if n[0] or n[1] or a in known:
+                        counters[a] = n
                 plan.append((c, counters))
         for c, counters in plan:
             stale = [a for a, n in counters.items() if self.ledger_cache.get((c.symbol, a), (None,))[0] != n]
@@ -1672,42 +2134,69 @@ class ValidatorBridge:
             for a in stale:
                 try:
                     who[self.recipient_of(a, c)] = a
-                except OSError:
-                    pass
-            read = self.source.ledgers(self.asset, list(who)) if who else {}
+                except (OSError, Refused):
+                    pass        # no key on this chain (a slot this gateway knows from another market): no recipient
+            read = self.source.ledgers(asset, list(who)) if who else {}
+            staked = (self.source.stakes(asset, list(who)) if amba and who and hasattr(self.source, 'stakes') else {})
             for recipient, a in who.items():
-                self.ledger_cache[(c.symbol, a)] = (counters[a], read.get(recipient, (0, 0)))
+                d, r = read.get(recipient, (0, 0))
+                self.ledger_cache[(c.symbol, asset, a) if amba else (c.symbol, a)] = (
+                    counters[a], (d, r, staked.get(recipient, 0)) if amba else (d, r))
         with self.hub.lock:
-            markets, held = {}, 0
-            checks = [solana['vault'] == solana['depositedTotal'] - solana['releasedTotal'] == solana['ledgersOutstanding']]
+            markets, held, checks = {}, 0, []
+            seen, shared = {}, []
             for c, counters in plan:
-                rows = c.term.market.book.rows if c.term else []
-                received, sent = sum(r[3] for r in rows), sum(r[2] for r in rows)
-                total = c.term.market.book.total if c.term else 0
-                off = credit_off_vault(c) if c.term else 0     # the credit line, a shortfall's AMBA part (no vault)
+                m = c.term.market if c.term else None
+                rows = range(len(m.book.rows)) if m is not None else ()
+                received = sum(m.counters(a, asset)[0] for a in rows)
+                sent = sum(m.counters(a, asset)[1] for a in rows)
+                total = m.total(asset) if m is not None else 0
+                futures = not (amba or getattr(m, 'spot', False))
+                off = credit_off_vault(c) if futures and m is not None else 0   # a credit line, a shortfall's AMBA
                 # Oracle cash (docs/oracle.md): what the accounts moved into the oracle and it has not
                 # paid back left the rows but not the chain: still the vault's (0 without oracle cash).
-                book = c.term.market.book if c.term else None
-                in_oracle = (book.oracle_in - book.oracle_out) if book is not None else 0
+                book = m.book if m is not None else None
+                in_oracle = (book.oracle_in - book.oracle_out) if book is not None and futures else 0
+                allocation = 0 if amba else c.allocation_total
                 deposited = released = 0
                 over = []
                 for a, (rec, snt) in counters.items():
+                    if amba:
+                        d, r, st = self.ledger_cache.get((c.symbol, asset, a), (None, (0, 0, 0)))[1]
+                        figure = d - st
+                        deposited, released = deposited + figure, released + max(0, r - st)
+                        if rec > figure or r > snt + st:
+                            over.append(dict(account=a, received=rec, figure=figure, staked=st, sent=snt, released=r))
+                        try:
+                            who = self.recipient_of(a, c).hex()
+                        except (OSError, Refused):
+                            who = None
+                        if who is not None and (rec or snt):
+                            if who in seen and seen[who] != c.symbol:
+                                shared.append(dict(recipient=who, chains=[seen[who], c.symbol]))
+                            seen[who] = c.symbol
+                        continue
                     d, r = self.ledger_cache.get((c.symbol, a), (None, (0, 0)))[1]
                     deposited, released = deposited + d, released + r
                     if rec > d or r > snt:
                         over.append(dict(account=a, received=rec, deposited=d, sent=snt, released=r))
-                view = dict(totalCollateral=total, notInVault=off, inOracle=in_oracle, allocation=c.allocation_total,
+                view = dict(totalCollateral=total, notInVault=off, inOracle=in_oracle, allocation=allocation,
                             received=received,
                             sent=sent, solanaDeposited=deposited, solanaReleased=released, inboundLag=deposited - received,
                             pendingReleases=sent - released, accountsChecked=len(counters),
                             accountsNotBacked=over[:20], accountsNotBackedCount=len(over))
-                view['ok'] = (total + in_oracle - off == c.allocation_total + received - sent and not over
+                if amba or getattr(c, 'spot', False):
+                    # A spot market's header total of this asset (total_base, total_quote): moved only by deposits and
+                    # withdrawals, so it is what came in less what went out.
+                    view.update(asset=asset, headerTotal=total)
+                view['ok'] = (total + in_oracle - off == allocation + received - sent and not over
                               and deposited >= received and sent >= released)
                 checks.append(view['ok'])
                 held += deposited - released
                 markets[c.symbol] = view
-            return {self.asset: dict(decimals=ASSETS[self.asset], solana=solana, markets=markets, vaultForL1=held,
-                                     mode='validators', stuckReleases=self.stuck(), ok=all(checks))}
+            if amba:
+                return markets, held, checks, seen, shared
+            return markets, held, checks
 
 
 def credit_off_vault(c):

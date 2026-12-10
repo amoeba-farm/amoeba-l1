@@ -102,7 +102,9 @@ TC_FN uint64_t per_lot(const Terms& t, uint64_t value) {
   return q.lo;
 }
 
-#if TC_COLLATERAL
+#if TC_SPOT
+// A spot market never settles (chain.cuh chain_import_reason): no payout.
+#elif TC_COLLATERAL
 // Collateral (spec section 3.6): payout = collateral + net_lots * s, cash units.
 // It is >= 0 and fits i64 for every admitted state (spec sections 3.6, 6.2).
 TC_FN int64_t co_payout(const Balance& b, uint64_t s) {
@@ -168,7 +170,9 @@ static __device__ __noinline__ void empty_book(MarketState& m, Shared& sh) {
 // settle_rows: one thread an account, each row on its own, written in place.
 static __device__ __noinline__ void settle_rows(MarketState& m, uint64_t k, uint64_t s) {
   for (uint32_t a = threadIdx.x; a < ACCOUNTS; a += blockDim.x) {
-#if TC_COLLATERAL
+#if TC_SPOT
+    (void)k; (void)s;   // a spot market never settles: no row changes
+#elif TC_COLLATERAL
     (void)k;
     m.accounts[a].collateral = co_payout(m.accounts[a], s);
     m.accounts[a].net_lots = 0;

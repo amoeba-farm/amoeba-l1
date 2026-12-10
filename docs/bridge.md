@@ -1,9 +1,11 @@
 # The bridge between the L1 and Solana
 
 USDC and AMBA stay on Solana. The Amoeba L1 holds counters that a Solana vault backs one to one: a unit of cash on
-the L1 is a claim on one base unit of USDC (10^-6 USDC) locked in the bridge program's vault. This document describes
-the protocol: deposits, withdrawals and releases, the validators' attestations, what the Solana programs check, the
-two programs, what is deployed, and who can sign a release today.
+the L1 is a claim on one base unit of USDC (10^-6 USDC) locked in the bridge program's vault, and a unit of bridged
+AMBA a claim on one base unit of AMBA (10^-9 AMBA). This document describes the protocol: deposits, withdrawals and
+releases, the validators' attestations, what the Solana programs check, the two programs, what is deployed, who can
+sign a release today, how AMBA uses the same machinery (section 7), and how USDC moves between markets without
+leaving the L1 (section 8).
 
 Production code is the reference. Symbols are cited as `file: symbol`. All integers are little-endian. `H` is
 SHA-256. `pad32("text")` is the text zero-padded to 32 bytes.
@@ -20,6 +22,8 @@ message moves a counter by nothing.
 | L1 market account | `received` | The largest `deposited` total the market has credited | yes |
 | L1 market account | `sent` | Every unit the account ever withdrew to Solana | yes |
 
+Bridged AMBA keeps the same two L1 counters, `received` and `sent`, where it lands (section 7).
+
 Cash is per market: each market is its own chain, with its own accounts. The Solana recipient names the chain, so
 one deposit is credited to one market only:
 
@@ -30,8 +34,9 @@ recipient = H("amoeba/bridge/recipient/v2" || chain id (32) || the account's Fal
 The domain is the 26 ASCII bytes without padding (`core_b_bridge_sink.cuh: recipient_of`,
 `bridge_validators.py: recipient`). The chain id is term 1's genesis id of the market chain. The root key is the
 account's first key (its genesis root, or the key its `OPEN` installed). A later `ROOT_CHANGE` does not move the
-recipient: it is carried across terms in the opening (`bridge_recipient_of`, `carried_bridge_recipients`). To move
-money between markets, withdraw from one and deposit into the other.
+recipient: it is carried across terms in the opening (`bridge_recipient_of`, `carried_bridge_recipients`). Between
+futures markets of one transfer registry, USDC moves by a shared-USDC transfer, with nothing on Solana (section 8).
+To move money into or out of any other market, withdraw from one and deposit into the other.
 
 The invariant, per mint:
 
@@ -39,9 +44,11 @@ The invariant, per mint:
 vault balance = sum over ledgers (deposited - released)
 L1 side      = sum over markets (total_collateral + oracle_in - oracle_out)
                + withdrawals committed on the L1 and not yet released on Solana
+               + transfers debited on one market and not yet credited on another (section 8)
 ```
 
-A market's `total_collateral` changes only by deposits and withdrawals (fills move collateral between accounts,
+For USDC the spot market counts its `total_quote` in place of `total_collateral`; AMBA's side is in section 7. A
+market's total changes only by deposits, withdrawals and transfers (fills move collateral between accounts,
 settlement pays exactly what claims hold, and oracle cash is accounted separately). The service exposes both sides
 (`GET /v1/l1/backing`).
 
@@ -129,8 +136,9 @@ authorizes no release.
 
 A withdraw's receipt (root-signed, `CASH`) keeps its op in the receipt's `session` word (`auth.cuh:
 root_receipt_word`; 0 for every other root receipt). Oracle cash (`OP_ORACLE_IN`) has a withdraw's outcome (accepted,
-notional = amount) but does not raise `sent`; the sink tells them apart by this word only. The word is not committed:
-no event leaf, receipt leaf, state root or export reads it, and retries match a root receipt without it.
+notional = amount) but does not raise `sent`; the sink tells them apart by this word only. On the spot market the
+word is `op | side << 8`, so it also names the withdraw's asset (section 7). The word is not committed: no event
+leaf, receipt leaf, state root or export reads it, and retries match a root receipt without it.
 
 ### 3.2 Withdraw facts
 
@@ -144,7 +152,8 @@ pad32("amoeba/bridge/withdraw-fact/v1") || chain id (32) || market (u32) || acco
 
 The ordering module signs it with the validator's **bridge key**, and the host keeps the signed facts across terms.
 A fact lets a withdraw be released after its receipt has left the receipt ring (8,192 events) or after its term
-ended.
+ended. On the spot market the fact has the same form, and its outbound total is that of the withdraw's own asset
+(section 7).
 
 **How the outbound total is found.** Every sink turn reads the receipts committed since its last
 turn and puts each applied withdraw (op `OP_WITHDRAW` in the receipt, above) into the sink's queue with the
@@ -168,13 +177,15 @@ and a later withdraw left it unread. A security review found both problems.
 - a driver that dies with withdraws queued or unread (the queue is in the card's memory; a new term starts with an
   empty receipt ring).
 
-Such a withdraw blocks its ledger (section 4.3, strict order) until it is released by hand (section 3.5).
+Such a withdraw blocks its ledger (section 4.3, strict order) until a later release of the same account, signed from
+the release floor (section 3.3), pays it, or it is released by hand (section 3.5).
 
 ### 3.3 Release signing
 
 A relayer posts a release job to every validator: the withdraw request's bytes, the position where it committed,
-the destination token account, Solana's current `set_version`, and optionally the validator's own signed fact. The
-sink (`core_b_bridge_sink.cuh: release`) checks:
+the destination token account, Solana's current `set_version`, optionally the validator's own signed fact, and
+optionally the **release floor**: `pad32("amoeba/bridge/release-floor/v1")` and a u64, the ledger's `released` on
+Solana. The sink (`core_b_bridge_sink.cuh: release`) checks:
 
 - the build has no test faucet (`FAUCET_BUILD` otherwise: a faucet deposit's receipt cannot be told from a withdraw's);
 - the request is a `CASH` withdraw of this account and market;
@@ -185,7 +196,11 @@ sink (`core_b_bridge_sink.cuh: release`) checks:
   request id and amount (`NOT_COMMITTED` otherwise); its outbound total is the one queued;
 - **without a fact, not queued yet:** the committed receipt at that position is an applied withdraw of this request
   for this amount (`NOT_COMMITTED`), and the outbound total after it is the committed `sent` minus every later applied
-  withdraw of the account still in the ring (`TOO_OLD` if one is no longer there).
+  withdraw of the account still in the ring (`TOO_OLD` if one is no longer there);
+- **with a floor:** the floor is at most `outbound_total_after - amount` (`NOT_COMMITTED` otherwise), and the release
+  pays `outbound_total_after - floor` in place of the amount. Solana takes it only while its `released` equals the
+  floor, so it also pays earlier withdraws of the account whose own releases can no longer be signed, and never more
+  than the chain committed. The service's relayer always sends Solana's current `released` as the floor.
 
 It then writes the release message, exactly the program's layout (176 bytes):
 
@@ -282,8 +297,8 @@ Every account starts with a kind byte, so one kind is never read as another (`st
 Errors are `0xB000 + BridgeError`. There is no pause, cap, rate limit or time lock.
 
 **Consequence of strict order.** A withdraw that is committed on the L1 but never released blocks every later
-release of that account's ledger. This is why oracle cash (`oracle.md`) has its own counters and does not pass
-through the bridge.
+release of that account's ledger, until a release signed from the floor (section 3.3) pays it with a later one. This
+is why oracle cash (`oracle.md`) has its own counters and does not pass through the bridge.
 
 ## 5. The two programs
 
@@ -324,8 +339,9 @@ Empty instruction data, the single byte `0`, or a first byte above 7 returns the
 kept for its callers. That record is compiled into the program from a data file that holds holders' data; the
 public repository carries only its hash, so this program cannot be rebuilt bit for bit from the public tree.
 
-The claimed AMBA reaches the L1 through the house maker's credit pool (`carryover.py`, `credit_gateway.py`), which
-is outside this document. Markets hold USDC only; AMBA deposits are not credited to any market.
+The staked part of claimed AMBA reaches the L1 through the house maker's credit pool (`carryover.py`,
+`credit_gateway.py`), which is outside this document. Futures markets hold USDC as collateral; AMBA deposits are
+credited as worm stake on VM-on markets and as AMBA balances on the spot market (section 7).
 
 ### 5.3 Deployment status
 
@@ -357,18 +373,170 @@ Stated plainly, as of this code:
 5. **No independent check on Solana.** Solana cannot verify the L1's state or its Falcon signatures. It verifies
    only the attesters' Ed25519 signatures, the order of releases and the vault's balance.
 
-Deposits are credited when 3 validators' hot keys sign observations. Each validator's observation is only as good as
-its own RPC endpoint and host; a lying endpoint or host is a lying validator. On mainnet the four endpoints belong to
-four different providers and each observation needs a second provider's agreement, so faking a deposit takes all
-four providers (or the hosts); one provider that is down or disagrees stops two observers, which halts deposits
-(not withdrawals) until it recovers. The number 3 is a fixed constant
-(`bridge_chain.cuh: QUORUM`), not computed from the committee's weights.
+Everything here holds for AMBA as for USDC (section 7): one attester set signs both assets' releases.
 
-## 7. Not built, or not on the production path
+Deposits are credited when 3 validators' hot keys sign observations (kind 12 for USDC, kind 23 for AMBA). Each
+validator's observation is only as good as its own RPC endpoint and host; a lying endpoint or host is a lying
+validator. On mainnet the four endpoints belong to four different providers and each observation needs a second
+provider's agreement, so faking a deposit takes all four providers (or the hosts); one provider that is down or
+disagrees stops two observers, which halts deposits (not withdrawals) until it recovers. The number 3 is a fixed
+constant (`bridge_chain.cuh: QUORUM`), not computed from the committee's weights.
+
+## 7. AMBA
+
+AMBA uses the same program, recipients, attesters and release message as USDC, on the AMBA mint, whose vault is the
+one the carryover program adopted (section 5.2). Its ledgers have the carryover program's 98-byte form, and the
+validators read all of it: `staked` and `unbond_ts` follow `released`. The bridge configuration the driver gives both
+card modules is then 128 bytes, the AMBA mint after the chain id, program and collateral mint
+(`core_b_bridge_board.cuh: CONFIG_BYTES`). With no AMBA mint configured both AMBA jobs are refused `NOT_CONFIGURED`.
+
+Where AMBA lands:
+
+| Market | Credited to | Leaves by |
+|---|---|---|
+| A VM-on futures market (`TC_WORM_VM=1`) | The owner's worm-stake funds in the market's Worm VM v2 bank, `funds[owner]`, counted in `amba[owner] = {received, sent}` ([worm.md](worm.md), section 6.3) | `FUNDS_OUT`, a `WORM_CONTROL` the owner's root signs |
+| The AMBA/USDC spot market | The account's AMBA balance, counted in its own `received` and `sent` for AMBA ([markets.md](markets.md)) | A `CASH` withdraw naming AMBA, released as in section 3 with the AMBA mint |
+
+Futures markets never take AMBA as collateral.
+
+**The AMBA figure.** Validators observe `deposited - staked` of the account's AMBA ledger, not `deposited`. A
+carryover `Claim` adds its staked part to both; that part is counted in the house maker's credit pool, so it never
+also becomes worm stake or spot balance. A ledger with `staked` above `deposited` is no ledger (`NOT_A_LEDGER`).
+
+**Observation (board job `OBSERVE_AMBA`, 6).** As in section 2, each validator's host reads the account's AMBA ledger
+from its own source (with the same second-provider check on mainnet) and posts its 98 bytes. The sink
+(`core_b_bridge_sink.cuh: observe_amba`) checks that it is a ledger of the AMBA mint, that its recipient is the
+account's recipient (on a VM-on market the account must have a key: AMBA there has no opening form), and that the
+figure is above what the chain already credited. The ordering module signs, with the term's hot key (purpose
+`HOT_DEPOSIT_AMBA`, a receipts-purpose domain the chain checks against the genesis hot keys):
+
+```
+pad32("amoeba/bridge/deposit-amba/v1") || chain id (32) || market (u32) || account (u32) || figure (u64)   (80 bytes)
+```
+
+On the spot market a job with a key hash after the ledger is an AMBA opening deposit of a keyless slot, checked as
+the opening deposits of section 2 and signed as
+
+```
+pad32("amoeba/bridge/open-amba/v1") || chain id (32) || market (u32) || account (u32) || figure (u64)
+|| key hash (32)                                                                                        (112 bytes)
+```
+
+**Certificate (kind 23, `WORM_FUND`).** A relayer joins the observations of at least 3 validators into a kind 23
+request, kind 12's form under kind 23: the header (kind 23, nonce and session zero, body length 64), the body
+`total` (u64) and 56 zero bytes (on the spot market an opening deposit's key hash in bytes 8..40, as kind 12's),
+and 3 to 8 entries of 73 bytes over the AMBA messages. Execution checks it as kind 12 (`worm_vm_fund.cuh: fund_refusal` on a
+VM-on market, `bridge_chain.cuh: deposit_refusal` on the spot market): form, chain id, market, account, the quorum of
+granted hot keys over figures at or above `total`, and `total` above what was credited (`ALREADY_EXECUTED`). Applied,
+it takes one position and credits `total - received`. Its request id covers the header and body, so two certificates
+for one total are one credit, and `received` carries across terms.
+
+**Release (board job `RELEASE_AMBA`, 7).** On a VM-on market AMBA leaves the bank by the owner's `FUNDS_OUT`: the
+amount, `after`, which is the owner's AMBA `sent` once it applies, and the 32-byte destination token account, all
+inside the root-signed bytes. Once it applied, a relayer posts its signed bytes (with a paired root's last
+`SLH_PART`), its position and optionally the release floor. The sink (`core_b_bridge_sink.cuh: release_amba`) checks
+that the request is a root `FUNDS_OUT` of this account, chain and market; that the receipt at that position is this
+account's applied `WORM_CONTROL` of that nonce and that request id (or of the last piece that names it); that `after`
+is within the bank's committed `amba[owner].sent`; and that the job's destination is the request's. It writes the
+release message of section 3.3 with the AMBA mint in place of the collateral mint, for `after` and the amount (from
+the floor up to `after` when a floor is given), and the ordering module signs it with the bridge key. No withdraw
+fact is needed: the request names its own outbound total.
+
+**The spot market's withdrawals.** On the spot market both assets leave by a `CASH` withdraw whose `side` names the
+asset, through the release job of section 3.3 (`core_b_bridge_sink.cuh: release`). The sink refuses a side above 1
+(`NOT_A_WITHDRAW`) and an AMBA withdraw when no AMBA mint is configured (`NOT_CONFIGURED`). It reads the asset from
+the request and from the receipt word (`op | side << 8`, section 3.1), counts only later withdraws of the same asset,
+takes the outbound total from that asset's own `sent` (`base_sent` for AMBA, `quote_sent` for USDC), and writes the
+release message with that asset's mint. The withdraw facts of section 3.2 keep one running total per account and
+asset (`core_b_bridge_facts.cuh: scan`), so a withdraw of one asset never moves the other's total.
+
+**On Solana** nothing differs: the program checks an AMBA release as any release, against the AMBA ledger. A deposit
+counts what arrived in the vault, so a transfer fee is never credited; a release's destination receives the amount
+less any transfer fee the mint charges.
+
+**Service.** `POST /v1/l1/bridge/deposit-transaction` and `withdraw` take `asset: AMBA`
+([transactions.md](transactions.md)); the relayer (`bridge.py: ValidatorBridge`, `relay_funds`, `withdraw_amba`)
+joins observations into kind 23 and posts the releases. `GET /v1/l1/backing` adds an AMBA part: for every account
+with bridged AMBA, its ledger's `deposited - staked` is at least what the chain credited and its `released` no more
+than what the chain sent out (on the spot market, plus the ledger's `staked`); and the vault holds at least the
+ledgers' outstanding AMBA and the carryover's unclaimed entries. On the spot market the check covers both assets:
+its USDC side (`total_quote`) as any market's collateral, and its AMBA side (`total_base`), which must equal the AMBA
+its accounts received less what they sent. No AMBA recipient may be counted by two chains (`bridge.py: amba_backing`).
+
+## 8. Shared USDC between markets
+
+In transfer builds (`TC_MARKET_TRANSFER=1`, the futures markets' production bundles) USDC moves from one futures
+market to another without leaving the L1. The account's root signs a debit on the source market (`CASH` with
+`OP_TRANSFER_OUT`), and the validators sign its credit on the destination (the transfer credit, kind 13). The request
+formats are in [transactions.md](transactions.md#shared-usdc-transfers) and the market rules in
+[markets.md](markets.md#usdc-between-markets). Nothing moves on Solana: both markets' USDC is in the same vault, and
+a transfer moves a claim from one market's counters to another's.
+
+**The registry.** The markets that exchange USDC are listed in one validator-approved byte string, which every
+member market's opening carries (`bridge_validators.py: transfer_group, parse_group`):
+
+```
+pad32("amoeba/xfer/group/v1") || Solana cluster genesis hash (32) || program (32) || mint (32)
+|| the four validators' bridge keys (4 x 32) || home market (u32) || N (u32)
+|| N x ( market (u32) || roots (u32) || chain id (32) )                                    (264 + 40 N bytes)
+```
+
+The entries are sorted by market id, each with a distinct chain id and a positive root count, and the home market is
+one of them. The gateway sends a deposit that names no market to the home market, which takes bridge deposits in
+every phase. A registry grows only by an upgrade at a term end that keeps the first 260 bytes and every entry and
+adds markets above every registered id ([markets.md](markets.md#usdc-between-markets)). Each market's transfer
+section holds one lane per entry: the entry, the out sequence and running total, the in sequence and running total,
+and a link hash over the lane's facts (`transfer.cuh`).
+
+**The fact.** For every accepted `OP_TRANSFER_OUT`, each validator's sink writes a transfer fact
+(`core_b_bridge_sink.cuh: write_transfer_facts`; `transfer.cuh: fact`), and the ordering module signs it with the
+validator's bridge key:
+
+```
+pad32("amoeba/xfer/fact/v1") || source chain id (32) || destination chain id (32)
+|| source market (u32) || destination market (u32) || source account (u32) || destination account (u32)
+|| sequence (u64) || amount (u64) || lane total after (u128) || request id (32) || open tag (u64)       (184 bytes)
+```
+
+A validator's host publishes a signed fact only once one of its own certified checkpoints holds the debit
+(`bridge_validators.py: BoardHost.covered`). Production writes no vote to disk, so a chain that reopens after every
+validator lost its memory reopens from its newest certified checkpoint; waiting for one means a reopened chain
+always holds every debit a destination could have credited. The wait is off the ordering and voting path.
+
+**The observation.** Each validator's host posts the fact to its own sink on the destination market (board job
+`OBSERVE_TRANSFER`). The sink (`core_b_bridge_sink.cuh: observe_transfer`) checks that the fact is for this chain,
+market and account; that its source is an entry of the registry with the chain id the fact names, and the source
+account below that entry's root count; that it carries the signature of the registry's bridge key for this
+validator's own role; that its sequence number is the lane's next; that its lane total after is the lane's credited
+total plus the amount; and that its open tag is 0 or a funding tag. The ordering module then signs, with the term's
+hot key (purpose `HOT_TRANSFER_IN`):
+
+```
+pad32("amoeba/xfer/in/v1") || destination chain id (32) || source chain id (32) || destination term's genesis id (32)
+|| destination market (u32) || source market (u32) || account (u32) || 0 (u32)
+|| sequence (u64) || amount (u64) || H(fact) (32) || open tag (u64)                                      (200 bytes)
+```
+
+**The credit.** The gateway's relay (`shared_usdc.py`) joins 3 or 4 observations into the transfer credit and sends
+it to the destination. Each validator observes only a fact that its own bridge key signed on the source, so a credit
+stands on three validators' own records of the debit. The observation names the destination term's genesis id, and
+the credit is checked against that term's hot keys, so a set of observations is valid only in its term; the lane's
+sequence number makes a repeated credit `ALREADY_EXECUTED`.
+
+**In flight.** A debit that is not yet credited is the source lane's out total less the destination lane's in total.
+The invariant of section 1 counts it, and `GET /v1/l1/backing` reports it with each market's balance
+(`shared_usdc.py`).
+
+A market outside the registry is held (`service.py --transfer-hold`): its USDC enters and leaves only through its own
+deposits and withdrawals. The spot market is held: its build refuses `TC_MARKET_TRANSFER`.
+
+## 9. Not built, or not on the production path
 
 - Attester set changes signed by the current attesters (a release-style message chained by set version). Today only
   the authority changes the set.
-- AMBA on the L1's markets. AMBA waits for a staking list with real funds.
-- The cash list across markets. Each market's cash is separate; the service refuses cross-market transfers in
-  validators mode.
+- AMBA as collateral of the futures markets. AMBA enters a futures market only as worm stake (section 7).
+- The gateway-mode cash list (`POST /v1/l1/bridge/transfer`). In validators mode the service refuses it
+  (`bridge.py: ValidatorBridge.transfer`): USDC moves between futures markets by shared-USDC transfers (section 8),
+  and into or out of a held market only through Solana.
+- Shared USDC on the spot market (section 8).
 - Independent operators for the validators.

@@ -115,6 +115,13 @@ template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t* bytes,
                                                       uint32_t length, Result& result, Scratch& scratch) {
   (void)scratch;
+#if TC_SPOT && !defined(TC_BREAK_SPOT_IMPORT)
+  // A spot market takes no import (list rows included): refused first, no position, nothing changed
+  // (pinned/sink/tests/spot_import_test.cc).
+  (void)s; (void)genesis; (void)bytes; (void)length;
+  result = {};
+  return WRONG_MARKET;
+#endif
 #if TC_LIST_STREAM
   if (settle::is_list(bytes, length)) return apply_list(s, genesis, bytes, length, result);
 #endif
@@ -128,7 +135,13 @@ static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Gen
 #endif
   if (!consistent(s)) return CORRUPT_STATE;
   if (!settle::terms_valid(s.settle.terms)) return CORRUPT_STATE;
-  if (s.ring_mode != settle::RING_RECORDED) {
+#if TC_CREDIT && TC_ORACLE_CASH
+  // The house's revenue (settle/chain.cuh OP_HOUSE_REVENUE): no ring row; its amount is checked against this state.
+  const bool ringless = tx.op == settle::OP_HOUSE_REVENUE;
+#else
+  const bool ringless = false;
+#endif
+  if (s.ring_mode != settle::RING_RECORDED && !ringless) {
     auto check = settle::ring_check(s.ring, market, tx.op, tx.target, settle::row_value(tx), settle::row_source(tx),
                                     tx.account);
     if (check == settle::RING_ABSENT) return IMPORT_WAITING;
@@ -154,6 +167,12 @@ static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Gen
   if (reason == OK && tx.op == settle::OP_ORACLE_PRICE && s.worm.mark.present && tx.target <= s.worm.mark.n)
     reason = worm::MARK_NOT_NEWER;
 #endif
+#if TC_WORM_VM
+  // Worm VM v2's certified mark (plan, step 3: the accepted import's Mark, wired apart from the guard): the same rule,
+  // on the v2 state's own oracle position. 17 is the guard's MARK_NOT_NEWER (tc.cuh's reason list).
+  if (reason == OK && tx.op == settle::OP_ORACLE_PRICE && s.worm_vm_mark_n && tx.target <= s.worm_vm_mark_n)
+    reason = 17;
+#endif
   uint32_t rested = 0; uint64_t notional = 0;
 #if TC_CREDIT
   // A settlement's shortfall D in its outcome (fills low, filled high: docs/markets.md).
@@ -172,6 +191,14 @@ static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Gen
     notional = tx.reserved[0];
   } else
 #endif
+#if TC_CREDIT && TC_ORACLE_CASH
+  if (reason == OK && tx.op == settle::OP_HOUSE_REVENUE) {
+    // The house's revenue (docs/oracle.md): the credit owner's row and the total down by the amount,
+    // oracle_in = n; the outcome's notional is the amount. The book does not move.
+    settle::house_revenue_apply(s.market, tx);
+    notional = tx.reserved[0];
+  } else
+#endif
   if (reason == OK) {
     if (tx.op == settle::OP_CLOSE || tx.op == settle::OP_SETTLE) {
       settle::empty_book_scalar(s.market, rested, notional);
@@ -185,7 +212,23 @@ static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Gen
       if (tx.op == settle::OP_SETTLE) amount = s.market.short_d;
 #endif
     }
-#if TC_WORM_GUARD && !TC_MAKER_SLOTS
+#if TC_WORM_VM
+    else if (tx.op == settle::OP_ORACLE_PRICE) {
+      // The v2 bank's mark (a tick: coreb's domain check refuses a tick of 0 or 1023 at the next WORM_TICK, so a mark
+      // there never prices a fill) and its oracle position; the outcome's notional carries the tick.
+      s.worm_vm_mark_n = tx.target;
+      tc_worm::coreb::set_mark(s.worm_vm, uint16_t(settle::oracle_tick(s.settle.terms, tx.reserved[0])), true);
+      notional = settle::oracle_tick(s.settle.terms, tx.reserved[0]);
+#if TC_WORM_GUARD
+      // The guard's mark too, as its own branch below sets it.
+      worm::Table& t = s.worm;
+      t.mark = {};
+      t.mark.n = tx.target; t.mark.position = s.market.executed + 1;
+      t.mark.tick = uint16_t(settle::oracle_tick(s.settle.terms, tx.reserved[0])); t.mark.present = 1;
+      worm::mark_changed(t);
+#endif
+    }
+#elif TC_WORM_GUARD && !TC_MAKER_SLOTS
     else if (tx.op == settle::OP_ORACLE_PRICE) {
       // The worm guard's oracle mark (worm.cuh Mark, reference): the tick, its oracle position and this event's
       // position; the table's digest moves with it. The outcome's notional carries the tick.

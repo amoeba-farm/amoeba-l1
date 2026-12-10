@@ -1,0 +1,103 @@
+{
+  "schema": "amoeba.l1.board.v1",
+  "product": "BATX",
+  "quarter": "2027-Q1",
+  "title": "BATX 2027-Q1: the Heads board as on Solana, open to users' heads",
+  "provenance": {
+    "generator": "tensor/model/boards/from_heads_molds.py",
+    "molds": "oracle/governance/channel_molds.v1.json",
+    "moldsSha256": "d8311ecaf0678196ede01d3cc10d9e7bbacaeafdcacd62b4a6bfe6625c694d8c",
+    "params": "futures/ops/fixtures/heads-mainnet-params.proposed.json"
+  },
+  "params": {
+    "note": "Solana mainnet Heads parameters (futures/ops/fixtures/heads-mainnet-params.proposed.json), unchanged: USDC in base units (6 decimals), AMBA in atoms (9 decimals).",
+    "slashRateBps": 1000,
+    "maxStrikes": 2,
+    "proposerSlashBps": 10000,
+    "prizeCutBps": 2000,
+    "baseFillPrize": 5000000,
+    "fillPrizeSlopePpb": 0,
+    "baseUpdatePrize": 1000000,
+    "updatePrizeSlopePpb": 0,
+    "claimBond": 5000000,
+    "challengeBond": 5000000,
+    "challengeWindowSecs": 86400,
+    "challengeExtensionSecs": 21600,
+    "headTtlSecs": 1209600,
+    "cooldownSecs": 1209600,
+    "minDelegators": 1,
+    "minLiveSources": 3,
+    "minSettleWeight": 100000000000000,
+    "alphaBps": 0,
+    "floorPost": 50000000000000,
+    "betaBps": 5000,
+    "floorActivate": 100000000000000
+  },
+  "items": [
+    {
+      "key": "LFP_STORAGE",
+      "bucketId": "4c46505f53544f52414745000000000000000000000000000000000000000000",
+      "weightBps": 4000,
+      "mixBps": [
+        1500,
+        3300,
+        5200
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "CNY per Wh of rated cell energy, new LFP prismatic energy-storage cell, China domestic market, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "CNY per Wh of rated cell energy, new LFP prismatic energy-storage cell, China domestic market, cell maker \u2192 vehicle OEM or energy-storage integrator purchase not under an LTA, delivered during the observation month, price fixed during this negotiation period or tender award.",
+        "lta": "CNY per Wh of rated cell energy, new LFP prismatic energy-storage cell, China domestic market, price in effect for deliveries during the observation month under a supply agreement of \u2265 1 year with committed volume, price set by the agreement's formula indexed to published battery-grade lithium carbonate prices, reset monthly or quarterly as the agreement states, within any agreed band. Evidence shows the price in effect, the period it covers, the next reset date, any floor/ceiling, and the price formula with the index readings it used."
+      }
+    },
+    {
+      "key": "LFP_EV",
+      "bucketId": "4c46505f45560000000000000000000000000000000000000000000000000000",
+      "weightBps": 3000,
+      "mixBps": [
+        500,
+        2300,
+        7200
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "CNY per Wh of rated cell energy, new LFP prismatic electric-vehicle cell, China domestic market, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "CNY per Wh of rated cell energy, new LFP prismatic electric-vehicle cell, China domestic market, cell maker \u2192 vehicle OEM or energy-storage integrator purchase not under an LTA, delivered during the observation quarter, price fixed during this negotiation period or tender award.",
+        "lta": "CNY per Wh of rated cell energy, new LFP prismatic electric-vehicle cell, China domestic market, price in effect for deliveries during the observation quarter under a supply agreement of \u2265 1 year with committed volume, price set by the agreement's formula indexed to published battery-grade lithium carbonate prices, reset monthly or quarterly as the agreement states, within any agreed band. Evidence shows the price in effect, the period it covers, the next reset date, any floor/ceiling, and the price formula with the index readings it used."
+      }
+    },
+    {
+      "key": "TERNARY_PRISM_EV",
+      "bucketId": "5445524e4152595f505249534d5f455600000000000000000000000000000000",
+      "weightBps": 2000,
+      "mixBps": [
+        500,
+        2300,
+        7200
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "CNY per Wh of rated cell energy, new nickel-based ternary (NCM, NCA or NCMA) prismatic electric-vehicle cell, China domestic market, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "CNY per Wh of rated cell energy, new nickel-based ternary (NCM, NCA or NCMA) prismatic electric-vehicle cell, China domestic market, cell maker \u2192 vehicle OEM or energy-storage integrator purchase not under an LTA, delivered during the observation quarter, price fixed during this negotiation period or tender award.",
+        "lta": "CNY per Wh of rated cell energy, new nickel-based ternary (NCM, NCA or NCMA) prismatic electric-vehicle cell, China domestic market, price in effect for deliveries during the observation quarter under a supply agreement of \u2265 1 year with committed volume, price set by the agreement's formula indexed to published battery-grade lithium carbonate or hydroxide, nickel sulfate and cobalt sulfate prices, reset monthly or quarterly as the agreement states, within any agreed band. Evidence shows the price in effect, the period it covers, the next reset date, any floor/ceiling, and the price formula with the index readings it used."
+      }
+    },
+    {
+      "key": "TERNARY_POUCH_EV",
+      "bucketId": "5445524e4152595f504f5543485f455600000000000000000000000000000000",
+      "weightBps": 1000,
+      "mixBps": [
+        1000,
+        2800,
+        6200
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "CNY per Wh of rated cell energy, new nickel-based ternary (NCM, NCA or NCMA) pouch electric-vehicle cell, China domestic market, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "CNY per Wh of rated cell energy, new nickel-based ternary (NCM, NCA or NCMA) pouch electric-vehicle cell, China domestic market, cell maker \u2192 vehicle OEM or energy-storage integrator purchase not under an LTA, delivered during the observation quarter, price fixed during this negotiation period or tender award.",
+        "lta": "CNY per Wh of rated cell energy, new nickel-based ternary (NCM, NCA or NCMA) pouch electric-vehicle cell, China domestic market, price in effect for deliveries during the observation quarter under a supply agreement of \u2265 1 year with committed volume, price set by the agreement's formula indexed to published battery-grade lithium carbonate or hydroxide, nickel sulfate and cobalt sulfate prices, reset monthly or quarterly as the agreement states, within any agreed band. Evidence shows the price in effect, the period it covers, the next reset date, any floor/ceiling, and the price formula with the index readings it used."
+      }
+    }
+  ],
+  "sources": []
+}

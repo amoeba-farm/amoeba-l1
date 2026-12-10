@@ -251,8 +251,9 @@ def endpoint(args):
         from worm_host import Worm
         operator_ipv4 = os.getenv('TC_TERM_OPERATOR_IPV4', '127.0.0.1')
         if open_clients and operator_ipv4 and Worm.has(gpu, 'tc_term_worm_operator'):
-            # The operator worm rows are recorded as sent by (docs/transactions.md; a
-            # TC_WORM_GUARD and TC_OPEN_CLIENTS ordering cubin): their replies, certificates and row proofs go there.
+            # The operator worm rows are recorded as sent by (docs/transactions.md; a TC_WORM_GUARD or TC_WORM_VM, and
+            # TC_OPEN_CLIENTS, ordering cubin): their replies, certificates and row proofs go there (the v2 tick
+            # groups' rows too).
             # Default: the gateway's own socket (--service-port). TC_TERM_OPERATOR_IPV4= (empty) leaves it unset, and
             # the leader then refuses worm sections (placement stats `no_operator`) instead of stopping (error 140).
             from bridge.udp_bridge_lib import addr_n, port_n
@@ -507,6 +508,8 @@ def run(args):
                         continue
                     env = test_preload(public_endpoint_environment(dict(os.environ)))
                     env.setdefault('TC_STACK_BYTES', '12288')
+                    if i == 4 and env.get('TC_STACK_BYTES_CLIENT'):
+                        env['TC_STACK_BYTES'] = env['TC_STACK_BYTES_CLIENT']   # the client role: the ordering module
                     argv = [str(args.cubin), str(args.bridge), '--role', str(i), '--directory', '{run}',
                             '--timeout', str(args.timeout), '--stream-ranges', str(range_count),
                             '--prepare-policy', args.prepare_policy, '--range-interval-ms', str(args.range_interval_ms),
@@ -544,6 +547,10 @@ def run(args):
                 # The measured deepest fixture frame is 5,440 bytes. Retain
                 # headroom while several independent contexts share a card.
                 env.setdefault('TC_STACK_BYTES', '12288')
+                # TC_STACK_BYTES_CLIENT (a spot bundle's): the client role (4) loads the ordering module only, whose
+                # frames are shallower than the sink's: its own stack, so its card reserves less (pinned/build.sh).
+                if i == 4 and env.get('TC_STACK_BYTES_CLIENT'):
+                    env['TC_STACK_BYTES'] = env['TC_STACK_BYTES_CLIENT']
                 cmd = [sys.executable, '-B', __file__, str(args.cubin), str(args.bridge), '--role', str(i),
                        '--directory', str(directory), '--timeout', str(args.timeout), '--stream-ranges', str(range_count),
                        '--prepare-policy', args.prepare_policy, '--range-interval-ms', str(args.range_interval_ms)]

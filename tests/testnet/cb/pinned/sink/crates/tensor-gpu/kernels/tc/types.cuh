@@ -127,12 +127,26 @@ constexpr uint8_t OP_TRANSFER_OUT = 12, OP_TRANSFER_IN = 13;
 // amount in reserved[0]; amount <= free, the row and the total down by it, oracle_in up by it. Open phase only.
 constexpr uint8_t OP_ORACLE_IN = 11;
 #endif
+#if TC_SPOT
+// The spot market's committed row (docs/markets.md): what the account holds of
+// the base (AMBA, 10^-9 units) and of the quote (USDC, 10^-6 units), and each asset's bridge counters (received: the
+// total a deposit carried, so a resend credits nothing; sent: the withdrawals' total).
+struct SpotBalance {
+  int64_t base, quote;
+  uint64_t base_received, base_sent, quote_received, quote_sent;
+};
+static_assert(sizeof(SpotBalance) == 48, "the spot row is 48 bytes");
+using Balance = SpotBalance;
+// A cash op's asset, in its side.
+constexpr uint8_t ASSET_QUOTE = 0, ASSET_BASE = 1;
+#else
 // The committed account row (spec section 2): collateral replaces cash_ticks.
 struct Balance {
   int64_t net_lots, collateral;
   uint64_t sent, received;
 };
 static_assert(sizeof(Balance) == 32, "the collateral row is 32 bytes");
+#endif
 // Per account, NOT committed: the sums of its resting orders (bid lots, sum of
 // price times lots over bids, the same over asks). A function of the book:
 // every path that changes the book keeps them, co_rebuild recomputes them.
@@ -172,7 +186,18 @@ struct MarketState {
 #endif
 #if TC_COLLATERAL
   CoAgg agg[ACCOUNTS];        // not committed: the resting sums (co_rebuild)
+#if TC_SPOT
+  // Committed in the market header: each asset's total (only deposits and withdrawals move them) and the grid, a tick
+  // p costing grid_lo + p * grid_step quote units a lot of grid_lot base units (genesis economics).
+  uint64_t total_base, total_quote;
+  uint64_t grid_lo, grid_step, grid_lot;
+  // The term's roll input (committed in the market header): its fills' lots and lots x tick, u128 as [low, high],
+  // over every fill but those whose taker and maker are one account (a self fill moves nothing); the opening
+  // zeroes them. The term's end rolls the grid on their volume-weighted tick (spot_roll_tick).
+  uint64_t roll_lots[2], roll_ticks[2];
+#else
   uint64_t total_collateral;  // committed in the market header
+#endif
   uint32_t test_faucet;       // genesis flag (bound by the genesis state's rows, not hashed itself)
   uint32_t co_pad;
 #if TC_MARKET_TRANSFER

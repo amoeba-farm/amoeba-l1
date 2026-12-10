@@ -22,13 +22,20 @@ from service_wire import (
     COMPACT_REPLY_TAG, COMPACT_ROW, FRAME_HEADER, KEY_PART, OP_DEPOSIT, OP_WITHDRAW, OPEN, OPEN_REFUSED_NOT_TAKEN,
     ORPHAN_KEEP_S, OUTCOME_FIELDS, OVERTAKEN_S, PENDING_KEYS, REPAIR_AFTER_S, repair_probe, REPLY_ROWS,
     REPLY_WAIT_S, RESEND_AFTER_S, RESENDS, RETRY, RING_KEEP_RANGES, RING_KEEP_S, RING_PRUNE_PLACED, ROLLOVER_MARGIN,
-    submission, trade_signed, UNPLACED_RANGES, UNPLACED_S, verify_certificate
+    submission, trade_signed, UNPLACED_RANGES, UNPLACED_S, verify_certificate, leader_row_record, LEADER_ROW_WHAT,
+    WORM_REFUSED, WORM_VM_KINDS, WORM_VM_LEADER_KINDS
 )
-from service_market import Pending
+from service_market import Pending, WormVm
+from service_guard import guard_of
 import fixture as F
 import genesis as G
 import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the validators
+import bridge as B  # this folder: the bridge; its state files' save_json
 import row_proofs as RP  # this folder: a reply row against its range's certified receipt root
+
+# The rows the replay applied, kept per term by position for a late second reply of the same row (commit): at most this
+# many, oldest out.
+APPLIED_KEEP = 4096
 
 
 class ChainLink:
@@ -101,9 +108,7 @@ class ChainLink:
         key's root named to its slot (Hub.reserve), so free-account hands the key that slot for its OPEN."""
         if self.funding.get(account) != public:
             self.funding[account] = public
-            draft = self.root / 'funding.tmp'
-            draft.write_text(json.dumps({str(a): k.hex() for a, k in self.funding.items()}))
-            draft.replace(self.root / 'funding.json')
+            B.save_json(self.root / 'funding.json', {str(a): k.hex() for a, k in self.funding.items()})
         self.hub.reserve(account, public)
 
     # -- keys and requests (the gateway's TEST keys: legacy signing only) --
@@ -200,6 +205,9 @@ class ChainLink:
             out |= {a for a, (net, collateral, sent, received) in enumerate(rows)
                     if net or sent or received or collateral != self.allocation}
             out |= {r['account'] for r in opening.get('resting', [])}
+            spot = opening.get('spot') or {}
+            out |= {a for a, row in enumerate(zip(*(spot.get(k) or () for k in ('base', 'baseReceived', 'baseSent'))))
+                    if any(row)}
         return sorted(a for a in out if 0 <= a < G.ACCOUNTS)
 
     def ensure_session(self, account):
@@ -230,23 +238,38 @@ class ChainLink:
                 term.granting.pop(account, None)
             event.set()
 
-    def cash(self, account, kind, amount, destination=None):
+    def cash(self, account, kind, amount, destination=None, asset=0):
         """A root-signed deposit (`amount` = the account's total moved into this market) or withdraw (to the
         32-byte `destination` it commits to, or to cash). Its root nonce continues the account's carried cursor
-        (root_nonce)."""
+        (root_nonce). `asset`: a spot market's (its side: 0 USDC, 1 AMBA); a futures market's is 0."""
         nonce = self.root_nonce(account)
         signed = cash_signed(self.market_id, self.term.chain, account, nonce,
-                             OP_DEPOSIT if kind == 'deposit' else OP_WITHDRAW, amount, destination)
+                             OP_DEPOSIT if kind == 'deposit' else OP_WITHDRAW, amount, destination, asset)
         return F.finish(signed, self.root_sign(account, signed))
 
-    def counters(self, account):
-        """(received, sent) of the account in this market: the open term's replay, else the last term's end."""
+    def counters(self, account, asset='USDC'):
+        """(received, sent) of the account's `asset` in this market: the open term's replay, else the last term's end
+        (USDC only: a spot market's AMBA counters come from its open term)."""
         if self.term:
-            row = self.term.market.book.rows[account]
-            return row[3], row[2]
+            return self.term.market.counters(account, asset)
+        if asset != 'USDC':
+            return 0, 0
         if self.last_counters:
             return self.last_counters[0][account], self.last_counters[1][account]
         return 0, 0
+
+    def amba_counters(self, account):
+        """(received, sent) of the account's bridged AMBA in this market's worm VM v2 bank (bank.cuh amba[owner]: worm
+        stake from bridged AMBA, docs/worm.md): what kind-23 WORM_FUNDs credited and FUNDS_OUT
+        sent back, as the replies show the bank (service_market.WormVm `amba`: owner -> {received, sent}). (0, 0) for
+        none, a market with no v2 bank, or between terms."""
+        if self.term is not None and getattr(self.term.market, 'spot', False):
+            return self.term.market.counters(account, 'AMBA')     # a spot market's base side (service_spot.py)
+        vm = self.term.market.worm_vm if self.term else None
+        row = (getattr(vm, 'amba', None) or {}).get(account)
+        if not row:
+            return 0, 0
+        return (int(row['received']), int(row['sent'])) if isinstance(row, dict) else (int(row[0]), int(row[1]))
 
     def reset_queues(self):
         """The reply queues (bounded work a reply, so a flood of relayed requests cannot stall the hub lock): applied
@@ -335,6 +358,13 @@ class ChainLink:
                 r['rows'].add(first + i)
                 r['ids'][first + i] = identity
                 pend = self.pending.get(identity)
+                if pend is None and admission == APPLIED and row[41] in WORM_VM_LEADER_KINDS:
+                    # Worm VM v2: the leader's TICK row, whose client is the operator (this gateway's socket):
+                    # registered here from its reply, so the replay takes its positions (Market.leader_row: its own
+                    # and its placements', 1 + its rested).
+                    pend = self.leader_pending(term, identity, row, position, now)
+                    if pend is None:
+                        continue
                 if pend is None and identity in self.worm_dropped:
                     # A section taken as never placed was placed after all (its replies lost longer than OVERTAKEN_S):
                     # registered again, in time unless the replay passed its position (replay_fault counts that).
@@ -380,6 +410,42 @@ class ChainLink:
                 pend.reply = reply
                 replies.append(pend)
         self.commit(replies)
+
+    def leader_pending(self, term, identity, row, position, now):
+        """A Pending for a leader row whose applied reply came (Worm VM v2: WORM_TICK; this gateway never sent it and
+        never has its bytes: the TICK's leader-stamped time and its number are in no reply). Its request is the ledger's
+        stand-in (service_wire.leader_row_record: the row's identity, kind and code, the orders it placed), which the
+        replay applies (Market.leader_row: positions P .. P + code) and a restart's replay reads back from the ledger.
+        None when the replay is past its position already (a repaired copy of a row it applied, or one it passed). Hub
+        lock held."""
+        if position <= term.market.position:
+            return None
+        kind, code = row[41], struct.unpack_from('<I', row, 56)[0]
+        pend = self.make_pending(identity, leader_row_record(identity, kind, self.market_id, code), None,
+                                 LEADER_ROW_WHAT[kind])
+        pend.sent = now
+        self.pending[identity] = pend
+        return pend
+
+    def worm_vm_model(self, term):
+        """The term's v2 bank as the replies show it (service_market.WormVm), opened before the term's first row as
+        the validators open theirs: from the bank its opening carries (the manifest's `worm_vm`), else from this
+        market's TC_TERM_WORM_VM_OPEN (Chain.worm_vm_spec); None on a market with neither and no v2 row. A carried
+        section this gateway cannot read leaves an empty view (`carryError`), never a stop. Hub lock held."""
+        m = term.market
+        if m.worm_vm is not None:
+            return m.worm_vm
+        carried, spec = term.manifest.get('worm_vm'), getattr(self, 'worm_vm_spec', None)
+        if carried:
+            try:
+                m.worm_vm = WormVm.from_carried(carried, self.market_id)
+            except (ImportError, ValueError, KeyError, TypeError, struct.error) as error:
+                m.worm_vm = WormVm()
+                m.worm_vm.carry_error = str(error) or type(error).__name__
+                self.log('worm-vm-carried-unread', term=term.number, error=m.worm_vm.carry_error)
+        elif spec:
+            m.worm_vm = WormVm(spec)
+        return m.worm_vm
 
     def prune_ring(self, term, now):
         """The range ring: drop the reply state of old ranges (their rows, certificates, row proof parts), so the
@@ -524,9 +590,34 @@ class ChainLink:
             return 'refused'
         parts = term.proof_parts.get(key)
         proof = parts.proof() if parts else None
-        if proof is None:
+        kind = reply['raw'][41]
+        leader = pend.what in LEADER_ROW_WHAT.values()
+        if leader and proof is None and RP.WORM_VM_PROVEN:
+            # A leader row (the TICK): the leader's sink proves it to its client, the operator (this gateway's socket),
+            # in a TC/api-proof/v3 batch carrying its bytes' two leader fields; it waits for that proof as any row does.
             return 'wait'
-        ok, why = RP.verify_row(pend.request, reply['raw'], proof, bytes.fromhex(term.certs[k]['receiptRoot']))
+        if leader and (proof is None or proof.get('group') is None):
+            # A leader row: certified (its position lies inside its range's certified anchor), and with no proof that
+            # carries its bytes' two leader fields (TC/api-proof/v3) it cannot be proven here; it only takes its
+            # position (the replay cannot run the VM). See the slices record, "Slice 3 (gateway and proofs)".
+            term.vm_unproven += 1
+            reply['proof'] = None
+            return 'ok'
+        if proof is None:
+            if kind in WORM_VM_KINDS and not struct.unpack_from('<I', reply['raw'], 44)[0] and not RP.WORM_VM_PROVEN:
+                # An applied v2 row of an account (control 0; a paired root's opening, AWAITING_BACKUP, is a control
+                # leaf the sink proves as before): the leader's sink builds no proof of it yet (its leaf binds the
+                # manifest head after it, which neither the reply nor today's proofs carry): released on its
+                # certificate, counted unproven.
+                term.vm_unproven += 1
+                reply['proof'] = None
+                return 'ok'
+            return 'wait'
+        request = pend.request
+        if leader:
+            request = RP.leader_row_request(term.chain, self.market_id, kind, proof['group'], proof['time'])
+        ok, why = RP.verify_row(request, reply['raw'], proof, bytes.fromhex(term.certs[k]['receiptRoot']),
+                                getattr(self, 'spot', False))
         if not ok:
             term.proof_refused[why] = term.proof_refused.get(why, 0) + 1
             term.proof_refused_rows.add(key)
@@ -537,12 +628,17 @@ class ChainLink:
                      reason=why)
             return 'refused'
         if getattr(self.hub, 'shared', None):
-            if proof['leaf'] + 1 == proof['leaves']:
-                term.cut_position = max(getattr(term, 'cut_position', 0), reply['position'])
+            # The range's last leaf: its last row's, or, after an applied TICK at P whose tick placed n orders, its last
+            # placement's (P + n, no row of its own: the replay's position after the TICK).
+            placed = RP.tick_placements(reply['raw'])
+            if proof['leaf'] + 1 + placed == proof['leaves']:
+                term.cut_position = max(getattr(term, 'cut_position', 0), reply['position'] + placed)
         term.proven += 1
         term.proven_positions[reply['position']] = reply['raw'][:32]
         reply['proof'] = dict(leaf=proof['leaf'], leaves=proof['leaves'], fills=proof['fills'],
                               arrival=proof['arrival'], slot=proof['slot'])
+        if proof.get('head') is not None:
+            reply['proof']['manifestHead'] = proof['head'].hex()     # a v2 row's: the bank's after it, proven
         if self.args.record_row_proofs and term.proven <= self.args.record_row_proofs:
             with (term.directory / 'row-proofs.jsonl').open('a') as f:
                 f.write(json.dumps(dict(request=pend.request.hex(), row=reply['raw'].hex(),
@@ -677,6 +773,7 @@ class ChainLink:
             term = self.term
             if term is None:
                 return
+            self.worm_vm_model(term)
             for pend in pends:
                 if pend.reply and pend.reply['admission'] == APPLIED and not pend.done.is_set() and not pend.queued:
                     pend.queued = True
@@ -691,10 +788,29 @@ class ChainLink:
                 position = q.reply['position']
                 self.pass_dropped(term)
                 if position <= term.market.position:
+                    heapq.heappop(self.ready_by_position)
+                    applied = term.__dict__.get('applied_rows', {}).get(position)
+                    if applied is not None and applied[0] == q.identity:
+                        # The same certified row the replay already applied at this position, under another Pending:
+                        # the public archive's (SharedUsdc.import_range read it before this gateway registered it, as
+                        # a house worm row adopted from its log afterwards), or an earlier copy of identical bytes (the
+                        # relay sends a transfer certificate again until it is credited). Applied once, with every
+                        # effect then; this is a second reply of that row, with its outcome.
+                        q.reply['outcome'] = applied[1]
+                        q.done.set()
+                        del self.pending[q.identity]
+                        continue
                     # A row of ours at a position the replay has passed: it was skipped as another client's. Never
                     # applied out of order (nor the replay moved back): counted, and its reply still released (its
                     # certificate and proof were checked).
-                    heapq.heappop(self.ready_by_position)
+                    if q.what in LEADER_ROW_WHAT.values():
+                        # A leader row the replay passed as another client's (its reply came late): the replay could
+                        # only have taken its positions. Counted, never a mismatch.
+                        term.vm_passed += 1
+                        term.market.vm().leader_row(position, q.request[64], struct.unpack_from('<I', q.request, 76)[0])
+                        q.done.set()
+                        del self.pending[q.identity]
+                        continue
                     self.replay_fault(term, q, f'passed at {term.market.position}')
                     continue
                 if position != term.market.position + 1:
@@ -717,22 +833,49 @@ class ChainLink:
                     self.replay_fault(term, q, str(error))
                     continue
                 q.reply['outcome'] = outcome
+                if outcome['kind'] in ('vm-register', 'vm-control'):
+                    guard_of(self).after_worm_row(self, term)     # a blob arena near full asks for the next term
                 term.applied_range = q.reply['range']
+                done = term.__dict__.setdefault('applied_rows', {})     # for a second reply of this row (above)
+                done[position] = (q.identity, outcome)
+                if len(done) > APPLIED_KEEP:
+                    done.pop(next(iter(done)))
                 if getattr(self.hub,'shared',None) and outcome['kind'] in ('open','root-change'):
                     term.__dict__.pop('shared_authorities',None)
                 elif outcome['kind'] == 'open':
                     account = struct.unpack_from('<I', q.request, 72)[0]
                     self.hub.bind(account, term.market.authority.opened[account])
-                elif outcome['kind'] == 'bridge-in' and BV.deposit_key_hash(q.request) is not None:
-                    # An opening deposit (bridge_chain.cuh): the slot is funded for the key its pending pair holds.
+                elif (outcome['kind'] == 'bridge-in' and BV.deposit_key_hash(q.request) is not None) or (
+                        outcome['kind'] == 'bridge-in-amba' and BV.fund_key_hash(q.request) is not None):
+                    # An opening deposit (bridge_chain.cuh; a spot market's AMBA one too, service_spot.py): the slot is
+                    # funded for the key its pending pair holds.
                     account = struct.unpack_from('<I', q.request, 72)[0]
-                    key = term.market.authority.joined(BV.deposit_key_hash(q.request), account)
+                    key = term.market.authority.joined(q.request[F.HEADER_BYTES + 8:F.HEADER_BYTES + 40], account)
                     if key is not None and term.market.authority.funded_for(account):
                         self.fund(account, key)
                 chain = q.reply['chain']
                 control = outcome['kind'] in ('grant', 'revoke', 'key', 'open', 'backup', 'slh-part', 'root-change')
-                if (chain['control'] != outcome['control'] if control else
-                        any(chain[f] != outcome[f] for f in OUTCOME_FIELDS)):
+                v2 = outcome['kind'].startswith('vm-')
+                if v2:
+                    # An applied v2 row (worm_vm_auth.cuh worm_vm_leaf): control 0, the head's status 2, filled = its
+                    # kind, its code in rested (a part staged 0 or already 1, REGISTER's parts, the orders a PAUSE or a
+                    # whole withdrawal cancelled, the orders a TICK placed): the chain's, kept.
+                    outcome['code'] = chain['rested']
+                    differs = (chain['control'] != 0 or chain['status'] != RP.CONTROL_STATUS
+                               or chain['filled'] != outcome['wire_kind'] or chain['kind'] != outcome['wire_kind'])
+                else:
+                    differs = (chain['control'] != outcome['control'] if control else
+                               any(chain[f] != outcome[f] for f in OUTCOME_FIELDS))
+                vm = term.market.worm_vm
+                if differs and not v2 and vm is not None and vm.book_from is not None and position > vm.book_from:
+                    # After the first applied TICK the replay's book lacks the worms' orders and the ticks'
+                    # fills (the VM's, which it does not run): a difference here is the replay's, counted apart.
+                    term.vm_mismatches += 1
+                    if term.vm_first_mismatch is None:
+                        term.vm_first_mismatch = f'position {position}: chain {chain} replay {outcome}'
+                        self.log('outcome-mismatch-after-worm-vm', position=position, chain=chain, replay=outcome,
+                                 book_from=vm.book_from)
+                elif differs:
                     term.mismatches += 1
                     term.error = term.error or f'position {position}: chain {chain} replay {outcome}'
                     self.log('outcome-mismatch', position=position, chain=chain, replay=outcome)
@@ -745,6 +888,10 @@ class ChainLink:
                         self.log('transfer-fact-mismatch', position=position, reason=str(error))
                 term.ledger.write(json.dumps(dict(position=position, range=q.reply['range'],
                                                   ms=q.reply['ms'], request=q.request.hex(), what=q.what)) + '\n')
+                if q.what in LEADER_ROW_WHAT.values():
+                    q.done.set()                 # a leader row: nothing of the oracle's, the pool's or an account's
+                    del self.pending[q.identity]
+                    continue
                 if self.oracle is not None:
                     self.oracle.committed(position, q.request, outcome)
                 if self.hub.credit is not None:
@@ -763,6 +910,9 @@ class ChainLink:
                 self.pending.pop(pend.identity, None)
                 if pend.what == 'relay-open' and pend.reply['admission'] not in OPEN_REFUSED_NOT_TAKEN:
                     self.open_refused.add(pend.account)
+                if pend.reply['admission'] == WORM_REFUSED:
+                    # A v2 rule refused it (no position, no nonce used): its class and code, for the market's view.
+                    term.market.vm().refused(pend.reply['chain']['control'])
                 self.log('refused', account=pend.account, admission=pend.reply['admission'], what=pend.what)
             if term.ring:
                 # No automatic rollover: the ring never runs out of ranges. Placement times are kept only for
@@ -905,7 +1055,8 @@ class ChainLink:
                     if o['position'] is not None and o['position'] > term.market.position:
                         # A row of ours (its position holds the replay meanwhile) whose request never came.
                         self.log('orphan-expired', position=o['position'], range=o['range'])
-                resend = [q for q in self.pending.values() if q.reply is None and q.what not in ('grant', 'worm-place', 'worm-vote')
+                resend = [q for q in self.pending.values() if q.reply is None and q.what not in (
+                              'grant', 'worm-place', 'worm-vote', *LEADER_ROW_WHAT.values())
                           and now - q.sent > RESEND_AFTER_S and q.attempts <= RESENDS]
                 waiting = [q for q in self.pending.values() if q.reply is None and now - q.sent > REPAIR_AFTER_S]
                 if not waiting:
@@ -1030,7 +1181,9 @@ class ChainLink:
         self.ensure_session(account)
         return self._submit(account, request, what, wait)
 
-    def _submit(self, account, request, what, wait=REPLY_WAIT_S):
+    def _submit(self, account, request, what, wait=REPLY_WAIT_S, client=False):
+        """`client`: a client's request (the relay), refused (service_guard.Refused) when it would take one of the
+        chain's per-term budgets past its gateway limit; every request is counted in flight."""
         pend = Pending(hashlib.sha256(request).digest(), request, account, what)
         with self.hub.lock:
             # The same bytes still in flight (no reply yet, or its reply held for its certificate or proof): waited on
@@ -1043,6 +1196,7 @@ class ChainLink:
             if existing is not None and not existing.done.is_set():
                 pend = existing
             else:
+                guard_of(self).admit(self, pend, client)
                 self.pending[pend.identity] = pend
         if pend.held_at is None:
             self.send(pend)

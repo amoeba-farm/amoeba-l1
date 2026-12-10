@@ -255,6 +255,24 @@ static __device__ __noinline__ void chain(const auth::State<R,S,H>* s, Work<R,S,
   }
 }
 
+// The execution walk owns separate result and admission arrays. Other callers
+// keep their row-shaped outputs, including the zeroed per-event hash.
+struct WalkOutputs {
+  auth::Result* results;
+  auth::Admission* admissions;
+  uint32_t* stop;
+  struct Row { auth::Result& result; auth::Admission& admission; };
+  TC_FN Row operator[](uint32_t i) const { return {results[i], admissions[i]}; }
+};
+template<class Out>
+TC_FN void finish_output(Out* rows, uint32_t i) {
+  for (auto& byte : rows[i].hash) byte = 0;
+}
+TC_FN void finish_output(WalkOutputs rows, uint32_t i) {
+  if (rows.admissions[i] == auth::CORRUPT_STATE || rows.admissions[i] == auth::CAPACITY_UNAVAILABLE)
+    atomicOr(rows.stop, 1u);
+}
+
 // One request admitted by apply_with itself (a barrier, or a run that falls back), as the
 // in-order loop does it.
 template<uint32_t R,uint32_t S,uint32_t H>
@@ -271,9 +289,10 @@ TC_FN const auth::SessionTable* prepared_table(const Work<R,S,H>& work, const Ve
 
 template<bool Deferred,uint32_t R,uint32_t S,uint32_t H,typename Out,typename W>
 static __device__ __noinline__ void serial_one(auth::State<R,S,H>* s, const auth::Genesis<R>* genesis, const auth::Request* requests,
-    uint32_t i, Out* outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch,
+    uint32_t i, Out outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch,
     bool grant_barrier = false) {
-  auto& out = outputs[i]; FactVerification fact{facts[i]}; DeferredExecution<W> execution{*w, i};
+  w->admit.scalar_admission = 1;  // apply_with can change the market and its kept trees directly.
+  auto&& out = outputs[i]; FactVerification fact{facts[i]}; DeferredExecution<W> execution{*w, i};
   const auto* grant_table = prepared_table(w->admit, facts[i], i);
   out.admission = auth::apply_with(*s, *genesis, requests[i].bytes, requests[i].length,
                                   out.result, scratch[0], fact, execution, grant_table,
@@ -285,8 +304,8 @@ static __device__ __noinline__ void serial_one(auth::State<R,S,H>* s, const auth
     w->admit.grant_changed = out.admission == auth::APPLIED && auth::grant_kind(out.result.kind) && !out.result.control;
   }
   ++w->applications;
-  if (Deferred) { out.error = 0; w->event_positions[i] = s->market.executed; w->event_trades[i] = w->trade_count; }
-  else for (unsigned k = 0; k < 32; ++k) out.hash[k] = 0;
+  if constexpr (Deferred) { out.error = 0; w->event_positions[i] = s->market.executed; w->event_trades[i] = w->trade_count; }
+  else finish_output(outputs, i);
 }
 
 #if defined(TC_ADMIT_DIAG) && TC_ADMIT_DIAG

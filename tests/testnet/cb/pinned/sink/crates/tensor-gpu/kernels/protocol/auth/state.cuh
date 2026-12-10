@@ -69,6 +69,14 @@ static_assert(offsetof(BackupContext, id) == 32 && offsetof(BackupContext, r_com
               offsetof(BackupContext, bytes) == 72 && offsetof(BackupContext, piece) == 72 + BACKUP_SIGNED_BYTES &&
               offsetof(BackupContext, opened) == BACKUP_COMMITTED && BACKUP_COMMITTED == 544,
               "a backup context's committed bytes (checkpoint_export.BACKUP_COMMITTED)");
+// The keys a term installed into this validator's key pools (falcon_keys, opened_keys and changed_keys: their
+// admission caps below and in falcon_scratch.cuh), counted as the consensus rules install them: each Falcon session key
+// the term's opening carried in or a grant that applies wrote, each OPEN that applies, each ROOT_CHANGE that applies.
+// Every validator's counts are equal (a discarded speculation's go with its state), and a pool's cap is checked against
+// them, never against how full the pool is (pool_alloc: a discarded speculation's entries stay there). NOT committed;
+// copied with the authority (copy_pending); zero at init, the opening sets falcon.
+struct PoolCounts { uint32_t falcon, opened, changed, pad; };
+static_assert(sizeof(PoolCounts) == 16, "the pool counts keep the state a multiple of 8 bytes");
 // Template sizes allocate prototype storage; they are not trading limits.
 // Commitment format 2 (docs/state-commitments.md). Consensus state is the
 // market, the nonce cursors, the sessions and the transcript. A market does not
@@ -145,11 +153,27 @@ template<uint32_t Roots, uint32_t Sessions, uint32_t Receipts> struct State {
   // The worm table (worm.cuh): committed, through its running digest (seal).
   worm::Table worm;
 #endif
+#if TC_WORM_VM
+  // Worm VM v2's bank (coreb::Bank: staged parts, owners' worm-stake funds, allocated sub-accounts, the registry with
+  // its states and ownership index, the mark, the tape). Committed through the
+  // manifest head each v2 event's leaf binds and, while a worm is active, the subroot seal folds into the authority.
+  // Copied with the state (copy_state and copy_live_bank copy it word for word).
+  tc_worm::coreb::Bank worm_vm;
+  // The market's v2 parameters (the opening's: worm/worm_vm_auth.cuh, the sink's tc_live_sink_worm_vm_open):
+  // max_tick_compute_units and initial_margin_bps.
+  // worm_vm_mark_n: the oracle position of the bank's mark (only a newer import replaces it; settle/chain_auth.cuh).
+  // worm_vm_open: 1 once the market's v2 opening is in the bank (tc_live_sink_worm_vm_open, or a carried opening's
+  // section: open_carried), 0 before; only then does the state export carry the bank and the opening digest bind it.
+  uint64_t worm_vm_units, worm_vm_mark_n;
+  uint32_t worm_vm_margin_bps, worm_vm_open;
+#endif
+  // The keys this term installed into the key pools (PoolCounts). Last, so every other offset is as it was.
+  PoolCounts pools;
 };
 // The pending keys copied by every thread of a group, in 8-byte words (the places that copy a state's authority
 // field by field copy these too); the caller supplies the barrier after it.
 // The opened root, the backup contexts with their tree and count, and the deprecated schemes lie right after them and
-// are copied with them.
+// are copied with them; so are the pool counts (PoolCounts), at the state's end.
 template<uint32_t R, uint32_t S, uint32_t H, typename Group>
 TC_FN void copy_pending(const State<R,S,H>& from, State<R,S,H>& to, Group group) {
   using St = State<R,S,H>;
@@ -163,6 +187,7 @@ TC_FN void copy_pending(const State<R,S,H>& from, State<R,S,H>& to, Group group)
   const uint64_t* f = reinterpret_cast<const uint64_t*>(from.pending);
   uint64_t* t = reinterpret_cast<uint64_t*>(to.pending);
   for (uint64_t i = group.rank(); i < bytes / 8; i += group.size()) t[i] = f[i];
+  if (!group.rank()) to.pools = from.pools;
 }
 template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN void copy_pending(const State<R,S,H>& from, State<R,S,H>& to) {
@@ -171,6 +196,7 @@ TC_FN void copy_pending(const State<R,S,H>& from, State<R,S,H>& to) {
   for (uint32_t i = 0; i < BACKUP_CONTEXTS; ++i) to.backup[i] = from.backup[i];
   for (uint32_t i = 0; i < 2 * BACKUP_CONTEXTS; ++i) for (uint32_t j = 0; j < 32; ++j) to.backup_nodes[i][j] = from.backup_nodes[i][j];
   to.backup_count = from.backup_count; to.deprecated = from.deprecated;
+  to.pools = from.pools;
 }
 // ---- Scheme deprecation (docs/keys-and-identity.md) ---------
 // A market's deprecated schemes: bit (1 << id) of State.deprecated. Effects (apply_key, apply_with):
@@ -246,10 +272,21 @@ TC_FN Key* pool_alloc(Key (&pool)[N], uint32_t& index, uint32_t& count, uint32_t
   return n && n <= N ? &pool[n - 1] : nullptr;
 }
 #ifndef TC_OPENED_KEY_POOL
-#define TC_OPENED_KEY_POOL 4096
+#define TC_OPENED_KEY_POOL 8192
+#endif
+// The OPENs a term may apply (PoolCounts.opened): one more is KEY_POOL_FULL (apply_key). Below the pool by the room a
+// discarded speculation's entries may take; no cap when the pool holds every account slot.
+#ifndef TC_OPENED_INSTALL_CAP
+#define TC_OPENED_INSTALL_CAP (TC_OPENED_KEY_POOL / 4 * 3)   // three quarters of the pool: 6,144 of 8,192
 #endif
 static_assert(TC_OPENED_KEY_POOL > 0);
 constexpr uint32_t OPENED_POOL_CAP = TC_OPENED_KEY_POOL < ACCOUNTS ? TC_OPENED_KEY_POOL : ACCOUNTS;
+static_assert(OPENED_POOL_CAP == ACCOUNTS || TC_OPENED_INSTALL_CAP < OPENED_POOL_CAP, "the opened keys' cap below the pool");
+#ifdef TC_BREAK_KEY_POOL_CAPS
+constexpr uint32_t OPENED_INSTALL_CAP = UINT32_MAX;   // Broken build: no cap (service/test_key_pools.py must catch it).
+#else
+constexpr uint32_t OPENED_INSTALL_CAP = OPENED_POOL_CAP == ACCOUNTS ? UINT32_MAX : TC_OPENED_INSTALL_CAP;
+#endif
 __device__ OpenedKey opened_keys_pool[OPENED_POOL_CAP];
 __device__ uint32_t opened_key_index[ACCOUNTS], opened_key_count;
 TC_FN OpenedKey* opened_key_ptr(uint32_t a) {
@@ -305,10 +342,21 @@ static_assert(sizeof(ChangedKey) % 16 == 0 && offsetof(ChangedKey, tag) == 4 && 
               offsetof(ChangedKey, account) + 4 == sizeof(ChangedKey),
               "a changed key's layout (checkpoint_export.CHANGED_ENTRY)");
 #ifndef TC_ROOT_CHANGE_POOL
-#define TC_ROOT_CHANGE_POOL 2048
+#define TC_ROOT_CHANGE_POOL 4096
+#endif
+// The ROOT_CHANGEs a term may apply (PoolCounts.changed): one more is KEY_POOL_FULL (apply_with), as for OPEN.
+#ifndef TC_CHANGED_INSTALL_CAP
+#define TC_CHANGED_INSTALL_CAP (TC_ROOT_CHANGE_POOL / 4 * 3)   // three quarters of the pool: 3,072 of 4,096
 #endif
 static_assert(TC_ROOT_CHANGE_POOL > 0);
 constexpr uint32_t CHANGED_POOL_CAP = TC_ROOT_CHANGE_POOL < ROOT_CHANGE_SLOTS * 2 ? TC_ROOT_CHANGE_POOL : ROOT_CHANGE_SLOTS * 2;
+static_assert(CHANGED_POOL_CAP == ROOT_CHANGE_SLOTS * 2 || TC_CHANGED_INSTALL_CAP < CHANGED_POOL_CAP,
+              "the changed keys' cap below the pool");
+#ifdef TC_BREAK_KEY_POOL_CAPS
+constexpr uint32_t CHANGED_INSTALL_CAP = UINT32_MAX;  // Broken build: no cap.
+#else
+constexpr uint32_t CHANGED_INSTALL_CAP = CHANGED_POOL_CAP == ROOT_CHANGE_SLOTS * 2 ? UINT32_MAX : TC_CHANGED_INSTALL_CAP;
+#endif
 __device__ ChangedKey changed_keys_pool[CHANGED_POOL_CAP];
 __device__ uint32_t changed_key_index[ROOT_CHANGE_SLOTS][2], changed_key_count;
 TC_FN ChangedKey* changed_key_ptr(uint32_t a, uint32_t way) {

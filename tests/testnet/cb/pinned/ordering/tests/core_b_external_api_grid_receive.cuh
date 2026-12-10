@@ -76,6 +76,10 @@ __device__ __noinline__ uint8_t classify(const transport::Frame& frame, const ui
   // A worm row (assemble_arrival's rule, then assemble_worm's refusals that hold whatever the state): a section that
   // parses is the scalar owner's; a WORM_PLACE, a section that does not parse, or no operator to answer: refused.
   uint8_t worm_row = tc_junk::NOT_WORM;
+#if TC_WORM_VM
+  // A v2 TICK row is the leader's alone (worm_vm_place_group): one a client sends is refused.
+  if (bytes == auth::HEADER_BYTES + 64 + 2 && auth::worm_vm_row(auth::read32(request + 64))) worm_row = tc_junk::WORM_REFUSED;
+#endif
 #if TC_WORM_GUARD
   if (bytes >= auth::HEADER_BYTES && worm::is_worm(request, bytes)) {
     worm::Parsed w;
@@ -619,6 +623,60 @@ TC_FN bool arrival_close_ready_worm() {
 }
 #else
 #define arrival_close_ready_worm arrival_close_ready   // the off build's text is v12's (tensor/worm/pp_sink.sh)
+#endif
+#if TC_WORM_VM
+// A range that closes with rows in it (natural or forced) takes a v2 TICK last (worm_vm_place_group: with room for its
+// placements), after any held worm section: the tick then sees the range's external events before it, as the plan's
+// step 1 orders them. One TICK a range: an empty lease asks twice in one turn (the close-only check, then the close),
+// and a range whose TICK went in (worm_vm_group_range = k + 1) takes no second one.
+// Ticks on an idle market (core_b_external_api_receive.cuh worm_vm_idle_ns): with nothing else to close a range (the
+// open range empty, no frame queued, nothing in flight: the guard's tests above), the leader forces a range holding
+// only a TICK, at most once per worm_vm_idle_ns and only while the driver has armed it (worm_vm_idle_from_ms).
+// It never takes a range a natural close would (an empty one only) nor the wait's close; worm_vm_idle_range marks that
+// range ready (k + 1) for the turn's second ask, as worm_forced_range does the guard's.
+__device__ uint64_t worm_vm_idle_at;
+__device__ uint32_t worm_vm_idle_range, worm_vm_group_range;
+TC_FN bool worm_vm_idle_close(uint32_t k) {
+  if (!worm_vm_room || !worm_vm_idle_ns || !arrival::enabled || !arrival::close_mode || arrival::cursor.index)
+    return false;
+  const uint64_t from_ms = atomicAdd(&worm_vm_idle_from_ms, 0ull);
+  if (!from_ms) return false;   // disarmed: no worm active and no stake due (a TICK would be refused)
+#if TC_SETTLEMENT
+  if (imports::pending()) return false;   // a range that ends with an import closes on its own
+#endif
+  if (k>=state.count || arrival::made[k] || !arrival::mixed(k)) return false;   // worm_vm_place_group: mixed ranges
+  if (bridge::load_volatile(endpoints[0].wire.in_head[1])!=state.taken) return false;   // a natural range follows
+  if (atomicAdd(&live.published,0u)!=k || atomicAdd(&live.verified_commit,0u)!=k || k>=atomicAdd(&live.count,0u))
+    return false;
+  const uint64_t now=now_ns();
+  if (now/1000000u<from_ms) return false;   // armed for a later time: the TICK stamped now would do nothing
+  if (worm_vm_idle_at && now-worm_vm_idle_at<worm_vm_idle_ns) return false;
+  worm_vm_idle_at=now;   // one attempt an interval (one that places nothing is counted once: held or no operator)
+  if (!worm_vm_place_group(k) || !arrival::cursor.index) return false;
+  worm_vm_idle_range=k+1; worm_vm_group_range=k+1; ++worm_vm_idle_groups;
+#if TC_CB_TERM_ARRIVAL_MIXED && TC_CB_TERM_MIXED_LEASE_CLOSE
+  arrival::wait_close = false;   // a forced idle range, never the wait's
+#endif
+  return true;
+}
+TC_FN bool arrival_close_ready_vm() {
+  const uint32_t k = arrival::cursor.k;
+  if (worm_vm_idle_range == k + 1 && arrival::cursor.index) {
+#if TC_CB_TERM_ARRIVAL_MIXED && TC_CB_TERM_MIXED_LEASE_CLOSE
+    arrival::wait_close = false;   // the forced idle range, never the wait's
+#endif
+    return atomicAdd(&live.published,0u)==k && atomicAdd(&live.verified_commit,0u)==k && k<atomicAdd(&live.count,0u);
+  }
+  if (arrival_close_ready_worm()) {
+    const uint32_t c = arrival::cursor.k;
+    if (arrival::enabled && arrival::cursor.index && worm_vm_group_range != c + 1 && worm_vm_place_group(c))
+      worm_vm_group_range = c + 1;
+    return true;
+  }
+  return worm_vm_idle_close(arrival::cursor.k);
+}
+#undef arrival_close_ready_worm
+#define arrival_close_ready_worm arrival_close_ready_vm
 #endif
 TC_FN void arrival_close_now() {
   ++arrival::close_attempts;

@@ -118,9 +118,9 @@ static __device__ __noinline__ bool mixed_sparse_nonces(const auth::State<R,S,H>
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ void project_grant_keys(const auth::State<R,S,H>& s, Work<R,S,H>& a,
     const auth::Request* requests, auth::Scratch* scratch, uint32_t begin, uint32_t grants, GridGroup grid) {
-  for (uint32_t b = grid.rank(); b < auth::PENDING_BUCKETS; b += grid.size()) {
+  for (uint32_t idx = grid.rank(); idx < a.pending_touched_count; idx += grid.size()) {
+    const uint32_t b = a.pending_touched[idx];
     uint32_t j = a.pending_head[b];
-    if (j == NO_CHAIN) continue;
 #if TC_CB_SLIM_LIVE_SINK
     auto& bucket = a.projected_buckets[b];
 #else
@@ -164,19 +164,24 @@ static __device__ __noinline__ void project_grant_keys(const auth::State<R,S,H>&
 }
 
 template<uint32_t R, uint32_t S, uint32_t H>
-TC_FN uint32_t preceding_signer(const Work<R,S,H>& a, uint32_t grants, uint32_t before, const auth::Request& rq) {
+TC_FN uint32_t preceding_signer(const Work<R,S,H>& a, uint32_t new_grants, uint32_t before, const auth::Request& rq) {
   if (rq.length < auth::HEADER_BYTES || !before) return NO_CHAIN;
   const uint32_t account = auth::read32(rq.bytes + 72);
   const uint64_t session = auth::read64(rq.bytes + 88);
-  const bool indexed = grants > 16;
-  uint32_t h = indexed ? ring_hash(account, 0, session, 0) & (2 * H - 1) : 0;
-  for (;;) {
-    if (indexed ? !a.table[h] : h >= before) return NO_CHAIN;
-    const uint32_t j = indexed ? a.table[h] - 1 : h;
-    if (j < before && !a.control_is_revoke[j]) {
+  if (new_grants <= a.SMALL_GRANTS) {
+    for (uint32_t k = 0; k < new_grants; ++k) {
+      const uint32_t j = a.small_grants[k];
+      if (j >= before) break;
       const uint32_t i = a.sorted_grants[j];
       if (a.account[i] == account && a.nonce[i] == session) return j;
     }
+    return NO_CHAIN;
+  }
+  uint32_t h = ring_hash(account, 0, session, 0) & (2 * H - 1);
+  for (;;) {
+    if (!a.table[h]) return NO_CHAIN;
+    const uint32_t j = a.table[h] - 1, i = a.sorted_grants[j];
+    if (j < before && a.account[i] == account && a.nonce[i] == session) return j;
     h = (h + 1) & (2 * H - 1);
   }
 }
@@ -189,8 +194,8 @@ TC_FN uint32_t preceding_signer(const Work<R,S,H>& a, uint32_t grants, uint32_t 
 template<bool PendingGrants = false, uint32_t R, uint32_t S, uint32_t H, typename Out, typename W>
 static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     const auth::Genesis<R>* genesis, const auth::Request* requests, uint32_t begin, uint32_t end,
-    Out* outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
-    ReceiptLease* lease) {
+    Out outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
+    ReceiptLease* lease, bool cached_falcon_parses = false) {
   using A = Work<R,S,H>;
   auto& a = w->admit;
   const uint32_t rank = grid.rank(), lanes = grid.size(), controls = a.mixed_grants;
@@ -207,7 +212,9 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
   if (s->settle.record.phase != settle::PHASE_OPEN) return false;
 #endif
   if (!rank) {
-    a.mixed_bad = 0;
+    a.mixed_bad = a.mixed_precheck_bad = a.mixed_controls_bad = 0;
+    a.cap_grants = a.cap_bad = 0;
+    a.pending_touched_count = 0;
     a.mixed_new_grants = a.mixed_falcon = a.mixed_pending = a.virtual_count = 0;
     a.mixed_revokes = 0;
     a.mixed_refused = a.mixed_stale = a.mixed_undecided = 0;
@@ -223,7 +230,6 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
       }
     }
   }
-  for (uint32_t b = rank; b < auth::PENDING_BUCKETS; b += lanes) a.pending_head[b] = NO_CHAIN;
   if (!PendingGrants && controls == count)
     for (uint32_t j = rank; j < controls; j += lanes) a.sorted_grants[j] = begin + j;
   grid.sync();
@@ -234,12 +240,16 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     const uint32_t i = a.sorted_grants[j];
     if constexpr (PendingGrants) {
       if (i >= end || !a.control_at[i] || (j && a.sorted_grants[j - 1] == i)) {
-        atomicOr(&a.mixed_bad, 1u); continue;
+        atomicOr(&a.mixed_precheck_bad, 1u); continue;
       }
     }
     const auto& request = requests[i];
+    // exec_facts owns this frame and scratch row through admission. Other
+    // callers without a cached parse use the wire parser.
+    const bool cached = cached_falcon_parses && facts[i].profile == 1;
     auth::Parsed p;
-    const bool parsed_ok = auth::parse(request.bytes, request.length, p) && p.account < R;
+    if (cached) p = scratch[i].parsed;
+    const bool parsed_ok = (cached || auth::parse(request.bytes, request.length, p)) && p.account < R;
     const bool keyed = !PendingGrants && parsed_ok && p.kind == auth::GRANT_KEYED;
     const bool is_grant = parsed_ok && (p.kind == auth::GRANT || keyed);
     const bool falcon = keyed && p.body[0] == auth::SCHEME_FALCON;
@@ -248,12 +258,14 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     // The account's root key: its genesis root or the key an OPEN installed (auth.cuh root_key); null for a keyless
     // slot, or an opened one whose key bytes here are not the ones the state names (apply_with: CORRUPT_STATE).
     const uint8_t* rkey = parsed_ok ? auth::root_key(*s, *genesis, p.account) : nullptr;
-    if (keyed && (opening == S || (!falcon && p.body[0] != auth::SCHEME_ED25519) ||
+    // A Falcon grant is apply_with's alone (the term's Falcon key count and the per-account Falcon cap,
+    // auth::session_caps_reached), as is a keyed grant of any scheme but Ed25519.
+    if (keyed && (opening == S || p.body[0] != auth::SCHEME_ED25519 ||
                   auth::root_slh(*s, *genesis, p.account) || auth::r_committed(request.bytes))) {
-      atomicOr(&a.mixed_bad, MIXED_UNSUPPORTED); continue;
+      atomicOr(&a.mixed_precheck_bad, MIXED_UNSUPPORTED); continue;
     }
     if (!is_grant && !is_revoke && !is_key) {
-      atomicOr(&a.mixed_bad, 1u); continue;
+      atomicOr(&a.mixed_precheck_bad, 1u); continue;
     }
     if (is_key) {
       // A KEY always applies (apply_key: unsigned, no nonce; coordinator's review M1: no barrier): its position,
@@ -284,12 +296,12 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
         continue;
       }
     } else if (!auth::root_keyed(*s, p.account) || !rkey) {
-      atomicOr(&a.mixed_bad, 1u); continue;
+      atomicOr(&a.mixed_precheck_bad, 1u); continue;
     }
     // A paired root's grant or revocation opens a backup context (apply_with), and one with an R commitment of a
     // Falcon-only root is MALFORMED there: neither is this window's.
     if (auth::root_slh(*s, *genesis, p.account) || auth::r_committed(request.bytes) || s->deprecated) {
-      atomicOr(&a.mixed_bad, 1u); continue;   // (and a market with a deprecated scheme: apply_with decides)
+      atomicOr(&a.mixed_precheck_bad, 1u); continue;   // (and a market with a deprecated scheme: apply_with decides)
     }
     if (is_grant) {
       bool verified;
@@ -312,7 +324,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
 #endif
       }
       if (!verified || fact_session(*s, p, &a.sessions) != S) {
-        atomicOr(&a.mixed_bad, 1u); continue;
+        atomicOr(&a.mixed_precheck_bad, 1u); continue;
       }
       a.control_is_revoke[j] = 0;
       a.key[i] = NO_CHAIN;
@@ -326,7 +338,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
       const bool verified = fact_verify(facts[i], true, rkey, &request, p, scratch[i]);
       const uint32_t rev_slot = verified ? fact_session(*s, p, &a.sessions) : S;
       if (!verified || rev_slot >= opening) {
-        atomicOr(&a.mixed_bad, 1u); continue;
+        atomicOr(&a.mixed_precheck_bad, 1u); continue;
       }
       a.control_is_revoke[j] = 1;
       a.control_slot[j] = rev_slot;
@@ -339,9 +351,34 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     }
   }
   grid.sync();
-  const bool precheck_bad = a.mixed_bad != 0;
-  grid.sync();
-  if (precheck_bad) return false;
+  if (a.mixed_precheck_bad) return false;
+  // The per-account session cap (auth::session_caps_reached, NO_FREE_SLOT): this window installs a grant only where the
+  // cap cannot bind, so its outcome is apply_with's. Each grant's account's live sessions in the opening table, plus every
+  // control of the window, must stay below the cap; else apply_with decides the window (so it does for a window of more
+  // than CAP_CONTROLS controls that holds a grant). Decided from the state and the requests alone.
+  {
+    constexpr uint32_t CAP_CONTROLS = 32;
+    for (uint32_t j = rank; j < controls; j += lanes) {
+      a.cap_live[j] = 0;
+      if (!a.control_is_revoke[j]) atomicOr(&a.cap_grants, 1u);
+    }
+    grid.sync();
+    if (a.cap_grants) {
+      if (controls > CAP_CONTROLS) return false;
+      const uint64_t pairs = uint64_t(controls) * opening;
+      for (uint64_t x = rank; x < pairs; x += lanes) {
+        const uint32_t j = uint32_t(x / opening), v = uint32_t(x % opening);
+        if (a.control_is_revoke[j]) continue;
+        const auto& held = s->sessions[v];
+        if (held.active && held.account == a.account[a.sorted_grants[j]]) atomicAdd(&a.cap_live[j], 1u);
+      }
+      grid.sync();
+      for (uint32_t j = rank; j < controls; j += lanes)
+        if (!a.control_is_revoke[j] && a.cap_live[j] + controls >= auth::SESSION_ACCOUNT_CAP) atomicOr(&a.cap_bad, 1u);
+      grid.sync();
+      if (a.cap_bad) return false;
+    }
+  }
   if (!rank) {
     const uint32_t g_epoch = ++a.chain_epoch;
     if (!g_epoch) {
@@ -366,7 +403,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
         if (nonce < cursor.next) {
           for (uint32_t q = prior; q != NO_CHAIN; q = a.control_link[q])
             if (a.nonce[a.sorted_grants[q]] == nonce) { source = a.sorted_grants[q] + 1; break; }
-          if (!source) { a.mixed_bad = 1; break; }
+          if (!source) { a.mixed_controls_bad = 1; break; }
         }
         a.control_at[i] = uint8_t(a.control_at[i] | CONTROL_REFUSED);
         a.key[i] = NO_CHAIN; a.code[i] = a.adm[i] = source ? auth::NONCE_CONFLICT : auth::NONCE_GAP;
@@ -376,16 +413,16 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
       }
       if (stamped) a.final_cursor[prior] = 0;
       if (!a.control_is_revoke[j]) {
-        if (a.mixed_new_grants >= S - opening) { a.mixed_bad = 1; break; }
-        if (cursor.exhausted || nonce != cursor.next || nonce < cursor.revoked) { a.mixed_bad = 1; break; }
+        if (a.mixed_new_grants >= S - opening) { a.mixed_controls_bad = 1; break; }
+        if (cursor.exhausted || nonce != cursor.next || nonce < cursor.revoked) { a.mixed_controls_bad = 1; break; }
         auth::consume(cursor);
         a.grant_cursor[j] = cursor;
         a.final_cursor[j] = 1;
         a.control_slot[j] = opening + a.mixed_new_grants++;
         if (falcon_grant(requests[i])) ++a.mixed_falcon;
       } else {
-        if (a.mixed_revokes >= A::MAX_MIXED_REVOKES) { a.mixed_bad = 1; break; }
-        if (cursor.exhausted || nonce != cursor.next) { a.mixed_bad = 1; break; }
+        if (a.mixed_revokes >= A::MAX_MIXED_REVOKES) { a.mixed_controls_bad = 1; break; }
+        if (cursor.exhausted || nonce != cursor.next) { a.mixed_controls_bad = 1; break; }
         cursor.revoked = nonce + 1;
         auth::consume(cursor);
         a.grant_cursor[j] = cursor;
@@ -399,8 +436,8 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
       a.chain_first[S + account] = j;
     }
     // The kept controls only, in event order (each one's per-control words move with it).
-    uint32_t kept = 0;
-    for (uint32_t j = 0; !a.mixed_bad && j < controls; ++j) {
+    uint32_t kept = 0, small_count = 0;
+    for (uint32_t j = 0; !a.mixed_controls_bad && j < controls; ++j) {
       const uint32_t i = a.sorted_grants[j];
       if (refusals && (a.control_at[i] & CONTROL_REFUSED)) continue;
       if (kept != j) {
@@ -410,7 +447,13 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
         a.grant_cursor[kept] = a.grant_cursor[j];
         a.final_cursor[kept] = a.final_cursor[j];
       }
-      if (a.control_is_revoke[kept] == 2 || falcon_grant(requests[i])) a.mixed_pending = 1;
+      if (a.mixed_new_grants <= A::SMALL_GRANTS && !a.control_is_revoke[kept]) a.small_grants[small_count++] = kept;
+      if (a.control_is_revoke[kept] == 2 || falcon_grant(requests[i])) {
+        // Initialize exactly the heads the reverse pass will link, even if
+        // the previous mixed window fell back before committing its work.
+        a.mixed_pending = 1;
+        a.pending_head[a.account[i] % auth::PENDING_BUCKETS] = NO_CHAIN;
+      }
       ++kept;
     }
     if (a.mixed_pending) {
@@ -419,6 +462,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
         const uint32_t i = a.sorted_grants[j];
         if (a.kind[i] != auth::KEY && !falcon_grant(requests[i])) continue;
         const uint32_t bucket = a.account[i] % auth::PENDING_BUCKETS;
+        if (a.pending_head[bucket] == NO_CHAIN) a.pending_touched[a.pending_touched_count++] = bucket;
         a.control_link[j] = a.pending_head[bucket];
         a.pending_head[bucket] = j;
       }
@@ -429,15 +473,13 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     a.virtual_memo_lookup = false;
 #endif
     a.mixed_kept = kept;
-    if (refusals && a.mixed_refused && !a.mixed_bad) a.mixed_bad = MIXED_STATIC_REFUSAL;
+    if (refusals && a.mixed_refused && !a.mixed_controls_bad) a.mixed_bad = MIXED_STATIC_REFUSAL;
   }
   grid.sync();
-  const bool controls_bad = (a.mixed_bad & ~MIXED_STATIC_REFUSAL) != 0;
+  if (a.mixed_controls_bad) return false;
   const uint32_t new_grants = a.mixed_new_grants;
   const uint32_t num_revokes = a.mixed_revokes;
   const uint32_t grants = a.mixed_kept, refused = a.mixed_refused, stale = a.mixed_stale;
-  grid.sync();
-  if (controls_bad) return false;
 #if TC_CB_MIXED_REFUSALS
   if (refusals && stale) {
     // The opening ring's entry for each stale control's (account, root, nonce) (at most one: a root nonce is
@@ -449,7 +491,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     grid.sync();
   }
 #endif
-  if (grants > 16 && new_grants) {
+  if (new_grants > A::SMALL_GRANTS) {
     for (uint32_t slot = rank; slot < 2 * H; slot += lanes) a.table[slot] = 0;
     grid.sync();
     for (uint32_t j = rank; j < grants; j += lanes) {
@@ -470,12 +512,13 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
       const uint32_t before = preceding_grants(a.sorted_grants, grants, i);
       a.k[i] = before;
       if (a.control_at[i]) continue;
-      const uint32_t j = preceding_signer(a, grants, before, requests[i]);
+      const uint32_t j = preceding_signer(a, new_grants, before, requests[i]);
       a.flags[i] = j;
       if (j == NO_CHAIN) continue;
       const uint32_t grant = a.sorted_grants[j];
       if (!falcon_grant(requests[grant])) continue;
-      const auto start = start_falcon(scratch[grant].joined_key, requests[i], scratch[i], a.virtual_memo_lookup);
+      const auto start = start_falcon(scratch[grant].joined_key, requests[i], scratch[i], a.virtual_memo_lookup,
+                                      cached_falcon_parses && facts[i].profile == FALCON_SESSION_PROFILE);
       a.code[i] = start == FalconStart::remembered;
       if (start == FalconStart::decoded) a.active_chains[atomicAdd(&a.virtual_count, 1u)] = i;
     }
@@ -502,7 +545,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     uint32_t slot = S;
     int virtual_falcon = -1;
     typename VirtualGrantSigner<PendingGrants>::Key virtual_signer = nullptr;
-    const uint32_t j = !new_grants ? NO_CHAIN : a.mixed_falcon ? a.flags[i] : preceding_signer(a, grants, before, rq);
+    const uint32_t j = !new_grants ? NO_CHAIN : a.mixed_falcon ? a.flags[i] : preceding_signer(a, new_grants, before, rq);
     if (j != NO_CHAIN) {
       const uint32_t grant = a.sorted_grants[j];
       slot = a.control_slot[j];
@@ -571,11 +614,11 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
   grid.sync();
   const uint32_t mixed_status = a.mixed_bad;
   if (mixed_status & MIXED_UNSUPPORTED) return false;
-  compact_active_chains(&a, begin, end, grid);
   const uint32_t sessions = opening + new_grants;
+  compact_active_chains(s, &a, begin, end, grid, sessions);
   bool sparse_nonces = false;
-  if (!try_nonce_bitmap(s, &a, begin, end, sessions, grid) &&
-      ((TC_CB_SPARSE_ADMISSION && (a.nonce_bitmap_bad & NONCE_NOT_ALL_APPLIED)) ||
+  if (!try_nonce_bitmap(s, &a, begin, end, sessions, grid, true) &&
+      ((TC_CB_SPARSE_ADMISSION && ((a.nonce_phase1_bad | a.nonce_bitmap_bad) & NONCE_NOT_ALL_APPLIED)) ||
        !try_nonce_prefix(s, &a, begin, end, sessions, grid))) {
 #if TC_CB_MIXED_SPARSE_NONCE
     sparse_nonces = mixed_sparse_nonces(s, &a, begin, end, sessions, base, grid, lease);
@@ -619,7 +662,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     // when it is the same request; else NONCE_CONFLICT).
     for (uint32_t i = begin + rank; i < end; i += lanes) {
       if (!(a.control_at[i] & CONTROL_REFUSED)) continue;
-      auto& out = outputs[i];
+      auto&& out = outputs[i];
       out.result = {};
       const uint32_t m = a.match[i];
       if (!m) continue;  // UNKNOWN_ACCOUNT, BAD_SIGNATURE, NONCE_GAP
@@ -734,12 +777,12 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     if (key < sessions && a.walked[key]) s->sessions[key].nonce = {a.top[key], a.used[key]};
   }
   for (uint32_t i = begin + rank; i < end; i += lanes) {
-    auto& out = outputs[i];
+    auto&& out = outputs[i];
     if (sparse && a.adm[i] != auth::APPLIED) {
       out.admission = auth::Admission(a.adm[i]);
       // (A refused control's result was set above.)
       if (!(a.control_at[i] & CONTROL_REFUSED) && (!sparse_nonces || out.admission != auth::RETRY)) out.result = {};
-      for (uint32_t b = 0; b < 32; ++b) out.hash[b] = 0;
+      finish_output(outputs, i);
       continue;
     }
     const uint32_t prior_applied = sparse ? a.k[i] : i - begin;
@@ -771,7 +814,7 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
 #endif
       for (uint32_t b = 0; b < 32; ++b) receipt.request[b] = w->requests[trade][b] = a.id[i][b];
     }
-    for (uint32_t b = 0; b < 32; ++b) out.hash[b] = 0;
+    finish_output(outputs, i);
     receipt.result = out.result;
   }
   grid.sync();
@@ -779,7 +822,8 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
     if (a.mixed_bad & MIXED_UNSUPPORTED) return false;
   }
   if (a.mixed_pending) {
-    for (uint32_t b = rank; b < auth::PENDING_BUCKETS; b += lanes) {
+    for (uint32_t idx = rank; idx < a.pending_touched_count; idx += lanes) {
+      const uint32_t b = a.pending_touched[idx];
       auto* bucket = s->pending + b * auth::PENDING_WAYS;
       for (uint32_t j = a.pending_head[b]; j != NO_CHAIN; j = a.control_link[j]) {
         const uint32_t event = a.sorted_grants[j], account = a.account[event];

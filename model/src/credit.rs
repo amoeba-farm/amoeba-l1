@@ -29,6 +29,16 @@
 //! passes what came in. A log without these events has the same state, rows
 //! and fingerprint as before they existed.
 //!
+//! AMBA to a market chain's staking list and back (the oracle's AMBA: it backs
+//! oracle sources there, staked into the oracle itself, not into this pool):
+//! [`Event::OracleIn`] (signed by the id: free AMBA leaves the pool for that
+//! chain's staking list, where every validator's oracle service credits it,
+//! [`PoolFeed`]) and [`Event::OracleOut`] (the list's AMBA payout, back to free
+//! AMBA). Per market chain, what comes back never passes what went there, and
+//! each payout's running total is the next one's. Staked shares reach a list
+//! only through the pool's own unstake (its timer) to free AMBA. A log without
+//! these events has the same state, rows and fingerprint as before they existed.
+//!
 //! **Ordering is not agreed by anything yet** (§1): the log comes from the
 //! gateway's test sequencer. Four services given one log derive the same
 //! rows and the same fingerprint.
@@ -142,6 +152,16 @@ impl Flow {
     }
 }
 
+/// AMBA between the pool and a market chain's staking list (or one id's, over
+/// every chain). Both only grow; `returned` never passes `sent` per chain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize)]
+pub struct OracleFlow {
+    /// Free AMBA sent to the staking list ([`Event::OracleIn`]).
+    pub sent: u64,
+    /// AMBA the staking list paid back ([`Event::OracleOut`]).
+    pub returned: u64,
+}
+
 /// One event of the pool's log (§3.2, §3.5, §3.6). The signer of the
 /// staking events is `id`; the chain's outcomes are anyone's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +238,52 @@ pub enum Event {
         amount: u64,
         destination: [u8; 32],
     },
+    /// Signed by `id`: `amount` of its free AMBA goes to market `market`'s
+    /// staking list on chain `chain`, for that chain's account `account`
+    /// (`user::account_id`). Refused beyond its free AMBA, for a market the
+    /// pool does not have, or when that (market, chain, account) moved AMBA
+    /// for another id before. Every validator's oracle service of that chain
+    /// reads the applied line and credits the account's staking-list AMBA
+    /// ([`PoolFeed`], `user::pool_submission`).
+    OracleIn {
+        id: Id,
+        market: u32,
+        chain: [u8; 32],
+        account: u32,
+        amount: u64,
+    },
+    /// Anyone's (the gateway's, once every validator's oracle service of the
+    /// chain shows it): the staking list of market `market` on chain `chain`
+    /// paid `amount` of `account`'s AMBA back (`stake::Event::ToPool`), its
+    /// payouts' running total now `n`. Into `id`'s free AMBA. Refused unless
+    /// `n` is the chain's last total plus `amount`, if `n` passes what the pool
+    /// sent that chain's list, or when that (market, chain, account) moved
+    /// AMBA for another id.
+    OracleOut {
+        id: Id,
+        market: u32,
+        chain: [u8; 32],
+        account: u32,
+        n: u64,
+        amount: u64,
+    },
+    /// Anyone's (the gateway's, for the operator's new market): market
+    /// `market`, expiring at `expiry`, joins the pool after its genesis (the
+    /// next quarter's contract is a market chain of its own:
+    /// `docs/markets.md`). From this line it is in
+    /// the equal split of the open markets as any genesis market. Refused for
+    /// a market the pool has (a settled one stays, with its record) or an
+    /// expiry not after the line's time.
+    List { market: u32, expiry: u64 },
+    /// Anyone's (the gateway's): listed market `market` takes no share of the
+    /// equal split before log time `at` (unix seconds), its quarter's start: a
+    /// quarter's contract listed ahead of its quarter (its board opens at the
+    /// listing, its trading with the quarter) lends nothing while it cannot
+    /// trade, and the markets that trade keep the whole split. Its line goes
+    /// to 0 meanwhile, as an expiring market's does. The last such line for a
+    /// market counts. Refused for a market the pool does not have or one
+    /// already settled.
+    Opens { market: u32, at: u64 },
 }
 
 impl Event {
@@ -237,6 +303,10 @@ impl Event {
             Event::FeedPrice { .. } => "price",
             Event::BridgeAmba { .. } => "bridge_amba",
             Event::WithdrawAmba { .. } => "withdraw_amba",
+            Event::OracleIn { .. } => "oracle_in",
+            Event::OracleOut { .. } => "oracle_out",
+            Event::List { .. } => "list",
+            Event::Opens { .. } => "opens",
         }
     }
 }
@@ -371,6 +441,20 @@ pub struct Pool {
     /// claimant yet). In the fingerprint only when there are some.
     #[borsh_skip]
     owners: BTreeMap<[u8; 32], (Id, bool)>,
+    /// AMBA to and from each (market, chain)'s staking list. In the
+    /// fingerprint only when there is some.
+    #[borsh_skip]
+    oracle: BTreeMap<(u32, [u8; 32]), OracleFlow>,
+    /// The id each (market, chain, account) moves AMBA for: the first move's.
+    #[borsh_skip]
+    oracle_ids: BTreeMap<(u32, [u8; 32], u32), Id>,
+    /// Each id's AMBA to and from staking lists, over every chain.
+    #[borsh_skip]
+    oracle_by_id: BTreeMap<Id, OracleFlow>,
+    /// Each held market's opening time ([`Event::Opens`]). In the fingerprint
+    /// only when there is one.
+    #[borsh_skip]
+    opens: BTreeMap<u32, u64>,
 }
 
 /// `floor(a * b / c)` with the product in 256 bits; `None` when `c` is 0 or
@@ -440,6 +524,10 @@ impl Pool {
             now: time,
             flows: BTreeMap::new(),
             owners: BTreeMap::new(),
+            oracle: BTreeMap::new(),
+            oracle_ids: BTreeMap::new(),
+            oracle_by_id: BTreeMap::new(),
+            opens: BTreeMap::new(),
         };
         for &(market, expiry) in &g.markets {
             let m = Market {
@@ -544,6 +632,35 @@ impl Pool {
                 Ok(())
             }
             Event::Unstake { id } => self.unstake(id),
+            Event::List { market, expiry } => {
+                if self.markets.contains_key(&market) {
+                    return Err(Error("the pool has this market"));
+                }
+                if expiry <= self.now {
+                    return Err(Error("a listed market expires after its listing"));
+                }
+                self.markets.insert(
+                    market,
+                    Market {
+                        expiry,
+                        lent: 0,
+                        lent_position: None,
+                        counted: false,
+                        settled: false,
+                        shortfall: None,
+                    },
+                );
+                Ok(())
+            }
+            Event::Opens { market, at } => {
+                match self.markets.get(&market) {
+                    None => return Err(Error("the pool has no such market")),
+                    Some(m) if m.settled => return Err(Error("the market is settled")),
+                    Some(_) => {}
+                }
+                self.opens.insert(market, at);
+                Ok(())
+            }
             Event::Lent {
                 market,
                 lent,
@@ -627,6 +744,57 @@ impl Pool {
                 self.free.insert(id, have - amount);
                 self.flows.entry(id).or_default().out += amount;
                 Ok(())
+            }
+            Event::OracleIn {
+                id,
+                market,
+                chain,
+                account,
+                amount,
+            } => {
+                nonzero(amount)?;
+                self.market(market)?;
+                let have = self.free(&id);
+                if amount > have {
+                    return Err(Error("not that much free AMBA (unstake first)"));
+                }
+                self.bind(market, chain, account, id)?;
+                let f = self.oracle.entry((market, chain)).or_default();
+                f.sent = add(f.sent, amount)?;
+                let g = self.oracle_by_id.entry(id).or_default();
+                g.sent = add(g.sent, amount)?;
+                self.free.insert(id, have - amount);
+                Ok(())
+            }
+            Event::OracleOut {
+                id,
+                market,
+                chain,
+                account,
+                n,
+                amount,
+            } => {
+                nonzero(amount)?;
+                let f = self
+                    .oracle
+                    .get(&(market, chain))
+                    .copied()
+                    .unwrap_or_default();
+                if add(f.returned, amount)? != n {
+                    return Err(Error(
+                        "not the staking list's next AMBA payout (n is its running total)",
+                    ));
+                }
+                if n > f.sent {
+                    return Err(Error(
+                        "more than the pool sent that market chain's staking list",
+                    ));
+                }
+                self.bind(market, chain, account, id)?;
+                self.oracle.entry((market, chain)).or_default().returned = n;
+                let g = self.oracle_by_id.entry(id).or_default();
+                g.returned = add(g.returned, amount)?;
+                give(&mut self.free, id, amount)
             }
             Event::Exit {
                 market,
@@ -730,6 +898,22 @@ impl Pool {
         self.flows.entry(id).or_default().carried = total;
         self.owners.insert(owner, (p, true));
         Ok(())
+    }
+
+    /// The id (market, chain, account) moves AMBA for: set by its first move,
+    /// and a later move for another id is refused (a protection: AMBA paid back
+    /// from a staking list goes to the id that sent it there).
+    fn bind(&mut self, market: u32, chain: [u8; 32], account: u32, id: Id) -> Res<()> {
+        match self.oracle_ids.get(&(market, chain, account)) {
+            Some(b) if *b != id => Err(Error(
+                "that market chain's account moves AMBA for another id",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                self.oracle_ids.insert((market, chain, account), id);
+                Ok(())
+            }
+        }
     }
 
     /// `amount` AMBA into the pool for `id`: its shares (§3.2), returned.
@@ -959,12 +1143,17 @@ impl Pool {
         self.amba_of(self.active_shares())
     }
 
-    /// The markets open for new credit: before their window, not settled.
+    /// The markets open for new credit: before their window, not settled, and
+    /// past any opening time ([`Event::Opens`]).
     pub fn open(&self) -> Vec<u32> {
         let w = self.params.expiry_window;
         self.markets
             .iter()
-            .filter(|(_, m)| !m.settled && self.now < m.expiry.saturating_sub(w))
+            .filter(|(id, m)| {
+                !m.settled
+                    && self.now < m.expiry.saturating_sub(w)
+                    && self.opens.get(id).is_none_or(|&at| self.now >= at)
+            })
             .map(|(id, _)| *id)
             .collect()
     }
@@ -1063,11 +1252,29 @@ impl Pool {
     }
 
     /// All AMBA the ledger should hold: [`Pool::minted`] plus what came in
-    /// from the bridge's vault, less what went back out. Always
-    /// [`Pool::total`].
+    /// from the bridge's vault, less what went back out, less what is in
+    /// staking lists now (sent less returned). Always [`Pool::total`].
     pub fn supply(&self) -> u128 {
         let (c, b, o) = self.flow_totals();
-        u128::from(self.minted) + c + b - o
+        let (sent, returned) = self.oracle_totals();
+        u128::from(self.minted) + c + b + returned - o - sent
+    }
+
+    /// AMBA to and from each (market, chain)'s staking list.
+    pub fn oracle_flows(&self) -> &BTreeMap<(u32, [u8; 32]), OracleFlow> {
+        &self.oracle
+    }
+
+    /// One id's AMBA to and from staking lists, over every chain.
+    pub fn oracle_of(&self, id: &Id) -> OracleFlow {
+        self.oracle_by_id.get(id).copied().unwrap_or_default()
+    }
+
+    /// The sums over every market chain: (sent, returned).
+    pub fn oracle_totals(&self) -> (u128, u128) {
+        self.oracle.values().fold((0, 0), |t, f| {
+            (t.0 + u128::from(f.sent), t.1 + u128::from(f.returned))
+        })
     }
 
     /// All AMBA the ledger holds: free, in the pool, set aside and not yet
@@ -1128,11 +1335,18 @@ impl Lines {
         (lines, rows)
     }
 
-    /// The new lines the pool's targets call for now, in market order.
+    /// The new lines the pool's targets call for now, in market order. A
+    /// market listed after the genesis ([`Event::List`]) gets its line 1 on
+    /// the line that listed it, as a genesis market at start.
     pub fn update(&mut self, pool: &Pool) -> Vec<Row> {
         let mut rows = Vec::new();
         for (market, value) in pool.targets() {
-            let s = self.sent.get_mut(&market).expect("every market has a line");
+            let Some(s) = self.sent.get_mut(&market) else {
+                let s = Sent { n: 1, value };
+                self.sent.insert(market, s);
+                rows.push(line_row(market, s));
+                continue;
+            };
             if moved(s.value, value) {
                 *s = Sent { n: s.n + 1, value };
                 rows.push(line_row(market, *s));
@@ -1345,6 +1559,10 @@ pub fn parse_line(text: &str) -> Result<LogLine, String> {
         "carryover" => (&["id", "total", "unbond_ts", "slot"], &["owner"]),
         "bridge_amba" => (&["id", "total"], &[]),
         "withdraw_amba" => (&["id", "amount", "destination"], &[]),
+        "oracle_in" => (&["id", "market", "chain", "account", "amount"], &[]),
+        "oracle_out" => (&["id", "market", "chain", "account", "n", "amount"], &[]),
+        "list" => (&["market", "expiry"], &[]),
+        "opens" => (&["market", "at"], &[]),
         _ => return Err(format!("not a pool event: {kind:?}")),
     };
     for k in required {
@@ -1445,6 +1663,29 @@ pub fn parse_line(text: &str) -> Result<LogLine, String> {
             id: id()?,
             amount: num(kv["amount"])?,
             destination: parse_address(kv["destination"])?,
+        }),
+        "oracle_in" => Record::Event(Event::OracleIn {
+            id: id()?,
+            market: market()?,
+            chain: parse_id(kv["chain"])?.0,
+            account: num32(kv["account"])?,
+            amount: num(kv["amount"])?,
+        }),
+        "oracle_out" => Record::Event(Event::OracleOut {
+            id: id()?,
+            market: market()?,
+            chain: parse_id(kv["chain"])?.0,
+            account: num32(kv["account"])?,
+            n: num(kv["n"])?,
+            amount: num(kv["amount"])?,
+        }),
+        "list" => Record::Event(Event::List {
+            market: market()?,
+            expiry: num(kv["expiry"])?,
+        }),
+        "opens" => Record::Event(Event::Opens {
+            market: market()?,
+            at: num(kv["at"])?,
         }),
         _ => unreachable!("kinds matched above"),
     };
@@ -1554,6 +1795,33 @@ impl LogLine {
                         hex(&id.0),
                         base58(&destination)
                     ),
+                    Event::OracleIn {
+                        id,
+                        market,
+                        chain,
+                        account,
+                        amount,
+                    } => format!(
+                        "{head} {k} id={} market={market} chain={} account={account} amount={amount}",
+                        hex(&id.0),
+                        hex(&chain)
+                    ),
+                    Event::OracleOut {
+                        id,
+                        market,
+                        chain,
+                        account,
+                        n,
+                        amount,
+                    } => format!(
+                        "{head} {k} id={} market={market} chain={} account={account} n={n} amount={amount}",
+                        hex(&id.0),
+                        hex(&chain)
+                    ),
+                    Event::List { market, expiry } => {
+                        format!("{head} {k} market={market} expiry={expiry}")
+                    }
+                    Event::Opens { market, at } => format!("{head} {k} market={market} at={at}"),
                 }
             }
         }
@@ -1706,6 +1974,20 @@ impl Replay {
         if pool.params.price_feed {
             bytes.extend_from_slice(b"price_feed=meteora");
         }
+        // AMBA to and from staking lists, likewise only once there is some.
+        if !pool.oracle.is_empty() {
+            bytes.extend_from_slice(b"oracle");
+            (&pool.oracle, &pool.oracle_ids, &pool.oracle_by_id)
+                .serialize(&mut bytes)
+                .expect("serialize into a Vec");
+        }
+        // The held markets' opening times, likewise only when there are some.
+        if !pool.opens.is_empty() {
+            bytes.extend_from_slice(b"opens");
+            pool.opens
+                .serialize(&mut bytes)
+                .expect("serialize into a Vec");
+        }
         Some(sha256(&bytes))
     }
 
@@ -1751,6 +2033,74 @@ impl Replay {
         }
         s.push('}');
         s
+    }
+}
+
+/// What a market chain's oracle service reads of the pool log: the AMBA moved
+/// into its staking list. Each validator's service replays the whole log on
+/// its own (the same rules as `tensor-credit-svc`) and takes only the
+/// `oracle_in` lines for its market and chain that the pool applied: the pool
+/// debited that free AMBA at that log position, once. A line that stops the
+/// replay stops this reader too (it then sees nothing more).
+#[derive(Clone, Debug, Default)]
+pub struct PoolFeed {
+    replay: Replay,
+    /// Bytes of the log applied (whole lines).
+    at: usize,
+}
+
+impl PoolFeed {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The log as it stands (`bytes`: the whole file; only what is past the
+    /// lines already read is new). Returns the newly applied moves into
+    /// (`market`, `chain`)'s staking list: (log position, account, amount).
+    pub fn read(&mut self, bytes: &[u8], market: u32, chain: &[u8; 32]) -> Vec<(u64, u32, u64)> {
+        let mut out = Vec::new();
+        while self.replay.stopped.is_none() && self.at < bytes.len() {
+            let Some(end) = bytes[self.at..].iter().position(|b| *b == b'\n') else {
+                break; // a line being appended
+            };
+            let Ok(text) = std::str::from_utf8(&bytes[self.at..self.at + end]) else {
+                self.replay.stopped = Some("not UTF-8".into());
+                break;
+            };
+            let refused = self.replay.refused.len();
+            if self.replay.feed(text).is_err() {
+                break;
+            }
+            self.at += end + 1;
+            if let Ok(LogLine {
+                pos,
+                record:
+                    Record::Event(Event::OracleIn {
+                        market: m,
+                        chain: c,
+                        account,
+                        amount,
+                        ..
+                    }),
+                ..
+            }) = parse_line(text)
+            {
+                if m == market && c == *chain && self.replay.refused.len() == refused {
+                    out.push((pos, account, amount));
+                }
+            }
+        }
+        out
+    }
+
+    /// The pool as read so far.
+    pub fn pool(&self) -> Option<&Pool> {
+        self.replay.pool()
+    }
+
+    /// Why the reading stopped, if it did.
+    pub fn stopped(&self) -> Option<&str> {
+        self.replay.stopped.as_deref()
     }
 }
 
@@ -1871,7 +2221,7 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
             let ends = (q.unbonding > 0).then(|| q.unbond_ts.saturating_add(unbond_secs));
             format!(
                 "{{\"id\":\"{}\",\"free\":{},\"shares\":{},\"unbonding\":{},\"unbondTs\":{},\"unbondEnds\":{},\
-                 \"value\":{}{}{}}}",
+                 \"value\":{}{}{}{}}}",
                 hex(&id.0),
                 pool.free(id),
                 q.shares,
@@ -1880,6 +2230,7 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
                 opt(ends),
                 pool.amba_of(q.shares),
                 flow_json(pool.flows().get(id)),
+                oracle_json(pool.oracle_by_id.get(id)),
                 owner_of
                     .get(id)
                     .map_or(String::new(), |o| format!(",\"carryoverOwner\":\"{}\"", base58(o)))
@@ -1926,6 +2277,35 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
             pool.supply()
         );
     }
+    // AMBA to and from staking lists, only once there is some.
+    if !pool.oracle.is_empty() {
+        let chains: Vec<String> = pool
+            .oracle
+            .iter()
+            .map(|((m, c), f)| {
+                format!(
+                    "{{\"market\":{m},\"chain\":\"{}\",\"sent\":{},\"returned\":{}}}",
+                    hex(c),
+                    f.sent,
+                    f.returned
+                )
+            })
+            .collect();
+        let _ = write!(
+            s,
+            ",\"oracle\":[{}],\"supply\":{}",
+            chains.join(","),
+            pool.supply()
+        );
+    }
+}
+
+/// An id's AMBA to and from staking lists as the status's account keys (none
+/// without any).
+fn oracle_json(f: Option<&OracleFlow>) -> String {
+    f.map_or(String::new(), |f| {
+        format!(",\"toOracle\":{},\"fromOracle\":{}", f.sent, f.returned)
+    })
 }
 
 /// An account's flows as the status's account keys (none without one).

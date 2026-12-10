@@ -3,6 +3,7 @@
 // probe checks them on every GPU run (tc_layout).
 #pragma once
 #include <stddef.h>
+#include <string.h>
 #include <stdint.h>
 
 #define TC_FN __device__ inline

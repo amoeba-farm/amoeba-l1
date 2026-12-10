@@ -488,7 +488,13 @@ TC_FN uint64_t conflict_key(uint32_t account, uint64_t session, uint64_t nonce) 
 #if TC_BATCH_POOL
 template<typename Note> TC_FN bool spent_noted(const Note& n, const auth::Parsed& p, uint32_t R) {
   if (p.account >= R) return true;
+#if TC_WORM_VM
+  // v2 parts and leader rows have no nonce; a hot control is its session's (below).
+  if (auth::worm_vm_kind(p.kind) && auth::unsigned_kind(p.kind)) return false;
+  if (p.kind != auth::TRADE && !(p.kind == auth::WORM_CONTROL && p.body[1] == 0)) return p.nonce < n.next[p.account];
+#else
   if (p.kind != auth::TRADE) return p.nonce < n.next[p.account];
+#endif
   for (uint32_t i = 0; i < n.session_count; ++i)
     if (n.sessions[i].account == p.account && n.sessions[i].id == p.session)
       return !n.sessions[i].active || auth::window_state(n.sessions[i].nonce, p.nonce) != auth::NONCE_FREE;
@@ -505,7 +511,11 @@ template<typename A, typename Note> TC_FN bool settle_keep(const A& a, const Not
   const bool spent = spent_noted(n, parsed, A::ROOTS_);
 #endif
   if (spent) return false;
+#if TC_WORM_VM
+  bool known = parsed.kind != auth::TRADE && !(parsed.kind == auth::WORM_CONTROL && parsed.body[1] == 0);
+#else
   bool known = parsed.kind != auth::TRADE;
+#endif
   for (uint32_t k = 0; k < n.known_count && !known; ++k) known = n.known[k].account == parsed.account && n.known[k].id == parsed.session;
   for (uint32_t j = 0; j < n.count && !known; ++j)
     known = auth::parse(a.requests[j].bytes, a.requests[j].length, grant) && grant.kind == auth::GRANT &&

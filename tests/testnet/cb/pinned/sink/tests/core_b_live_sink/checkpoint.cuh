@@ -46,6 +46,8 @@ extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   if (blockIdx.x || threadIdx.x) return;
 #if TC_MARKET_TRANSFER
   for (unsigned i=0;i<85;++i) out[i]=0;
+#elif TC_SPOT
+  for (unsigned i = 0; i < spot_term::CHECKPOINT_WORDS; ++i) out[i] = 0;
 #else
   out[0]=0;
 #endif
@@ -56,9 +58,16 @@ extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   const auto& m = s->market;
   const auto& c = s->roots[0];
   const auto& v = s->sessions[0];
+#if !TC_SPOT
   const auto& o = m.orders[0];
+#endif
   const auto* k = auth::opened_keys_pool;
   out[1] = sizeof(CheckpointState);
+#if TC_SPOT
+  // A spot market's words 2-17 (its 48-byte row, no futures total) and its block at words 85-92 (core_b_spot.cuh
+  // checkpoint_layout; checkpoint_export.SPOT_LAYOUT): the driver's layout buffer holds 96 words.
+  spot_term::checkpoint_layout(m, s, out);
+#else
   out[2] = at(&m.executed); out[3] = at(&m.live); out[4] = at(&m.levels[0][0]); out[5] = at(&m.orders[0]);
   out[6] = at(&m.accounts[0]);
 #if TC_COLLATERAL
@@ -73,6 +82,7 @@ extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   out[15] = uint64_t(reinterpret_cast<const char*>(&o.account) - reinterpret_cast<const char*>(&o));
   out[16] = uint64_t(reinterpret_cast<const char*>(&o.remaining) - reinterpret_cast<const char*>(&o));
   out[17] = uint64_t(reinterpret_cast<const char*>(&o.next) - reinterpret_cast<const char*>(&o));
+#endif
   out[18] = at(&s->roots[0]); out[19] = uint64_t(reinterpret_cast<const char*>(&s->roots[1]) - reinterpret_cast<const char*>(&c));
   out[20] = runtime::ROOTS;
   out[21] = uint64_t(reinterpret_cast<const char*>(&c.exhausted) - reinterpret_cast<const char*>(&c));

@@ -410,6 +410,24 @@ struct CheckSite {
 #ifndef TC_ORACLE_CASH
 #define TC_ORACLE_CASH 0
 #endif
+// The AMBA/USDC spot market (the execution tree's tc.cuh; docs/markets.md): the funded
+// ledger in its spot form, the scalar path only. OFF by default: with 0 every kernel preprocesses to exactly the source
+// it had before. The same refusals as the execution tree's.
+#ifndef TC_SPOT
+#define TC_SPOT 0
+#endif
+#if TC_SPOT && !(TC_COLLATERAL && TC_FORMAT_B)
+#error "TC_SPOT needs TC_COLLATERAL and TC_FORMAT_B (the funded ledger's cash ops, CASH requests and resting sums; format B's leaves)"
+#endif
+#if TC_SPOT && (TC_SETTLEMENT || TC_MAKER_SLOTS || TC_CREDIT || TC_ORACLE_CASH || TC_MARKET_TRANSFER)
+#error "TC_SPOT: a spot market has no settlement, maker slots, credit line, oracle cash or shared USDC (all on futures rows)"
+#endif
+#if TC_SPOT && (TC_WORM_GUARD || TC_WORM_VM)
+#error "TC_SPOT: the worm reads and places on futures rows; not ported to the spot rows"
+#endif
+#if TC_SPOT && TC_CB_100K_SCALE
+#error "TC_SPOT: the compressed markets carry futures rows; not ported to the spot rows"
+#endif
 // TC_COLLATERAL with TC_S5A_WALK: parallel/walk.cuh moves collateral as do_limit does
 // (the #error that stood here is removed).
 // Chunked levels (market-state/b2) and collateral (market-state/c1) together: market-state/c2,

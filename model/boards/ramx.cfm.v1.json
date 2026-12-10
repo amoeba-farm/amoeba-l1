@@ -1,0 +1,470 @@
+{
+  "schema": "amoeba.l1.board.v1",
+  "product": "RAMX",
+  "quarter": "2026-Q4",
+  "locked": true,
+  "title": "RAMX 2026-Q4 on CFM (MemoryMarket) Latest prints, as the Solana markets ran",
+  "provenance": {
+    "generator": "tensor/model/boards/from_cfm_registry.py",
+    "registry": "oracle/governance/cfm_parent_proxy_registry.v1.json",
+    "registrySha256": "a9ccce1a990fc93024a9ed989dec9638614928dea716add5df3bcbc31964ac4a",
+    "solanaLaunch": "ship/releases/2026-10-16-futures-product/cfm-prints-evidence.json"
+  },
+  "params": {
+    "note": "Solana mainnet Heads parameters (futures/ops/fixtures/heads-mainnet-params.proposed.json) in base units (USDC 6 decimals), except claimBond 0 (a locked board: the house's bootstrap claims carry no bond), minLiveSources 1 (one CFM source per row at the start; raise it as users add sources) and the AMBA amounts (floorPost, floorActivate, minSettleWeight), which stay at the L1 staking list's test scale until real AMBA reaches it (the owner's decision).",
+    "slashRateBps": 1000,
+    "maxStrikes": 2,
+    "proposerSlashBps": 10000,
+    "prizeCutBps": 2000,
+    "baseFillPrize": 5000000,
+    "fillPrizeSlopePpb": 0,
+    "baseUpdatePrize": 1000000,
+    "updatePrizeSlopePpb": 0,
+    "claimBond": 0,
+    "challengeBond": 5000000,
+    "challengeWindowSecs": 86400,
+    "challengeExtensionSecs": 21600,
+    "headTtlSecs": 1209600,
+    "cooldownSecs": 1209600,
+    "minDelegators": 1,
+    "minLiveSources": 1,
+    "minSettleWeight": 1,
+    "alphaBps": 0,
+    "floorPost": 100,
+    "betaBps": 5000,
+    "floorActivate": 100
+  },
+  "items": [
+    {
+      "key": "R01",
+      "bucketId": "d29f5a159e87a06da4e5514d105a220111eed1afda5ef7801d1dcc8dff4cda59",
+      "weightBps": 800,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R01\",\"cfm_series_id\":100262,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 RDIMM 32GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100262:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R01 DDR5 RDIMM 32GB: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R01 DDR5 RDIMM 32GB: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R02",
+      "bucketId": "dcb5e9b0e1018c9a66457d1f0b71df3e782f8d5e2a2f43202fd62784b3215dcf",
+      "weightBps": 1500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R02\",\"cfm_series_id\":100263,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 RDIMM 64GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100263:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R02 DDR5 RDIMM 64GB: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R02 DDR5 RDIMM 64GB: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R03",
+      "bucketId": "40c8c489a05a280fd9c5353a16a23da107003aaea802038268015d31540eb4bb",
+      "weightBps": 2000,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R03\",\"cfm_series_id\":100264,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 RDIMM 96GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100264:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R03 DDR5 RDIMM 96GB: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R03 DDR5 RDIMM 96GB: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R04",
+      "bucketId": "b0bf2302bd593a4bab44b3e0de26e1cbd02b7d4f9dbe7d5e561cc2c313882aaf",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R04\",\"cfm_series_id\":100254,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 RDIMM 16GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100254:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R04 DDR4 RDIMM 16GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R04 DDR4 RDIMM 16GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R05",
+      "bucketId": "19872c50986293f9fae9a0bb97dad83043c7e13a2fc1b800cfe8c3e8b27ae545",
+      "weightBps": 800,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R05\",\"cfm_series_id\":100255,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 RDIMM 32GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100255:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R05 DDR4 RDIMM 32GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R05 DDR4 RDIMM 32GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R06",
+      "bucketId": "28bcdb7740e11dd90393524b3be778479b2daa7158d2d42020837d8cd743f13e",
+      "weightBps": 1200,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R06\",\"cfm_series_id\":100256,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 RDIMM 64GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100256:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R06 DDR4 RDIMM 64GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R06 DDR4 RDIMM 64GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R07",
+      "bucketId": "60eb54acfdc33fc57de7e7086407fb4d71183176b10ee44c7ab0905931dd3b38",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R07\",\"cfm_series_id\":100268,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 UDIMM 16GB 5600\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100268:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R07 DDR5 UDIMM 16GB 5600: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R07 DDR5 UDIMM 16GB 5600: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R08",
+      "bucketId": "59d9bc31d6b3c99a8679c0f7e9b16bf92e21cae90c78019ea8ee36ea09686468",
+      "weightBps": 400,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R08\",\"cfm_series_id\":100270,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 UDIMM 32GB 5600\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100270:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R08 DDR5 UDIMM 32GB 5600: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R08 DDR5 UDIMM 32GB 5600: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R09",
+      "bucketId": "a165995eac5c94f7b6570849cc27c731fc6006fd6af12db1c97a38f9af4e4f11",
+      "weightBps": 300,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R09\",\"cfm_series_id\":100223,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 UDIMM 8GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100223:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R09 DDR4 UDIMM 8GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R09 DDR4 UDIMM 8GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R10",
+      "bucketId": "691d8271bbad278678d390ee61aa64cf89a43ce975751a5d38ea8cddfa979f17",
+      "weightBps": 700,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R10\",\"cfm_series_id\":100224,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 UDIMM 16GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100224:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R10 DDR4 UDIMM 16GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R10 DDR4 UDIMM 16GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R11",
+      "bucketId": "97ee285fc55afd86d068c2e7b71102971723f1879339a2b0368852fd473a2a03",
+      "weightBps": 400,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R11\",\"cfm_series_id\":100225,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 UDIMM 32GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100225:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R11 DDR4 UDIMM 32GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R11 DDR4 UDIMM 32GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R12",
+      "bucketId": "21b638035e041b8b7fdbc967c592df0f60e7a415802e4b0c0f41b2c7701381ee",
+      "weightBps": 400,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/sodimm\",\"catalog_row_id\":\"R12\",\"cfm_series_id\":100227,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 SODIMM 8GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100227:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R12 DDR4 SODIMM 8GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R12 DDR4 SODIMM 8GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    },
+    {
+      "key": "R13",
+      "bucketId": "e5fe992fcc3b8a641d9912c4b146a82cbbce903897ad562e138a916e53a9a6b3",
+      "weightBps": 500,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/sodimm\",\"catalog_row_id\":\"R13\",\"cfm_series_id\":100228,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 SODIMM 16GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100228:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+        "contract": "RAMX R13 DDR4 SODIMM 16GB 3200: Contract channel, no source on this board yet (mix share 0)",
+        "lta": "RAMX R13 DDR4 SODIMM 16GB 3200: LTA channel, no source on this board yet (mix share 0)"
+      }
+    }
+  ],
+  "sources": [
+    {
+      "key": "R01",
+      "item": "R01",
+      "channel": "spot",
+      "name": "CFM R01 DDR5 RDIMM 32GB",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R01\",\"cfm_series_id\":100262,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 RDIMM 32GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100262:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100262,
+        "label": "DDR5 RDIMM 32GB",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100262",
+        "category": "https://www.memorymarket.com/price/rdimm",
+        "cadence": "monthly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R02",
+      "item": "R02",
+      "channel": "spot",
+      "name": "CFM R02 DDR5 RDIMM 64GB",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R02\",\"cfm_series_id\":100263,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 RDIMM 64GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100263:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100263,
+        "label": "DDR5 RDIMM 64GB",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100263",
+        "category": "https://www.memorymarket.com/price/rdimm",
+        "cadence": "monthly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R03",
+      "item": "R03",
+      "channel": "spot",
+      "name": "CFM R03 DDR5 RDIMM 96GB",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R03\",\"cfm_series_id\":100264,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 RDIMM 96GB\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100264:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100264,
+        "label": "DDR5 RDIMM 96GB",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100264",
+        "category": "https://www.memorymarket.com/price/rdimm",
+        "cadence": "monthly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R04",
+      "item": "R04",
+      "channel": "spot",
+      "name": "CFM R04 DDR4 RDIMM 16GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R04\",\"cfm_series_id\":100254,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 RDIMM 16GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100254:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100254,
+        "label": "DDR4 RDIMM 16GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100254",
+        "category": "https://www.memorymarket.com/price/rdimm",
+        "cadence": "monthly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R05",
+      "item": "R05",
+      "channel": "spot",
+      "name": "CFM R05 DDR4 RDIMM 32GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R05\",\"cfm_series_id\":100255,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 RDIMM 32GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100255:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100255,
+        "label": "DDR4 RDIMM 32GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100255",
+        "category": "https://www.memorymarket.com/price/rdimm",
+        "cadence": "monthly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R06",
+      "item": "R06",
+      "channel": "spot",
+      "name": "CFM R06 DDR4 RDIMM 64GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"monthly\",\"canonical_locator\":\"https://www.memorymarket.com/price/rdimm\",\"catalog_row_id\":\"R06\",\"cfm_series_id\":100256,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 RDIMM 64GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100256:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100256,
+        "label": "DDR4 RDIMM 64GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100256",
+        "category": "https://www.memorymarket.com/price/rdimm",
+        "cadence": "monthly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R07",
+      "item": "R07",
+      "channel": "spot",
+      "name": "CFM R07 DDR5 UDIMM 16GB 5600",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R07\",\"cfm_series_id\":100268,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 UDIMM 16GB 5600\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100268:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100268,
+        "label": "DDR5 UDIMM 16GB 5600",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100268",
+        "category": "https://www.memorymarket.com/price/udimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R08",
+      "item": "R08",
+      "channel": "spot",
+      "name": "CFM R08 DDR5 UDIMM 32GB 5600",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R08\",\"cfm_series_id\":100270,\"currency\":\"USD\",\"exact_row_label\":\"DDR5 UDIMM 32GB 5600\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100270:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100270,
+        "label": "DDR5 UDIMM 32GB 5600",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100270",
+        "category": "https://www.memorymarket.com/price/udimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R09",
+      "item": "R09",
+      "channel": "spot",
+      "name": "CFM R09 DDR4 UDIMM 8GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R09\",\"cfm_series_id\":100223,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 UDIMM 8GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100223:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100223,
+        "label": "DDR4 UDIMM 8GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100223",
+        "category": "https://www.memorymarket.com/price/udimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R10",
+      "item": "R10",
+      "channel": "spot",
+      "name": "CFM R10 DDR4 UDIMM 16GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R10\",\"cfm_series_id\":100224,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 UDIMM 16GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100224:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100224,
+        "label": "DDR4 UDIMM 16GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100224",
+        "category": "https://www.memorymarket.com/price/udimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R11",
+      "item": "R11",
+      "channel": "spot",
+      "name": "CFM R11 DDR4 UDIMM 32GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/udimm\",\"catalog_row_id\":\"R11\",\"cfm_series_id\":100225,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 UDIMM 32GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100225:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100225,
+        "label": "DDR4 UDIMM 32GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100225",
+        "category": "https://www.memorymarket.com/price/udimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R12",
+      "item": "R12",
+      "channel": "spot",
+      "name": "CFM R12 DDR4 SODIMM 8GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/sodimm\",\"catalog_row_id\":\"R12\",\"cfm_series_id\":100227,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 SODIMM 8GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100227:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100227,
+        "label": "DDR4 SODIMM 8GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100227",
+        "category": "https://www.memorymarket.com/price/sodimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    },
+    {
+      "key": "R13",
+      "item": "R13",
+      "channel": "spot",
+      "name": "CFM R13 DDR4 SODIMM 16GB 3200",
+      "spec": "amoeba-cfm-parent-definition-v1\u0000{\"cadence\":\"weekly\",\"canonical_locator\":\"https://www.memorymarket.com/price/sodimm\",\"catalog_row_id\":\"R13\",\"cfm_series_id\":100228,\"currency\":\"USD\",\"exact_row_label\":\"DDR4 SODIMM 16GB 3200\",\"field\":\"Latest\",\"mapping_mode\":\"shared_parent_assessment_proxy\",\"market\":\"RAMX\",\"parent_source_key\":\"CFM:RAMX:100228:LATEST:USD\",\"publisher_cluster_id\":\"CFM\",\"publisher_id\":\"CFM\",\"raw_value_scale\":6,\"schema\":\"amoeba.cfm-parent-definition.proposed-v1\",\"unit_policy\":\"Preserve the publisher gauge unit; no per-GB, per-die or whole-wafer conversion is asserted\",\"value_semantics\":\"CFM published category assessment; not an observed price for any child MPN\",\"wafer_session_selection\":null}",
+      "fetch": {
+        "kind": "cfm",
+        "series": 100228,
+        "label": "DDR4 SODIMM 16GB 3200",
+        "field": "Latest",
+        "page": "https://www.memorymarket.com/price/ews/100228",
+        "category": "https://www.memorymarket.com/price/sodimm",
+        "cadence": "weekly",
+        "currency": "USD"
+      }
+    }
+  ]
+}

@@ -24,6 +24,40 @@ TC_FN bool control_leaf(Result& result, const uint8_t request[32]) {
   return merkle::b::event_leaf(request, nullptr, 0, &out, merkle::b::RUNTIME_LEAF, out.digest);
 }
 
+#if TC_WORM_VM
+// worm/worm_vm_auth.cuh: a v2 event's leaf, binding the bank's manifest head.
+TC_FN bool worm_vm_leaf(const tc_worm::coreb::Bank& bank, const uint8_t id[32], Result& result, uint32_t code);
+// A tick's placements (worm/worm_vm_auth.cuh apply_worm_vm_tick; 9 December): the WORM_TICK at `tick` placed `n`
+// orders, the j-th (1 <= j <= n) resting at position tick + j inside the TICK's event. After the TICK's own record,
+// each of those positions takes its receipt and leaf here, in order, and the history ends at the last: the receipt
+// unsigned (account 0, root 2: no retry matches it), its request coreb placement_request(tick, j) (the tick id and j);
+// its result the event's kind (WORM_TICK, control 0) at tick + j, its head (tick + j, CONTROL_STATUS, filled
+// WORM_TICK, rested j); its leaf that head's format B leaf over that request, no fills (= coreb placement_leaf, which
+// tensor-worm-vm coreb/leaf.rs pins). No manifest head: the TICK's own leaf binds it once, after the whole tick.
+// Each request and leaf is a function of the tick and j only: the walk's grid makes them side by side after the tick's
+// settle (worm/worm_vm_auth.cuh WormVmPlaceLeaves) and here they are copied, or formed here when it made none.
+TC_FN bool worm_vm_place_leaf(uint64_t tick, uint32_t j, uint8_t request[32], uint8_t digest[32]);
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool worm_vm_placed(State<R,S,H>& s, uint64_t tick, uint32_t n) {
+  if (n > tc_worm::coreb::PENDING || n > H || tick + n < tick || tick + n > s.market.executed) return false;
+  for (uint32_t j = 1; j <= n; ++j) {
+    const uint64_t position = tick + j;
+    auto& kept = s.receipts[(position - 1) % H];
+    kept = {}; kept.root = 2u;
+    if (s.receipt_count < H) ++s.receipt_count;
+    Result& r = kept.result;
+    r = {}; r.kind = WORM_TICK; r.position = position;
+    auto& out = r.trade;
+    out.position = position; out.status = CONTROL_STATUS; out.filled = WORM_TICK; out.rested = j;
+    if (!worm_vm_place_leaf(tick, j, kept.request, out.digest)) {
+      tc_worm::coreb::placement_request(tick, j, kept.request);
+      if (!merkle::b::event_leaf(kept.request, nullptr, 0, &out, merkle::b::RUNTIME_LEAF, out.digest)) return false;
+    }
+    for (unsigned i = 0; i < 32; ++i) r.history[i] = s.history[i] = out.digest[i];
+  }
+  return true;
+}
+#endif
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& genesis, Result& result) {
   (void)genesis;
@@ -42,12 +76,24 @@ static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& ge
     if (result.trade.position != result.position) return false;
   } else
 #endif
+#if TC_WORM_VM
+  // A v2 event's leaf binds the bank's manifest head after it (worm_vm_auth.cuh worm_vm_leaf; a tick's, after the
+  // whole tick: its placements follow it below).
+  if (result.kind == WORM_UPLOAD_PART || result.kind == WORM_TICK || result.kind == WORM_FUND) {
+    if (result.trade.position != result.position) return false;
+  } else if (result.kind == WORM_REGISTER || result.kind == WORM_CONTROL) {
+    if (!worm_vm_leaf(s.worm_vm, kept.request, result, result.trade.rested)) return false;   // its code: apply_worm_vm_signed
+  } else
+#endif
 #if TC_COLLATERAL
   // A cash request's leaf was formed where it ran (tc::apply_event), as a trade's.
   // A bridge deposit's (kind 12, bridge_chain.cuh) too.
   if (result.kind == TRADE || result.kind == CASH || result.kind == 7u /* settle::IMPORT_KIND */ || result.kind == 8u /* PLACEMENT_KIND */ ||
 #if TC_MARKET_TRANSFER
       result.kind == 13u ||
+#endif
+#if TC_SPOT
+      result.kind == 23u /* a spot market's observed AMBA: bridge_chain.cuh, as kind 12 */ ||
 #endif
       result.kind == 12u /* bridge_chain::DEPOSIT_KIND */) {
 #elif TC_MAKER_SLOTS || TC_SETTLEMENT
@@ -61,6 +107,10 @@ static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& ge
   } else if (!control_leaf(result, kept.request)) return false;
   for (unsigned i = 0; i < 32; ++i) result.history[i] = s.history[i] = result.trade.digest[i];
   kept.result = result;
+#if TC_WORM_VM
+  // An applied tick's code (rested) is its placement count: their positions follow its own.
+  if (result.kind == WORM_TICK && !worm_vm_placed(s, result.position, result.trade.rested)) return false;
+#endif
   return true;
 }
 // The event root of the node that ends at s.market.executed and follows a parent

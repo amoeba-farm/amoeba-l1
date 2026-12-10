@@ -426,6 +426,31 @@ struct CheckSite {
 #if TC_ORACLE_CASH && !(TC_COLLATERAL && TC_SETTLEMENT && TC_FORMAT_B && TC_CREDIT)
 #error "TC_ORACLE_CASH needs TC_COLLATERAL, TC_SETTLEMENT, TC_FORMAT_B and TC_CREDIT (the production line's funded ledger; its totals follow the credit line in every layout)"
 #endif
+// The AMBA/USDC spot market (docs/markets.md): the funded ledger in its spot form. The
+// account row becomes SpotBalance {base, quote, base_received, base_sent, quote_received, quote_sent} (48 bytes); a tick
+// p costs lo + p * step quote units a lot of LOT base units (the grid: genesis economics, committed in the market
+// header with both assets' totals); a fill moves LOT base units a lot against the maker's cost; a buy is admitted when
+// q * cost(p) <= free quote, a sell when q * LOT <= free base (else COLLATERAL_SHORT); deposits and withdrawals (ops 8
+// and 9) name their asset in side (0 quote, 1 base). No position and no settlement. OFF by default: with 0 every kernel
+// preprocesses to exactly the source it had before. The scalar path only (tc::apply_event, the commitment, the
+// genesis): the scan's bound, the batched walk, the resting lane and the engine's lanes refuse it at compile time until
+// each is ported (design section 4 item 4).
+#ifndef TC_SPOT
+#define TC_SPOT 0
+#endif
+#if TC_SPOT && !(TC_COLLATERAL && TC_FORMAT_B)
+#error "TC_SPOT needs TC_COLLATERAL and TC_FORMAT_B (the funded ledger's cash ops, CASH requests and resting sums; format B's leaves)"
+#endif
+#if TC_SPOT && (TC_MAKER_SLOTS || TC_CREDIT || TC_ORACLE_CASH || TC_MARKET_TRANSFER)
+#error "TC_SPOT: a spot market has no maker slots, credit line, oracle cash or shared USDC (all on futures rows)"
+#endif
+// TC_SPOT with TC_SETTLEMENT (core B's line needs the settlement machinery: TC_SETTLE_REPLAY_PAR): compiled, but a spot
+// market never closes or settles: every import is refused (settle/chain.cuh, apply_import), the market stays Open.
+// TC_SPOT with the engine (TC_ENGINE, TC_INDEX_PAR, the TC_CO_* margin machinery): refused at compile time until ported
+// (engine/window.cuh, contested.cuh); the spot build matches on the S5a walk (parallel/walk.cuh) instead.
+#if TC_SPOT && (TC_WORM_GUARD || TC_WORM_VM)
+#error "TC_SPOT: the worm reads and places on futures rows; not ported to the spot rows"
+#endif
 // TC_COLLATERAL with TC_S5A_WALK: parallel/walk.cuh moves collateral as do_limit does
 // (docs/state-commitments.md; the #error that stood here is removed).
 // Chunked levels (market-state/b2) and collateral (market-state/c1) together: market-state/c2,

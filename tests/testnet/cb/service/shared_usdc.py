@@ -35,6 +35,9 @@ def uint(value):
     return int(value)
 
 
+ZERO_LANE = dict(outSeq='0', inSeq='0', outTo='0', inFrom='0', outTip='00'*32)
+
+
 def transferable(book, account):
     free = book.free(account)
     if account == book.credit_owner:
@@ -66,7 +69,7 @@ class SharedUsdc:
                     PRIMARY KEY(chain,genesis));
                 CREATE TABLE IF NOT EXISTS closed_cut(chain BLOB PRIMARY KEY, data TEXT);
                 CREATE TABLE IF NOT EXISTS archive(chain BLOB,genesis BLOB,range_number INTEGER,end_pos TEXT,node BLOB,
-                    PRIMARY KEY(chain,genesis,range_number));
+                    executed TEXT, PRIMARY KEY(chain,genesis,range_number));
                 CREATE TABLE IF NOT EXISTS attempt(chain BLOB, genesis BLOB, position TEXT, frame BLOB,
                     rid BLOB, context BLOB, fact_hash BLOB, success INTEGER, request BLOB, row BLOB,
                     cert BLOB, path TEXT, PRIMARY KEY(chain,genesis,position));
@@ -82,6 +85,11 @@ class SharedUsdc:
                 CREATE TABLE IF NOT EXISTS evidence(src BLOB, dst BLOB, seq TEXT, role INTEGER,
                     msg BLOB, sig BLOB, pos TEXT, PRIMARY KEY(src,dst,seq,role));
             """)
+            # The executed position an archived range ends at (verified_archive counts each range's rows from it); a
+            # database from before it gains the column, its ranges' left NULL (the next range then counts from its own
+            # first row).
+            if 'executed' not in {r[1] for r in db.execute('PRAGMA table_info(archive)')}:
+                db.execute('ALTER TABLE archive ADD COLUMN executed TEXT')
 
     @contextmanager
     def db(self):
@@ -92,15 +100,48 @@ class SharedUsdc:
         finally:
             db.close()
 
+    def held(self):
+        """The fleet's markets held out of the transfers (service.py --transfer-hold)."""
+        return {h.upper() for c in self.hub.chains[:1] for h in (getattr(c.args, 'transfer_hold', None) or ())}
+
+    def members(self):
+        """The fleet's markets in the transfer registry: its peers once attached, before that every market not held. A
+        market outside it (a next quarter's market added before an authenticated registry upgrade names it:
+        docs/markets.md) runs on the base format, held (--transfer-hold), with the bridge's
+        own deposits, withdrawals and 1:1 check, and takes no part in the shared balance."""
+        if self.group:
+            peers = {m for m, _, _ in self.group['peers']}
+            return [c for c in self.hub.chains if c.market_id in peers]
+        held = self.held()
+        return [c for c in self.hub.chains if c.symbol not in held]
+
+    def outside(self):
+        """The fleet's markets the registry does not name."""
+        inside = {c.market_id for c in self.members()}
+        return [c for c in self.hub.chains if c.market_id not in inside]
+
+    def joined(self):
+        """The members that run on the transfer section: every member but one the registry names that has not
+        activated yet (a market an upgraded registry added, before its own activation term end; tensor/docs/
+        docs/markets.md). Such a market has never moved a transfer, so until then it keeps
+        the bridge's own 1:1 check (backing's `activationPending`), like a market outside the registry."""
+        return [c for c in self.members() if not self.activation_pending(c)]
+
+    def activation_pending(self, chain):
+        t = chain.term
+        return (t is not None and not t.market.transfer and 'marketTransfer' not in t.manifest and
+                self.previous_cut(chain) is None)
+
     def configure(self, chain, term, fixture_keys=None):
         """A bare flag may bootstrap the TEST registry only. Real fleets supply the approved binary."""
         if fixture_keys is not None and not self.path.exists():
             # Genesis is established before group activation. The previous quorum signs the v7 successor.
-            manifests = [c.root / 'terms/00001/genesis/manifest.json' for c in self.hub.chains]
+            chains = self.members()
+            manifests = [c.root / 'terms/00001/genesis/manifest.json' for c in chains]
             while not self.hub.stop.is_set():
                 try:
                     peers = [(c.market_id, len(m['collateral']), bytes.fromhex(m['genesis']))
-                             for c, p in zip(self.hub.chains, manifests) for m in [json.loads(p.read_bytes())]]
+                             for c, p in zip(chains, manifests) for m in [json.loads(p.read_bytes())]]
                     break
                 except (FileNotFoundError, json.JSONDecodeError):
                     self.hub.stop.wait(.05)
@@ -110,19 +151,27 @@ class SharedUsdc:
                 if not self.path.exists():
                     SS.durable_write(self.path, BV.transfer_group(BV.sha(b'FAKE Solana genesis'),
                         self.bridge.source.program(), self.bridge.source.mint(self.bridge.asset), fixture_keys,
-                        self.hub.chains[0].market_id, sorted(peers)))
+                        chains[0].market_id, sorted(peers)))
         raw = self.path.read_bytes()
         g = BV.parse_group(raw)
         peers = {m: (n, cid) for m, n, cid in g['peers']}
+        # Every market not held is in the registry, and the registry names only this fleet's markets (a held one may be
+        # in it or not: a next quarter's market is outside it until an upgraded registry names it).
+        fleet = {c.market_id for c in self.hub.chains}
+        unheld = {c.market_id for c in self.hub.chains if c.symbol not in self.held()}
         if (peers.get(chain.market_id) != (len(term.manifest['collateral']), term.chain)
-                or set(peers) != {c.market_id for c in self.hub.chains}
-                or len(peers) != len(self.hub.chains)
+                or not unheld <= set(peers) <= fleet
                 or g['program'] != self.bridge.source.program() or g['mint'] != self.bridge.source.mint(self.bridge.asset)
                 or self.bridge.attesters() != ({k: 1 for k in g['keys']}, 3)
                 or len(set(term.cert_weights)) != 1 or term.cert_weights[0] <= 0):
             raise ValueError('transfer registry differs from the funded fleet')
         if term.market.transfer and term.market.transfer['group'] != raw.hex():
-            raise ValueError('opening has another transfer registry')
+            # An activated chain on the registry the approved one upgrades (only additions: section 2a of
+            # docs/markets.md) runs this term on it; its end signs the upgrade.
+            try:
+                BV.group_upgrade(bytes.fromhex(term.market.transfer['group']), raw)
+            except ValueError as error:
+                raise ValueError(f'opening has another transfer registry: {error}') from None
         with self.lock:
             if self.raw and self.raw != raw:
                 raise ValueError('transfer registry changed while attached')
@@ -159,14 +208,46 @@ class SharedUsdc:
         self.parents.update(verified_parents)
 
     def capability(self):
-        if self.config:
+        """The advertised group: the registry every activated member runs, once each of that registry's markets in the
+        fleet runs it with its public archive read; kept across term changes. During a registry upgrade (tensor/docs/
+        docs/markets.md) that is the running registry G until every market runs the approved
+        G' (a market G' adds counts once it activated), then G'."""
+        if not self.group:
             return self.config
-        if self.group and all(c.term and c.term.open and c.term.market.transfer and
-                              self.archives.get(c.term.genesis, (0,))[0] and not getattr(c.term, 'archive_error', None) and
-                              c.term.market.transfer['group'] == self.raw.hex() for c in self.hub.chains):
-            self.config = dict(version=1, group=self.raw.hex(), groupId=BV.sha(self.raw).hex(),
-                               homeMarket=self.hub.chain(self.group['home']).key)
+        chains = self.joined()
+        if not all(c.term and c.term.open and c.term.market.transfer and self.archives.get(c.term.genesis, (0,))[0] and
+                   not getattr(c.term, 'archive_error', None) for c in chains):
+            return self.config
+        raw = self.running_registry({c.term.market.transfer['group'] for c in chains})
+        if raw is None:
+            return self.config
+        registry = BV.parse_group(raw)
+        fleet = {c.market_id for c in self.hub.chains}
+        on_it = {c.market_id for c in chains if c.term.market.transfer['group'] == raw.hex()}
+        if {m for m, _, _ in registry['peers']} & fleet <= on_it and (
+                not self.config or self.config['group'] != raw.hex()):
+            self.config = dict(version=1, group=raw.hex(), groupId=BV.sha(raw).hex(),
+                               homeMarket=self.hub.chain(registry['home']).key)
         return self.config
+
+    @staticmethod
+    def running_registry(groups):
+        """The registry the activated members' openings name (hex set): the one, or during a registry upgrade the
+        running G that every other one (G') upgrades. A market G' adds activates on G' at its first term end after the
+        restart, which can come long before an upgrading member's term end; until that member takes G' the fleet
+        still runs G (its markets transfer on it), so G stays advertised, also after a restart, which keeps no
+        advertised group (cards, 10 December 2026: sharedUsdc was empty for a whole card term). None when the
+        registries are not one upgrade chain."""
+        raws = sorted((bytes.fromhex(g) for g in groups), key=len)
+        if len(raws) == 1:
+            return raws[0]
+        for base in raws:
+            try:
+                if all(r == base or BV.group_upgrade(base, r) for r in raws):
+                    return base
+            except ValueError:
+                continue
+        return None
 
     def record(self, db, term, request, reply, proof, certificate):
         """Archive a full frame only after its kept body, range certificate and receipt have all verified."""
@@ -277,8 +358,16 @@ class SharedUsdc:
                     self.scanned.add(path)
 
     @staticmethod
-    def verified_archive(chain, term, number, begin, parent, path):
-        """Bind even signature bytes to the QC's ordered body, then bind every economic result to its receipt root."""
+    def verified_archive(chain, term, number, begin, parent, path, executed=None):
+        """Bind even signature bytes to the QC's ordered body, then bind every economic result to its receipt root.
+
+        Every archived applied row must verify (row_proofs.verify_row; a Worm VM v2 row with its TC/api-proof/v3
+        manifest head, never skipped), and the range's whole receipt tree is rebuilt from them against the certified
+        receiptRoot: each row's leaf in position order and, after an applied TICK at P whose tick placed n orders, its
+        placements' receipts (positions P + 1 .. P + n, no rows of their own: row_proofs.placement_receipts). Positions
+        count from the range's base, `executed` (the executed position the previous range ended at; the term's opening
+        `executed` for range 0): each row takes the next one, a TICK 1 + n. With no base given (a caller that does not
+        carry it past range 0), the rows only have to follow one another after the opening's."""
         import service
         from core_b_funded_body import requests_from_kept_body
         from transfer_replay import archive_range
@@ -299,25 +388,42 @@ class SharedUsdc:
             for section, index, part in RP.parse_any(packet) or ():
                 if section == number:
                     parts[index].add(part, packet)
-        checked = []
+        root = bytes.fromhex(cert['receiptRoot'])
+        opening = int(term.manifest.get('executed') or 0)
+        at = executed if executed is not None else opening if number == 0 else None
+        checked, leaves = [], []
         for entry in data['entries']:
             index = slot(entry['index'])
             if index >= len(requests):
                 raise ValueError('archived index outside the range')
+            if checked and index <= checked[-1][1]:
+                raise ValueError('archived rows out of order')
             request, raw = requests[index], bytes.fromhex(entry['row'])
             proof = parts[index].proof()
-            if not RP.verify_row(request, raw, proof, bytes.fromhex(cert['receiptRoot']))[0]:
+            if not RP.verify_row(request, raw, proof, root)[0]:
                 raise ValueError('invalid archived row')
             position = int.from_bytes(raw[32:40], 'little')
-            if not 0 < position-int(term.manifest.get('executed') or 0) <= end:
+            if position != (at + 1 if at is not None else max(position, opening + 1)):
                 raise ValueError('archived position outside its certificate')
+            if proof['leaf'] != len(leaves):
+                raise ValueError('incomplete receipt tree')
+            leaves.append(RP.proven_leaf(request, raw, proof)[0])
+            placed = RP.tick_placements(raw)
+            leaves += RP.placement_receipts(position, placed, proof['arrival'], proof['slot'])
+            at = position + placed
             checked.append((position, index, request, raw, proof))
-        leaves = {proof['leaves'] for *_, proof in checked}
-        indices = [proof['leaf'] for *_, proof in checked]
-        if (checked and (leaves != {len(checked)} or indices != list(range(len(checked))))) or (
-                not checked and cert['receiptRoot'] != RP.tree_hash([]).hex()):
+        if any(proof['leaves'] != len(leaves) for *_, proof in checked) or RP.tree_hash(leaves) != root:
             raise ValueError('incomplete receipt tree')
         return checked, payload, cert
+
+    @staticmethod
+    def executed_after(checked, executed):
+        """The executed position a verified range (verified_archive's rows) ends at: its last row's, plus the orders an
+        applied TICK there placed (they rest inside its event); `executed` when it applied no row."""
+        if not checked:
+            return executed
+        position, _, _, raw, _ = checked[-1]
+        return position + RP.tick_placements(raw)
 
     def import_range(self, c, t, k, checked, payload, cert):
         import service
@@ -339,11 +445,19 @@ class SharedUsdc:
                     continue
                 if live:
                     t.proven_positions[position] = raw[:32]
-                    if proof['leaf']+1 == proof['leaves']:
-                        t.cut_position = max(getattr(t, 'cut_position', 0), position)
+                    # The range's last leaf: its last row's, or, after a TICK at P, its last placement's (P + n).
+                    placed = RP.tick_placements(raw)
+                    if proof['leaf']+1+placed == proof['leaves']:
+                        t.cut_position = max(getattr(t, 'cut_position', 0), position+placed)
                     if position > t.market.position:
                         pend = c.pending.get(raw[:32])
-                        if pend is None:
+                        if pend is None and raw[41] == RP.WORM_TICK:
+                            # A TICK whose reply this gateway (its operator) missed: the replay takes it as the ledger's
+                            # stand-in for a leader row (positions P .. P + n), as leader_pending registers one.
+                            pend = service.Pending(raw[:32], service.leader_row_record(raw[:32], RP.WORM_TICK,
+                                                   c.market_id, placed), None, service.LEADER_ROW_WHAT[RP.WORM_TICK])
+                            c.pending[pend.identity] = pend
+                        elif pend is None:
                             pend = service.Pending(raw[:32], request, struct.unpack_from('<I', request, 72)[0], 'archived')
                             c.pending[pend.identity] = pend
                         if pend.reply is None:
@@ -355,19 +469,23 @@ class SharedUsdc:
     def read_term_archive(self, c, t):
         if t.genesis not in self.archives:
             with self.db() as db:
-                last = db.execute('SELECT range_number,end_pos,node FROM archive WHERE chain=? AND genesis=? '
+                last = db.execute('SELECT range_number,end_pos,node,executed FROM archive WHERE chain=? AND genesis=? '
                                   'ORDER BY range_number DESC LIMIT 1', (t.chain, t.genesis)).fetchone()
-            self.archives[t.genesis] = (last[0]+1, int(last[1]), last[2]) if last else (0, 0, t.genesis)
-        k, begin, parent = self.archives[t.genesis]
+            self.archives[t.genesis] = ((last[0]+1, int(last[1]), last[2], None if last[3] is None else int(last[3]))
+                                        if last else (0, 0, t.genesis, int(t.manifest.get('executed') or 0)))
+        k, begin, parent, executed = self.archives[t.genesis]
         archive = t.run_dir/'certified-rows'
         while (path := archive/f'{k}.json').is_file():
-            checked, payload, cert = self.verified_archive(c, t, k, begin, parent, path)
+            checked, payload, cert = self.verified_archive(c, t, k, begin, parent, path, executed)
             self.import_range(c, t, k, checked, payload, cert)
             begin, parent = cert['position'], bytes.fromhex(cert['node'])
+            executed = self.executed_after(checked, executed)
             with self.db() as db:
-                db.execute('INSERT OR IGNORE INTO archive VALUES(?,?,?,?,?)', (t.chain, t.genesis, k, str(begin), parent))
+                db.execute('INSERT OR IGNORE INTO archive(chain,genesis,range_number,end_pos,node,executed) '
+                           'VALUES(?,?,?,?,?,?)', (t.chain, t.genesis, k, str(begin), parent,
+                                                   None if executed is None else str(executed)))
             k += 1
-            self.archives[t.genesis] = (k, begin, parent)
+            self.archives[t.genesis] = (k, begin, parent, executed)
         marker = archive/'incomplete.json'
         if marker.exists() and k <= json.loads(marker.read_bytes())['range']:
             raise ValueError('the validator reported incomplete public evidence')
@@ -395,7 +513,7 @@ class SharedUsdc:
                         previous = SimpleNamespace(chain=t.chain, genesis=genesis, manifest=manifest, run_dir=directory/'run',
                                                    cert_keys=keys, cert_weights=weights)
                         self.read_term_archive(c, previous)
-                        _, ordered, node = self.archives[genesis]
+                        _, ordered, node, _ = self.archives[genesis]
                         if (ordered, node) != (expected_end, expected_node):
                             raise ValueError('public archive has not reached the predecessor anchor')
                     self.archived_terms.add(genesis)
@@ -690,7 +808,7 @@ class SharedUsdc:
         from bridge import credit_off_vault
         cuts, missing = {}, []
         self.missing_why = {}
-        for c in self.hub.chains:
+        for c in self.joined():
             snap = self.snapshot(c)
             if not snap:
                 missing.append(c.key)
@@ -702,7 +820,8 @@ class SharedUsdc:
             market = c.term.market
             book = market.book
             _, recipients = self.authority_index(c)
-            counters = {a:(r[3], r[2]) for a, r in enumerate(book.rows) if r[2] or r[3]}
+            # Each slot's USDC (received, sent): a futures row's, a spot market's quote side (service_spot.py).
+            counters = {a: n for a in range(len(book.rows)) for n in [market.counters(a)] if n[0] or n[1]}
             # Include unused keyed recipients so pending deposits are represented as lag. A recipient that names
             # several slots (one root key opened on two slots) leaves those slots out of the cut; the market is left
             # out only when such a slot moved cash (its received/sent counters), which the cut must account for.
@@ -713,7 +832,8 @@ class SharedUsdc:
                 missing.append(c.key)
                 self.missing_why[c.key] = f'cash counters without a single recipient: slots {sorted(unaccounted)[:8]}'
             cuts[c.market_id] = dict(snapshot=snap, lanes={m:dict(l) for m, l in market.lanes.items()},
-                                      total=book.total, oracle=book.oracle_in-book.oracle_out, off=credit_off_vault(c),
+                                      total=market.total('USDC'), oracle=book.oracle_in-book.oracle_out,
+                                      off=credit_off_vault(c),
                                       allocation=c.allocation_total, counters=counters, recipients=addresses,
                                       symbol=c.symbol, key=c.key)
         self.last_cuts.update(cuts)
@@ -730,7 +850,9 @@ class SharedUsdc:
                     if sm == dm:
                         continue
                     dst = hex32(d['snapshot']['chainId'])
-                    out, inc = s['lanes'][dm], d['lanes'][sm]
+                    # A lane the source's or destination's registry does not hold yet (an upgrade's new peer, before
+                    # that market's term end takes the upgraded registry) has moved nothing.
+                    out, inc = s['lanes'].get(dm, ZERO_LANE), d['lanes'].get(sm, ZERO_LANE)
                     os, ot = int(out['outSeq']), int(out['outTo'])
                     ins, it = int(inc['inSeq']), int(inc['inFrom'])
                     flight += ot-it
@@ -813,13 +935,25 @@ class SharedUsdc:
         if refresh and not ok:
             # Solana finalization or a peer commit may have advanced during the independent reads.
             with self.hub.lock:
-                changed = any(self.snapshot(c) != cuts[c.market_id]['snapshot'] for c in self.hub.chains
+                changed = any(self.snapshot(c) != cuts[c.market_id]['snapshot'] for c in self.members()
                               if c.market_id in cuts)
             if changed:
                 return self.backing(refresh=False)
-        for c in self.hub.chains:
+        for c in self.joined():
             if c.market_id not in cuts:
                 markets[c.symbol] = dict(ok=False, status='incomplete', allocation=c.allocation_total)
+        outside, pending = self.outside(), [c for c in self.members() if self.activation_pending(c)]
+        if outside or pending:
+            # Markets outside the registry, and those an upgraded registry names that have not activated yet: each its
+            # own 1:1 check (bridge.ValidatorBridge.market_backing), as without shared USDC; their accounts' Solana
+            # ledgers are part of the same vault. A market that joined shows neither mark.
+            views, outside_vault, checks = self.bridge.market_backing(outside + pending)
+            waiting = {c.symbol for c in pending}
+            for symbol, view in views.items():
+                markets[symbol] = dict(view, transferIn='0', transferOut='0',
+                                       **({'activationPending': True} if symbol in waiting else {'outsideRegistry': True}))
+            vault += outside_vault
+            ok &= all(checks)
         status = 'incomplete' if missing else 'ok' if ok and held+flight == expected else 'mismatch'
         return {self.bridge.asset:dict(decimals=6, solana=solana, markets=markets, vaultForL1=vault, mode='validators',
             stuckReleases=self.bridge.stuck(), transferIn=str(tin), transferOut=str(tout), lanes=lanes,
@@ -839,7 +973,7 @@ class SharedUsdc:
         rows, owned = [], set()
         with self.hub.lock:
             cuts, missing = self.cut()
-            for c in self.hub.chains:
+            for c in self.joined():
                 if c.key in missing:
                     continue
                 book = c.term.market.book
@@ -857,8 +991,8 @@ class SharedUsdc:
                             transferable=str(transferable(book, a)), rootHash=root.hex(), recipient=who.hex()))
         _, _, flight, ok = self.lanes(cuts, missing, owned, {BV.funding_tag(r) for r in roots})
         if not ok:
-            missing.extend(c.key for c in self.hub.chains)
-            for c in self.hub.chains:
+            missing.extend(c.key for c in self.members())
+            for c in self.members():
                 self.missing_why.setdefault(c.key, 'transfer lanes not consistent across the cut')
         why = {k: self.missing_why.get(k) for k in sorted(set(missing))}
         return dict(groupId=self.config['groupId'], complete=not missing, markets=rows, missing=sorted(set(missing)),
@@ -880,6 +1014,9 @@ class SharedUsdc:
             reason = None
             if side > 1 or price >= TICKS or not 0 < qty <= 0xffffffff:
                 reason = 'invalid-order'
+            elif getattr(c, 'spot', False):
+                # A spot market (service_spot.py): a buy holds back q x cost(p) of USDC, a sell no USDC (its AMBA).
+                projected = free - (qty * book.cost(price) if side == 0 else 0)
             elif book.phase:
                 reason = 'market-closed'
             elif a == book.credit_owner and book.credit_limit:

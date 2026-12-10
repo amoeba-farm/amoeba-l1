@@ -51,6 +51,55 @@ OP_DEPOSIT, OP_WITHDRAW = 8, 9                        # tc.cuh; CASH requests (k
 OP_ORACLE_IN = 11       # tc.cuh (TC_ORACLE_CASH): collateral into the oracle (docs/oracle.md)
 UNKNOWN_OP = 4
 WORM_KINDS = (13, 14)       # WORM, WORM_PLACE (traffic/worm_events.py; 10 OPEN, 11 KEY, 12 the bridge deposit)
+# Worm VM v2 (TC_WORM_VM; pinned/sink/.../protocol/auth_wire.cuh, worm/worm_vm_auth.cuh;
+# docs/worm.md): an account's WORM_UPLOAD_PART (unsigned), WORM_REGISTER (root)
+# and WORM_CONTROL (root, or a hot session's PAUSE), and the leader's WORM_TICK row, whose client is the operator (this
+# gateway's socket, tc_term_worm_operator): the gateway never sends it, it only gets its replies. An applied TICK at
+# position P whose tick placed n orders (its reply's rested) takes positions P .. P + n: its placements rest inside its
+# own event (9 December). Kind 23 is WORM_FUND (docs/worm.md): bridged AMBA into an owner's
+# worm-stake funds, quorum-signed by the validators' observations as kind 12 is and relayed by the gateway's bridge
+# (never taken from a client; the slot rows that once had 23 are gone).
+WORM_UPLOAD_PART, WORM_REGISTER, WORM_CONTROL, WORM_TICK, WORM_FUND = 19, 20, 21, 22, 23
+WORM_VM_CLIENT_KINDS = (WORM_UPLOAD_PART, WORM_REGISTER, WORM_CONTROL)
+WORM_VM_LEADER_KINDS = (WORM_TICK,)
+WORM_VM_BRIDGE_KINDS = (WORM_FUND,)
+WORM_VM_KINDS = WORM_VM_CLIENT_KINDS + WORM_VM_LEADER_KINDS + WORM_VM_BRIDGE_KINDS
+WORM_PART_BODY = 32 + 736   # the next part's request id, then 736 payload bytes
+# A refused v2 row (auth.cuh Admission 22; 21 is UNFUNDED): no position, no nonce used, `cls << 8 | code` in its reply's
+# control (class 2 a v2 rule, class 1 a malformed v2 body: MALFORMED). An applied one has control 0 and its code in the
+# reply's `rested` (the v2 leaf's head: status 2, filled = kind, rested = code).
+WORM_REFUSED = 22
+# The reply's names for a class-2 code of an account's v2 row (tensor-worm-vm coreb::bundle::refusal_code). A TICK's
+# class-2 codes are the tick's (tick_refusal_code), numbered on their own.
+WORM_VM_REFUSALS = {1: 'malformed', 2: 'wrong-market', 3: 'wrong-chain', 4: 'bad-image', 5: 'duplicate-worm',
+                    6: 'wrong-owner', 7: 'not-allocated', 8: 'sub-account-bound', 9: 'insufficient-stake',
+                    10: 'stake-overflow', 11: 'equity-mismatch', 12: 'no-mark', 13: 'unknown-worm', 14: 'over-budget',
+                    15: 'bad-limits', 16: 'missing-part', 17: 'wrong-index', 18: 'wrong-object', 19: 'wrong-length',
+                    20: 'wrong-part-owner', 21: 'bad-link', 24: 'registry-full', 25: 'staging-full',
+                    26: 'sub-account-busy', 27: 'stake-below-minimum', 28: 'notional-over-cap',
+                    29: 'owner-unfunded', 30: 'already-allocated', 31: 'insufficient-funds', 32: 'wrong-total',
+                    33: 'self-allocation', 34: 'worm-not-stopped', 35: 'storage-full', 36: 'owner-storage-quota',
+                    37: 'owner-staging-full'}
+# What a leader row's reply registers as here (service_link.ChainLink.leader_pending), and what its ledger line holds in
+# place of the row's bytes, which this gateway never has (the TICK's leader-stamped time and its number are in no
+# reply): pad32(LEADER_ROW_DOMAIN) || the row's identity (sha256 of its bytes, the reply's) || kind, market, 0,
+# code (LE u32: at bytes 64..80, so a reader that looks at a request's kind there sees 22). A TICK's code is the
+# orders it placed: the replay takes 1 + code positions for it. Never sent anywhere.
+LEADER_ROW_DOMAIN = b'amoeba/gateway/worm-vm-row/v1'.ljust(32, b'\0')
+LEADER_ROW_WHAT = {WORM_TICK: 'worm-tick'}
+
+
+def leader_row_record(identity, kind, market, code):
+    """The ledger's stand-in for a leader row (LEADER_ROW_DOMAIN): 80 bytes."""
+    return LEADER_ROW_DOMAIN + identity + struct.pack('<IIII', kind, market, 0, code)
+
+
+def parse_leader_row_record(record):
+    """(identity, kind, market, code) of a leader row's stand-in, or None for any other bytes."""
+    if len(record) != 80 or record[:32] != LEADER_ROW_DOMAIN:
+        return None
+    kind, market, _, code = struct.unpack_from('<IIII', record, 64)
+    return (record[32:64], kind, market, code) if kind in WORM_VM_LEADER_KINDS else None
 
 OUTCOME_FIELDS = ('status', 'reason', 'fills', 'filled', 'rested', 'notional')
 ROLLOVER_MARGIN = 16      # ranges kept free at a term's end (each order may take one range at low traffic)
@@ -299,10 +348,12 @@ def grant_signed(market, genesis, account, root_nonce, session_public):
             struct.pack('<QQII', root_nonce, root_nonce, 32, 0) + session_public)
 
 
-def cash_signed(market, genesis, account, root_nonce, op, amount, destination=None):
+def cash_signed(market, genesis, account, root_nonce, op, amount, destination=None, asset=0):
     """A deposit (op 8: `amount` is the account's total moved in) or withdraw (op 9), signed by the account's
     root (traffic/negative.py cash_signed, for an explicit market). `destination` (a withdraw only): the 32-byte
-    Solana token account it is paid to, committed in reserved[1..2] (bridge.destination_commitment; none: 0)."""
+    Solana token account it is paid to, committed in reserved[1..2] (bridge.destination_commitment; none: 0).
+    `asset`: its side, a spot market's asset (0 USDC, 1 AMBA; docs/markets.md);
+    a futures market takes 0 only."""
     words = (0, 0)
     if destination is not None:
         if op != OP_WITHDRAW:
@@ -310,7 +361,7 @@ def cash_signed(market, genesis, account, root_nonce, op, amount, destination=No
         words = struct.unpack('<QQ', B.destination_commitment(destination))
     header = (F.pad32('amoeba/tensor/auth/v1') + genesis + struct.pack('<IIII', F.CASH, market, account, 0) +
               struct.pack('<QQII', root_nonce, 0, 64, 0))
-    return header + F.TRADE_BODY.pack(0, op, 0, 0, market, account, 0, 0, 0, root_nonce, 0, amount, *words)
+    return header + F.TRADE_BODY.pack(0, op, asset, 0, market, account, 0, 0, 0, root_nonce, 0, amount, *words)
 
 
 def revoke_signed(market, genesis, account, root_nonce, session):
@@ -344,7 +395,10 @@ def parse_request(request):
     GRANT_KEYED, revoke, trade, cash, OPEN, KEY, and since the paired roots SLH_PART, ROOT_CHANGE and OPEN_PAIR) with its
     body and signature. A trade's signature is 64 bytes for an Ed25519 session and det512's 2..713 for a Falcon one
     (docs/keys-and-identity.md): which one its session takes is the chain's to check. The header's
-    reserved words carry a paired root's R commitment (root-signed kinds only; docs/keys-and-identity.md)."""
+    reserved words carry a paired root's R commitment (root-signed kinds only; docs/keys-and-identity.md).
+    A Worm VM v2 request (kinds 19-21) is framed as a TC_WORM_VM build's auth_wire.cuh parses it (worm_vm_body); a chain
+    built without the VM refuses it (MALFORMED). The leader's WORM_TICK row is no account's; kind 23 (the slot rows
+    until 9 December) is no kind: both refused, as the chain refuses them (MALFORMED)."""
     if len(request) >= 68 and struct.unpack_from('<I', request, 64)[0] == BV.TRANSFER_KIND and request[:32] == BV.XFER_REQUEST:
         _, market, account, _, seq, _, _, _, _ = BV.parse_transfer_request(request)
         return dict(kind=BV.TRANSFER_KIND, market=market, account=account, nonce=seq, session=0)
@@ -354,7 +408,13 @@ def parse_request(request):
     nonce, session, body_len, zero2 = struct.unpack_from('<QQII', request, 80)
     want = (32 + SLH.piece_bytes(session) if session < F.SLH_PIECES else -1) if kind == F.SLH_PART else \
         RELAY_BODY_BYTES.get(kind)
-    if want is None or body_len != want or ((zero or zero2) and kind not in R_COMMIT_KINDS):
+    # The R commitment's words: the root-signed kinds only, a WORM_REGISTER, and a WORM_CONTROL its root signs (authority
+    # byte 1; auth_wire.cuh parse checks the body's bounds first).
+    r_commit = kind in R_COMMIT_KINDS or kind == WORM_REGISTER or (
+        kind == WORM_CONTROL and body_len == 64 and len(request) >= F.HEADER_BYTES + 66 and request[F.HEADER_BYTES + 1] == 1)
+    if kind in WORM_VM_LEADER_KINDS:
+        raise ValueError(f"kind {kind} (WORM_TICK) is the leader's row, not a request an account sends")
+    if want is None or body_len != want or ((zero or zero2) and not r_commit):
         raise ValueError(f'kind {kind} with a {body_len}-byte body is not a request an account sends')
     if (kind in (F.GRANT, F.GRANT_KEYED) and session != nonce) or (kind in (OPEN, F.OPEN_PAIR) and (session or nonce)) or (
             kind == KEY and (session or nonce > 1)):
@@ -363,7 +423,7 @@ def parse_request(request):
     if len(request) < signed + 2:
         raise ValueError('the request has no signature length')
     length = struct.unpack_from('<H', request, signed)[0]
-    unsigned = kind in (KEY, F.SLH_PART)
+    unsigned = kind in (KEY, F.SLH_PART, WORM_UPLOAD_PART)
     if len(request) != signed + 2 + length or length > F.FALCON_SIG_MAX or (unsigned and length) or (
             not unsigned and length < 2):
         raise ValueError('the signature length does not match the request')
@@ -376,7 +436,34 @@ def parse_request(request):
             BV.parse_transfer_out(request)
         elif request[105] not in (OP_DEPOSIT, OP_WITHDRAW, OP_ORACLE_IN):
             raise ValueError('unknown CASH opcode')
+    if kind in WORM_VM_CLIENT_KINDS:
+        worm_vm_body(kind, request, session, bool(zero or zero2))
     return dict(kind=kind, market=market, account=account, nonce=nonce, session=session)
+
+
+def worm_vm_body(kind, request, session, r_committed):
+    """auth_wire.cuh parse's v2 body forms (TC_WORM_VM), checked before any state is read: a REGISTER is root-signed
+    (session 0): image head id, sub-account (LE u32), 28 zero bytes; a CONTROL's op is 0..8 (PAUSE, RESUME,
+    UPDATE_WEIGHTS, UPDATE_LIMITS, STAKE_DELTA; the owner-level ALLOCATE, DEALLOCATE, FUNDS_OUT of
+    docs/worm.md, worm id 0, FUNDS_OUT's amount above 0; RETIRE, a worm's, no argument), its
+    authority 0 (a hot session's PAUSE, no R commitment) or 1 (the root, session 0), bytes 2..7 zero, 8..15 the worm
+    id, then the op's argument and zero padding (coreb wire.cuh parse_control). A part's object (its session word) is
+    checked where the chain stages it."""
+    body = request[F.HEADER_BYTES:F.HEADER_BYTES + 64]
+    if kind == WORM_REGISTER and (any(body[36:64]) or session):
+        raise ValueError('a WORM_REGISTER is root-signed (session 0): image head id, sub-account, 28 zero bytes')
+    if kind == WORM_CONTROL:
+        op, authority = body[0], body[1]
+        used = {2: 32, 3: 10, 4: 9, 5: 4, 7: 48}.get(op, 0)
+        owner_op = 5 <= op <= 7
+        if (any(body[2:8]) or any(body[16 + used:64]) or op > 8 or authority > 1 or (op == 4 and body[24] > 1) or
+                (owner_op and any(body[8:16])) or (op == 7 and not any(body[16:24]))):
+            raise ValueError('not a WORM_CONTROL body (op 0..8, authority 0 or 1, the worm id (0 for an owner op), '
+                             'its argument)')
+        if authority == 0 and (op != 0 or not session or r_committed):
+            raise ValueError("a WORM_CONTROL signed by a hot session is that session's PAUSE")
+        if authority == 1 and session:
+            raise ValueError('a WORM_CONTROL signed by the root names session 0')
 
 
 # Admissions (pinned/sink/crates/tensor-gpu/kernels/protocol/auth.cuh Admission) and grant/revoke controls.
@@ -385,6 +472,7 @@ UNKNOWN_SESSION, REVOKED_SESSION, NONCE_GAP, ALREADY_EXECUTED, NONCE_EXPIRED = 7
 NONCE_CONFLICT = 10                      # a used nonce whose receipt (other bytes) is still in the ring
 KEY_INCOMPLETE, ACCOUNT_TAKEN = 16, 17
 UNFUNDED = 21                            # an OPEN of a slot no opening deposit funded for its key (auth.cuh open_funded)
+KEY_POOL_FULL = 23                       # an OPEN or ROOT_CHANGE past its term's key cap (auth.cuh PoolCounts): send later
 SCHEME_REFUSED = 19                      # a GRANT_KEYED scheme the market does not accept (18 is the leader's BUSY)
 BACKUP_REFUSED = F.BACKUP_REFUSED        # 20: an SLH_PART with no open context of its account, another id, out of order
 AWAITING_BACKUP = F.AWAITING_BACKUP      # control 4: a paired root's request opened its context, or a piece verified
@@ -395,10 +483,11 @@ OPEN, KEY = 10, 11                       # auth_wire.cuh: accounts that open on 
 KEY_PART, PENDING_KEYS, PENDING_WAYS = 449, 4096, 4  # auth_wire.cuh KEY_PART_BYTES, auth.cuh TC_PENDING_KEYS/_WAYS
 MAX_REQUEST_BYTES = F.HEADER_BYTES + 64 + 2 + F.FALCON_SIG_MAX      # auth_wire.cuh: 883
 RELAY_BODY_BYTES = {F.GRANT: 32, F.REVOKE: 0, F.TRADE: 64, F.CASH: 64, OPEN: 32, KEY: 32 + KEY_PART, F.GRANT_KEYED: 64,
-                    F.ROOT_CHANGE: 64, F.OPEN_PAIR: 64}          # SLH_PART's follows its piece index
+                    F.ROOT_CHANGE: 64, F.OPEN_PAIR: 64,          # SLH_PART's follows its piece index
+                    WORM_UPLOAD_PART: WORM_PART_BODY, WORM_REGISTER: 64, WORM_CONTROL: 64}   # v2 (TC_WORM_VM)
 R_COMMIT_KINDS = (F.GRANT, F.REVOKE, F.CASH, F.GRANT_KEYED, F.ROOT_CHANGE)   # auth_wire.cuh r_commit_kind
 ROOT_KINDS = R_COMMIT_KINDS              # the root-signed kinds a paired root's backup context takes
 # An OPEN refused for one of these says nothing about its slot (RETRY, MALFORMED, WRONG_GENESIS, WRONG_MARKET,
-# BAD_SIGNATURE, CAPACITY_UNAVAILABLE, KEY_INCOMPLETE, UNFUNDED); any other refusal (ACCOUNT_TAKEN) keeps the
+# BAD_SIGNATURE, CAPACITY_UNAVAILABLE, KEY_INCOMPLETE, UNFUNDED, KEY_POOL_FULL); any other refusal (ACCOUNT_TAKEN) keeps the
 # free-account hint off the slot.
-OPEN_REFUSED_NOT_TAKEN = {1, 2, 3, 4, 6, 11, 16, UNFUNDED}
+OPEN_REFUSED_NOT_TAKEN = {1, 2, 3, 4, 6, 11, 16, UNFUNDED, KEY_POOL_FULL}

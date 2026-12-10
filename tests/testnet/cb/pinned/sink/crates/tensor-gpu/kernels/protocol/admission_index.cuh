@@ -131,8 +131,17 @@ static __device__ __noinline__ void insert(Index& x, uint32_t i, const auth::Req
   x.session[i] = ok ? p.session : 0; x.nonce[i] = ok ? p.nonce : 0;
   put(x.by_bytes, h, i);
   if (!ok) return;
+#if TC_WORM_VM
+  // Worm VM v2: parts and leader rows have no nonce (their nonce field is a part index or a group number) and are found
+  // by their bytes alone; a hot WORM_CONTROL (authority byte 0) is its session's, as a trade.
+  if (auth::worm_vm_kind(p.kind) && auth::unsigned_kind(p.kind)) {}
+  else if (session_class(p.kind) || (p.kind == auth::WORM_CONTROL && p.body[1] == 0))
+    put(x.by_session, session_key(p.account, p.session, p.nonce), i);
+  else put(x.by_root, root_key(p.account, p.nonce), i);
+#else
   if (session_class(p.kind)) put(x.by_session, session_key(p.account, p.session, p.nonce), i);
   else put(x.by_root, root_key(p.account, p.nonce), i);
+#endif
 }
 #if TC_BATCH_PATH
 // The batch path's grid jobs (batch_intake.cuh): insert, from many threads at once. A slot is claimed by
@@ -158,8 +167,17 @@ static __device__ __noinline__ void insert_shared(Index& x, uint32_t i, const au
   x.session[i] = ok ? p.session : 0; x.nonce[i] = ok ? p.nonce : 0;
   put_shared(x.by_bytes, h, i);
   if (!ok) return;
+#if TC_WORM_VM
+  // Worm VM v2: parts and leader rows have no nonce (their nonce field is a part index or a group number) and are found
+  // by their bytes alone; a hot WORM_CONTROL (authority byte 0) is its session's, as a trade.
+  if (auth::worm_vm_kind(p.kind) && auth::unsigned_kind(p.kind)) {}
+  else if (session_class(p.kind) || (p.kind == auth::WORM_CONTROL && p.body[1] == 0))
+    put_shared(x.by_session, session_key(p.account, p.session, p.nonce), i);
+  else put_shared(x.by_root, root_key(p.account, p.nonce), i);
+#else
   if (session_class(p.kind)) put_shared(x.by_session, session_key(p.account, p.session, p.nonce), i);
   else put_shared(x.by_root, root_key(p.account, p.nonce), i);
+#endif
 }
 #endif
 static __device__ __noinline__ void clear(Index& x) {

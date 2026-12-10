@@ -1,6 +1,7 @@
 //! Offline executable specification for Worm VM v2.
 #![forbid(unsafe_code)]
 pub mod abi;
+pub mod coreb;
 pub mod examples;
 pub mod isa;
 pub mod luts;

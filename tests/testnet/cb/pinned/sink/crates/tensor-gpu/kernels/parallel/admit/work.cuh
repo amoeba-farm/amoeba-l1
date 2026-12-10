@@ -110,7 +110,10 @@ template<uint32_t R,uint32_t S,uint32_t H> struct Work {
   uint32_t active_chains[H];
   uint32_t chain_stamp[CHAINS];
   uint32_t active_chain_count, chain_epoch;
-  uint32_t barrier, fallback, applied, deferred_failed;
+#if TC_AUTH_MERKLE_AUTHORITY
+  uint32_t admit_exact;
+#endif
+  uint32_t scalar_admission, barrier, fallback, static_refused, applied, deferred_failed;
 #if TC_CB_NONCE_PREFIX
   struct NonceChunk { uint32_t seen, last; };
   union {
@@ -120,17 +123,21 @@ template<uint32_t R,uint32_t S,uint32_t H> struct Work {
   };
   unsigned long long nonce_max[S], nonce_new[S];
   uint32_t nonce_highest[S];
-  uint32_t nonce_bad, nonce_bitmap_bad;
+  uint32_t nonce_bad, nonce_phase1_bad, nonce_bitmap_bad;
 #if !TC_MAKER_SLOTS
   static constexpr uint32_t MAX_MIXED_REVOKES = 64;
-  uint32_t sorted_grants[H], mixed_grants, mixed_bad;
+  uint32_t sorted_grants[H], mixed_grants, mixed_bad, mixed_precheck_bad, mixed_controls_bad;
+  static constexpr uint32_t SMALL_GRANTS = 16;
+  uint32_t small_grants[SMALL_GRANTS];
   uint32_t mixed_new_grants, mixed_revokes, mixed_falcon, mixed_pending;
   uint32_t pending_head[auth::PENDING_BUCKETS], virtual_count;
+  uint32_t pending_touched[H < auth::PENDING_BUCKETS ? H : auth::PENDING_BUCKETS], pending_touched_count;
   bool virtual_memo_lookup;
   uint32_t control_slot[H];
-  uint8_t control_is_revoke[H];
+  uint8_t control_is_revoke[H], final_cursor[H];
+  // The session caps' check (mixed_grant_window): each control's account's live sessions, grants seen, a cap in reach.
+  uint32_t cap_live[H], cap_grants, cap_bad;
   uint32_t revoke_event[MAX_MIXED_REVOKES], revoke_slot[MAX_MIXED_REVOKES];
-  uint32_t final_cursor[H];
   auth::Cursor grant_cursor[H];
   // TC_CB_REFUSED_CONTROLS in the mixed window: refused controls (and of them the stale ones, whose events
   // wait in nonce_order for the ring lookup), the controls kept, a refusal the window could not decide, and
@@ -260,6 +267,7 @@ static __device__ __noinline__ bool try_consecutive_nonces(const auth::State<R,S
     nonce_fast_events += end - begin;
     ++nonce_fast_runs;
   }
+  grid.sync();
   return true;
 }
 
@@ -290,16 +298,28 @@ TC_FN bool skip_bitmap_chain(const Work<R,S,H>* a, uint32_t key) {
   return key == NO_CHAIN;
 }
 
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN void init_bitmap_chain(const auth::State<R,S,H>& s, Work<R,S,H>& a, uint32_t key, uint32_t count) {
+  if (key >= count) return;
+  a.nonce_max[key] = opening_nonce(s, key).top;
+  a.nonce_new[key] = 0;
+  a.nonce_highest[key] = 0;
+}
+#endif
+
 // Collect distinct touched chains in [begin, end) in O(end - begin) so all
 // per-chain admission passes stay O(touched_chains) even at 100k+ accounts.
 template<uint32_t R, uint32_t S, uint32_t H>
-static __device__ __noinline__ void compact_active_chains(Work<R,S,H>* a, uint32_t begin, uint32_t end,
-                                                          GridGroup grid) {
+static __device__ __noinline__ void compact_active_chains(const auth::State<R,S,H>* s, Work<R,S,H>* a,
+    uint32_t begin, uint32_t end, GridGroup grid, uint32_t bitmap_sessions) {
   using A = Work<R,S,H>;
   const uint32_t rank = grid.rank(), lanes = grid.size();
   if (!rank) {
     a->active_chain_count = 0;
     ++a->chain_epoch;
+#if TC_CB_NONCE_PREFIX
+    a->nonce_phase1_bad = a->nonce_bitmap_bad = 0;
+#endif
   }
   grid.sync();
   uint32_t epoch = a->chain_epoch;
@@ -322,6 +342,9 @@ static __device__ __noinline__ void compact_active_chains(Work<R,S,H>* a, uint32
   for (uint32_t idx = rank; idx < nactive; idx += lanes) {
     const uint32_t c = a->active_chains[idx];
     a->walked[c] = 0;
+#if TC_CB_NONCE_PREFIX
+    init_bitmap_chain(*s, *a, c, bitmap_sessions);
+#endif
 #if TC_CB_SPARSE_NONCE_CONFLICT && TC_CB_NONCE_PREFIX && TC_S5C_RECEIPT_SKIP
     a->ordered_chain[c] = 0;
 #endif
@@ -331,6 +354,7 @@ static __device__ __noinline__ void compact_active_chains(Work<R,S,H>* a, uint32
   grid.sync();
 }
 
+#if TC_CB_NONCE_PREFIX
 template<bool SkipOrdered, uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ bool certify_wide_nonces(const auth::State<R,S,H>* s,
     Work<R,S,H>* a, uint32_t begin, uint32_t end, uint32_t sessions, GridGroup grid) {
@@ -393,35 +417,30 @@ static __device__ __noinline__ bool certify_wide_nonces(const auth::State<R,S,H>
 
 template<bool SkipOrdered = false, uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ bool try_nonce_bitmap(const auth::State<R,S,H>* s,
-    Work<R,S,H>* a, uint32_t begin, uint32_t end, uint32_t count, GridGroup grid) {
+    Work<R,S,H>* a, uint32_t begin, uint32_t end, uint32_t count, GridGroup grid, bool init_done = false) {
   const uint32_t rank = grid.rank(), lanes = grid.size(), nactive = a->active_chain_count;
-  if (!rank) a->nonce_bitmap_bad = 0;
-  for (uint32_t idx = rank; idx < nactive; idx += lanes) {
-    const uint32_t key = a->active_chains[idx];
-    if (key >= count) continue;
-    a->nonce_max[key] = opening_nonce(*s, key).top;
-    a->nonce_new[key] = 0;
-    a->nonce_highest[key] = 0;
+  if (!init_done) {
+    if (!rank) a->nonce_phase1_bad = a->nonce_bitmap_bad = 0;
+    for (uint32_t idx = rank; idx < nactive; idx += lanes)
+      init_bitmap_chain(*s, *a, a->active_chains[idx], count);
+    grid.sync();
   }
-  grid.sync();
   for (uint32_t i = begin + rank; i < end; i += lanes) {
     const uint32_t key = a->key[i];
     if (skip_bitmap_chain<SkipOrdered>(a, key)) continue;
     if (key >= count || (a->flags[i] & 1)) {
-      atomicOr(&a->nonce_bitmap_bad, NONCE_NOT_ALL_APPLIED);
+      atomicOr(&a->nonce_phase1_bad, NONCE_NOT_ALL_APPLIED);
       continue;
     }
     const uint64_t n = a->nonce[i];
     if (auth::window_state(opening_nonce(*s, key), n) != auth::NONCE_FREE) {
-      atomicOr(&a->nonce_bitmap_bad, NONCE_NOT_ALL_APPLIED);
+      atomicOr(&a->nonce_phase1_bad, NONCE_NOT_ALL_APPLIED);
       continue;
     }
     atomicMax(&a->nonce_max[key], static_cast<unsigned long long>(n + 1));
   }
   grid.sync();
-  const bool invalid = a->nonce_bitmap_bad != 0;
-  grid.sync();
-  if (invalid) return false;
+  if (a->nonce_phase1_bad) return false;
 
   // The highest visited nonce at every prefix is at most the final highest.
   // A nonce still inside the final window cannot have expired earlier. Mark

@@ -15,7 +15,7 @@ Status labels are the same as in `consensus.md`: **Production**, **Built, not in
 | Busy refusal `TC/api-busy/v1` | Production | No | Nothing. A hint to resend |
 | Reply rows `TC/api-result/v2` | Production | No | Nothing by themselves. They are released only after commit and a result certificate |
 | Result certificate `TC/api-cert/v1` | Production | Yes, a quorum of hot keys | A quorum of validators executed the range named by an anchor and got this state root and receipt root |
-| Row proof `TC/api-proof/v1` and `v2` | Production | No (it hashes to the certified receipt root) | This applied request, with these fills and this outcome, is a leaf under the certified receipt root |
+| Row proof `TC/api-proof/v1` and `v2`; `v3` for Worm VM v2 rows | Production (`v3` in the VM-on profiles) | No (it hashes to the certified receipt root) | This applied request, with these fills and this outcome, is a leaf under the certified receipt root |
 | Arrival order evidence | Absent in production | n/a | Receipt leaves carry arrival number 0 and ring slot 0 |
 | Tentative (pre-commit) receipts | Built, not in production | Would be a hot key | n/a in production: clients get nothing before commit |
 | Window receipts (one signed head per window) | Built, not in production | Would be a hot key | n/a in production |
@@ -174,6 +174,18 @@ A fill record is `maker position u64 || maker account u32 || price u32 || qty u3
 taken from the reply row, so a changed row no longer hashes to its leaf. Builds with the credit line
 (`TC_CREDIT=1`) use their own event-leaf function (`proof_event_leaf`); this document does not cover its layout.
 
+**Worm VM v2 rows** (kinds 19 to 23, in the VM-on builds; [worm.md](worm.md)) bind the bank's manifest head after
+the row in place of the request id, and a `WORM_TICK` at position P that placed n orders gives positions P + 1 to
+P + n leaves of their own, with the tick's arrival and ring slot:
+
+```
+v2 request id = SHA-256("amoeba/tensor/worm-vm-leaf/v2" || request id || manifest head after the row)
+placement j   = SHA-256("amoeba/tensor/event-leaf/b1" || SHA-256("amoeba/tensor/worm-vm-place/v2" || P u64 || j u32)
+                || outcome (position P + j, status 2, filled 22, rested j, every other field 0))
+```
+
+A v2 row's outcome is a control outcome: status 2, `filled` = its kind, `rested` = its code (for a tick, n).
+
 **Formats.**
 
 - `"TC/api-proof/v1"` (one row, possibly in parts): `k u32 | row u32 | part u16 | parts u16 | leaf index u32 |
@@ -185,10 +197,15 @@ taken from the reply row, so a changed row no longer hashes to its leaf. Builds 
   records`, then `nodes` 32-byte hashes of one multi-proof for all the rows, taken level by level from the leaves
   up. A batch holds one client's rows from a window of 256 consecutive rows, at most 64 rows. Each datagram stands
   alone.
+- `"TC/api-proof/v3"` (Worm VM v2 rows): the `v2` batch with 48 more bytes after each entry's receipt leaf:
+  `manifest head (32) | number u64 | time u64`. The manifest head is the one the row's leaf bound. Number and time
+  are a `WORM_TICK`'s nonce and leader-stamped time, from which its client rebuilds the tick row
+  (`row_proofs.py: leader_row_request`), and 0 for every other row. A client's v2 rows come in their own batches.
 
 **How to verify.** Recompute the leaf from your own signed request, the reply row as received and the proof
-entry's fills, arrival and slot. Check that it equals the entry's leaf. Rebuild the root from the leaves and the
-path or multi-proof, and compare it with the receipt root of a result certificate you verified.
+entry's fills, arrival and slot (for a v2 row, the request id bound with the entry's manifest head). Check that it
+equals the entry's leaf. Rebuild the root from the leaves and the path or multi-proof, and compare it with the
+receipt root of a result certificate you verified.
 
 **What it proves.** Given a valid result certificate for the range: this exact request (by its signed bytes) was
 applied at this position, with these fills and this outcome, in the execution a quorum certified.

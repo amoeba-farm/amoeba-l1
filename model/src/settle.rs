@@ -7,7 +7,7 @@
 //! checks a validator makes against its own oracle list, the council
 //! fallback, and the after-state commitment, and it emits test vectors.
 //!
-//! **Settlement is a ledger** (owner, 16 November, Q7). It records what each
+//! **Settlement is a ledger**. It records what each
 //! account is owed or owes inside its market. It pays nobody and moves no
 //! funds: the chain has no funds, no cash leaves a market, and a negative
 //! settled amount has nothing behind it.

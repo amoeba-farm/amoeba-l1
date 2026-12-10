@@ -156,6 +156,13 @@ pub fn handle(shared: Arc<Shared>, req: Request) {
                         }
                     }
                     ["index"] => (200, api::index(&mirror, names, gi, id)),
+                    ["worms"] => {
+                        let limit = param(&q, "limit")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(50)
+                            .clamp(1, 1000);
+                        (200, api::worms(&mirror, gi, id, &key, limit))
+                    }
                     _ => (404, not_found("path")),
                 }
             }

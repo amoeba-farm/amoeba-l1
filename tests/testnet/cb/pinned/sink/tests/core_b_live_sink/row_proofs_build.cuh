@@ -3,6 +3,14 @@
 // Holds: the proof pass ring, publishing and promoting a range's proofs, build_row_proofs and
 // snapshot_row_proofs.
 
+#if TC_WORM_VM
+// Worm VM v2 rows (TC/api-proof/v3; core_b_row_proofs.cuh, worm/worm_vm_proof.cuh): proof_v3[i] marks an applied v2
+// row whose leaf the head the sink kept for it remade (it is batched apart from its client's other rows, its entry
+// carrying the head), proof_head[i] that head. A v3 entry has no fills, so it and its path fit one datagram.
+__device__ uint8_t proof_v3[api::RECORDS], proof_head[api::RECORDS][32];
+static_assert(rp::BATCH_HEAD+rp::ENTRY+rp::V3_EXTRA+RECEIPT_PATH*rp::HASH<=rp::PAYLOAD, "a v3 batch holds one v2 row and its path");
+#endif
+
 // Row i's client (the ordering module's table; 0 when none is recorded or the build has none).
 TC_FN uint64_t proof_client_of(const rp::Board* board, uint32_t k, uint32_t i) {
   if (!board->clients || !board->client_slots || i>=board->client_rows) return 0;
@@ -30,6 +38,14 @@ struct LiveProofs {
   __device__ uint32_t pool_size() const { return rf::POOL; }
   __device__ const FillRecord& fill(uint32_t j) const { return rf::pool[j]; }
   __device__ uint64_t client(uint32_t i) const { return proof_client_of(proof_board,index,i); }
+#if TC_WORM_VM
+  __device__ bool worm_vm_head(uint32_t i, uint8_t* out) const { return auth::worm_vm_head_at(workload.results[i].position,out); }
+  __device__ void tick_fields(uint32_t i, uint64_t& number, uint64_t& time) const {
+    number=time=0;
+    if (workload.results[i].kind==auth::WORM_TICK && requests[i].length<=sizeof(requests[i].bytes))
+      auth::worm_vm_tick_fields(requests[i].bytes,requests[i].length,number,time);
+  }
+#endif
 };
 // The pass's ring (off the execution path, TC_TERM_ROW_PROOF_PASS=1, the default): `depth` slots after the head, one
 // executed range each; the execution job fills slot taken % depth and counts it taken, the pass builds slot
@@ -73,6 +89,12 @@ struct SnapProofs {
   __device__ uint32_t pool_size() const { return uint32_t(s->fills); }
   __device__ const FillRecord& fill(uint32_t j) const { return s->pool[j]; }
   __device__ uint64_t client(uint32_t i) const { return s->rows[i].client; }
+#if TC_WORM_VM
+  __device__ bool worm_vm_head(uint32_t i, uint8_t* out) const { return s->rows[i].read_head(out); }
+  __device__ void tick_fields(uint32_t i, uint64_t& number, uint64_t& time) const {
+    number=s->rows[i].tick_number; time=s->rows[i].tick_time;
+  }
+#endif
 };
 
 // Publication (core_b_row_proofs.cuh, "Off the execution path"): range k's proofs go on the board only when its
@@ -150,6 +172,9 @@ static __device__ __noinline__ uint32_t proof_write_batch(const Src& src, uint8_
                                                           uint32_t n, uint32_t nodes) {
   const char tag[]="TC/api-proof/v2";
   for (uint32_t j=0; j<16; ++j) p[j]=j<sizeof(tag) ? tag[j] : 0;
+#if TC_WORM_VM
+  if (n && proof_v3[rows[0]]) p[14]='3';  // "TC/api-proof/v3": a chain's rows are all v2 rows or none (step 2)
+#endif
   auth::write32(p+16,src.index); auth::write32(p+20,m);
   p[24]=uint8_t(n); p[25]=uint8_t(n>>8); p[26]=uint8_t(nodes); p[27]=uint8_t(nodes>>8); auth::write32(p+28,0);
   uint8_t* q=p+rp::BATCH_HEAD;
@@ -163,6 +188,14 @@ static __device__ __noinline__ uint32_t proof_write_batch(const Src& src, uint8_
     auth::write32(q,i); auth::write32(q+4,t); auth::write32(q+8,slot); auth::write32(q+12,nf); auth::write64(q+16,number);
     copy32(q+24,proof_leaves[t]);
     q+=rp::ENTRY;
+#if TC_WORM_VM
+    if (proof_v3[i]) {  // head 32, number u64, time u64 (a TICK's leader fields; 0 for any other row)
+      uint64_t tick_number, tick_time;
+      src.tick_fields(i,tick_number,tick_time);
+      copy32(q,proof_head[i]); auth::write64(q+32,tick_number); auth::write64(q+40,tick_time);
+      q+=rp::V3_EXTRA;
+    }
+#endif
     for (uint32_t j=0; j<nf; ++j, q+=rp::FILL) {
       const auto& f=src.fill(src.fills_at(i)+j);
       auth::write64(q,f.maker_position); auth::write32(q+8,f.maker_account); auth::write32(q+12,f.price);
@@ -187,7 +220,11 @@ static __device__ __noinline__ void proof_plan_chain(uint32_t h, uint32_t m) {
     r0=rp::NONE; n=0; sz=rp::BATCH_HEAD;
   };
   for (uint32_t i=h; i!=rp::NONE; i=proof_next[i]) {
+#if TC_WORM_VM
+    const uint32_t t=proof_leaf[i], e=rp::ENTRY+proof_fills[i]*rp::FILL+(proof_v3[i] ? rp::V3_EXTRA : 0u);
+#else
     const uint32_t t=proof_leaf[i], e=rp::ENTRY+proof_fills[i]*rp::FILL;
+#endif
     int more=n && t>last ? nodes+proof_added_nodes(m,last,t) : 0;
     if (n && (t<=last || n==rp::BATCH_ROWS || sz+e+uint32_t(more)*rp::HASH>rp::PAYLOAD)) close();
     if (!n) { r0=i; more=int(proof_solo_nodes(m,t)); }
@@ -195,6 +232,25 @@ static __device__ __noinline__ void proof_plan_chain(uint32_t h, uint32_t m) {
   }
   if (n) close();
 }
+#if TC_WORM_VM
+// An applied v2 row (kinds 19-23, control 0): its event leaf binds H(pad32("amoeba/tensor/worm-vm-leaf/v2") || request
+// id || the manifest head after it) in place of the id (worm/worm_vm_auth.cuh worm_vm_leaf_at). `id` becomes that
+// bound, from the head the sink kept for the row's position (proof_head[i]); false when it kept none, and the row goes
+// unproven. The head is never taken on trust: the leaf it makes must still be the receipt's (step 1). Any other row:
+// `id` unchanged.
+template<typename Src>
+static __device__ __noinline__ bool proof_worm_vm_bind(const Src& src, uint32_t i, const auth::Result& r, uint8_t* id) {
+  proof_v3[i]=0;
+  if (r.control || !auth::worm_vm_leaf_kind(r.kind)) return true;
+  if (!src.worm_vm_head(i,proof_head[i])) return false;
+  const char domain[32]="amoeba/tensor/worm-vm-leaf/v2";
+  uint8_t bound[32];
+  Sha256 h; sha_init(&h); sha_update(&h,domain,32); sha_update(&h,id,32); sha_update(&h,proof_head[i],32); sha_final(&h,bound);
+  copy32(id,bound);
+  proof_v3[i]=1;
+  return true;
+}
+#endif
 // Range src.index's proofs into the board's arena (the whole grid). Rank 0 ends it with proof_finish.
 template<typename G, typename Src> __device__ void build_row_proofs(G g, const Src& src) {
   auto* board=proof_board;
@@ -206,6 +262,9 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
   for (uint32_t i=rank; i<count && i<api::RECORDS; i+=size) {
     proof_parts[i]=proof_bytes[i]=0; proof_kind[i]=0; proof_applied[i]=0; proof_is_sub[i]=0;
     proof_batch_n[i]=0; proof_batch_nodes[i]=0; proof_next[i]=rp::NONE;
+#if TC_WORM_VM
+    proof_v3[i]=0;
+#endif
     if (!src.applied(i)) continue;
     proof_applied[i]=1;
     const auto& r=src.result(i);
@@ -214,6 +273,20 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
     uint64_t number; uint32_t slot;
     src.arrival(i,number,slot);
     merkle::b::receipt_leaf(r.history,number,slot,proof_leaves[t]);
+#if TC_WORM_VM
+    // An applied tick's placements (auth::record worm_vm_placed, 9 December): the next r.trade.rested positions after
+    // its own, each leaf coreb's placement_leaf (the tick id and its index; the sink's receipts hold the same bytes),
+    // in the tree with the TICK row's arrival. The TICK row itself is proven below as any v2 row (TC/api-proof/v3: its
+    // leaf binds the manifest head the sink kept for it).
+    if (r.kind==auth::WORM_TICK) {
+      if (uint64_t(t)+r.trade.rested>=m) { proof_good=0; continue; }
+      for (uint32_t j=1; j<=r.trade.rested; ++j) {
+        uint8_t placed[32];
+        tc_worm::coreb::placement_leaf(r.position,j,placed);
+        merkle::b::receipt_leaf(placed,number,slot,proof_leaves[t+j]);
+      }
+    }
+#endif
     // The row's event leaf again from what the client holds: its request, the fills, the reply row's head.
     uint8_t id[32], leaf[32];
     Outcome o{}; o.position=r.position; o.status=r.trade.status; o.reason=r.trade.reason; o.fills=r.trade.fills;
@@ -221,6 +294,9 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
     const uint32_t nf=TC_PROOF_RECORDS(r), at=src.fills_at(i);
     const bool have=!nf || (src.fills_of(i)==nf && at!=rf::NONE && at+nf<=src.pool_size());
     if (!have || !src.request_id(i,id) ||
+#if TC_WORM_VM
+        !proof_worm_vm_bind(src,i,r,id) ||
+#endif
 #if TC_CREDIT
         !proof_event_leaf(id,nf ? &src.fill(at) : nullptr,nf,&o,leaf) ||
 #else
@@ -230,6 +306,14 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
     proof_leaf[i]=t;
     proof_fills[i]=nf;
     proof_client[i]=src.client(i);
+#if TC_WORM_VM
+    // A v3 entry (a v2 row has no fills) and its multi-proof fit one datagram (the static_assert above); were they not
+    // to, the row would go unproven: TC/api-proof/v1 parts carry no head.
+    if (proof_v3[i]) {
+      if (rp::BATCH_HEAD+rp::ENTRY+rp::V3_EXTRA+nf*rp::FILL+proof_solo_nodes(m,t)*rp::HASH<=rp::PAYLOAD) proof_kind[i]=2;
+      continue;
+    }
+#endif
     if (rp::BATCH_HEAD+rp::ENTRY+nf*rp::FILL+proof_solo_nodes(m,t)*rp::HASH<=rp::PAYLOAD) { proof_kind[i]=2; continue; }
     const uint32_t depth=proof_path_depth(m,t), f0=proof_first_fills(depth);
     const uint32_t more=nf>f0 ? (nf-f0+PROOF_MORE_FILLS-1)/PROOF_MORE_FILLS : 0;
@@ -244,12 +328,17 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
     return;
   }
   for (uint32_t level=1; m>>level; ++level) { window_level(proof_leaves,proof_nodes,m,level,rank,size); g.sync(); }
-  // 2. Each batched row's chain: the next row of its client in its window (marking non-heads in O(1)).
+  // 2. Each batched row's chain: the next row of its client in its window (marking non-heads in O(1)). With the VM, of
+  // its client and its format: v2 rows (TC/api-proof/v3) chain apart from the client's other rows.
   for (uint32_t i=rank; i<count; i+=size) {
     if (proof_kind[i]!=2) continue;
     const uint32_t start=i&~(rp::WINDOW-1);
     for (uint32_t j=i; j-->start;)
+#if TC_WORM_VM
+      if (proof_kind[j]==2 && proof_client[j]==proof_client[i] && proof_v3[j]==proof_v3[i]) { proof_next[j]=i; proof_is_sub[i]=1; break; }
+#else
       if (proof_kind[j]==2 && proof_client[j]==proof_client[i]) { proof_next[j]=i; proof_is_sub[i]=1; break; }
+#endif
   }
   g.sync();
   // 3. Each chain's head plans its datagrams from compact SoA arrays, placing each datagram at its own first row.
@@ -469,6 +558,9 @@ template<typename G> __device__ void snapshot_row_proofs(G g, uint32_t index) {
     row.fill_at=i<rf::EVENTS ? rf::at[i] : rf::NONE;
     row.fill_n=i<rf::EVENTS ? rf::n[i] : 0;
     row.snapshot_id(requests[i], live_committed(validator));
+#if TC_WORM_VM
+    row.snapshot_worm_vm(requests[i]);
+#endif
   }
   {
     const uint64_t words=s->fills*(sizeof(FillRecord)/8);

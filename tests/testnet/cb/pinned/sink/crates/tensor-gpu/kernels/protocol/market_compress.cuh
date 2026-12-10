@@ -46,6 +46,9 @@ constexpr uint32_t FEATURES = TC_COLLATERAL | TC_CREDIT << 1 | TC_ORACLE_CASH <<
 #if TC_LIST_STREAM
     | 4096
 #endif
+#if TC_SPOT
+    | 8192   // the spot rows and header (a spot image never loads into a futures build, nor the reverse)
+#endif
     ;
 struct alignas(16) Header {
   char magic[8];
@@ -55,7 +58,11 @@ struct alignas(16) Header {
   uint8_t digest[32], history[32], opened_root[32];
   uint64_t executed;
   uint32_t free_head, live, best_bid, best_ask, session_count, receipt_count, deprecated, keys_only;
-#if TC_COLLATERAL
+#if TC_SPOT
+  // The spot market (TC_SPOT): both totals, the grid and the term's roll input (tc/types.cuh MarketState).
+  uint64_t total_base, total_quote, grid_lo, grid_step, grid_lot, roll_lots[2], roll_ticks[2];
+  uint32_t test_faucet;
+#elif TC_COLLATERAL
   uint64_t total_collateral;
   uint32_t test_faucet;
 #endif
@@ -77,13 +84,16 @@ struct alignas(16) Header {
   uint64_t node_time;
 #endif
   merkle::Transcript transcript;
+  auth::PoolCounts pools;   // the term's key pool counts (auth.cuh PoolCounts), copied as the state's
   Runtime runtime;
   Directory sections[Sections];
   uint8_t sha256_body[32];
   alignas(16) uint8_t sha256_header[32];
 };
 static_assert(offsetof(Header, sha256_header) + 32 == sizeof(Header));
-#if TC_COLLATERAL
+#if TC_SPOT
+static_assert(sizeof(Indexed<Balance>) == 56);   // the 48-byte spot row
+#elif TC_COLLATERAL
 static_assert(sizeof(Indexed<Balance>) == 40);
 #endif
 // Extensions preserve the optional execution engines, including their uncommitted
@@ -226,8 +236,12 @@ TC_FN void scalars(Header& h,const State<R,S,H>& s,const Runtime& rt) {
   merkle::copy32(h.digest,m.digest); merkle::copy32(h.history,s.history);
   merkle::copy32(h.opened_root,s.opened_root);
   h.executed=m.executed; h.free_head=m.free_head; h.live=m.live; h.best_bid=m.best_bid; h.best_ask=m.best_ask;
-  h.session_count=s.session_count; h.receipt_count=s.receipt_count; h.deprecated=s.deprecated;
-#if TC_COLLATERAL
+  h.session_count=s.session_count; h.receipt_count=s.receipt_count; h.deprecated=s.deprecated; h.pools=s.pools;
+#if TC_SPOT
+  h.total_base=m.total_base; h.total_quote=m.total_quote; h.grid_lo=m.grid_lo; h.grid_step=m.grid_step;
+  h.grid_lot=m.grid_lot; h.test_faucet=m.test_faucet;
+  for(int i=0;i<2;++i){h.roll_lots[i]=m.roll_lots[i];h.roll_ticks[i]=m.roll_ticks[i];}
+#elif TC_COLLATERAL
   h.total_collateral=m.total_collateral; h.test_faucet=m.test_faucet;
 #endif
 #if TC_CREDIT
@@ -453,8 +467,12 @@ TC_FN void restore(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,Group g
     m.best_bid=h.best_bid; m.best_ask=h.best_ask; merkle::copy32(m.digest,h.digest);
     merkle::copy32(s.history,h.history); merkle::copy32(s.opened_root,h.opened_root);
     s.transcript=h.transcript; s.session_count=h.session_count; s.receipt_count=h.receipt_count;
-    s.deprecated=h.deprecated; s.backup_count=h.sections[Backups].count;
-#if TC_COLLATERAL
+    s.deprecated=h.deprecated; s.backup_count=h.sections[Backups].count; s.pools=h.pools;
+#if TC_SPOT
+    m.test_faucet=h.test_faucet; m.total_base=h.total_base; m.total_quote=h.total_quote; m.grid_lo=h.grid_lo;
+    m.grid_step=h.grid_step; m.grid_lot=h.grid_lot;
+    for(int i=0;i<2;++i){m.roll_lots[i]=h.roll_lots[i];m.roll_ticks[i]=h.roll_ticks[i];}
+#elif TC_COLLATERAL
     m.test_faucet=h.test_faucet; m.total_collateral=h.total_collateral;
 #endif
 #if TC_CREDIT

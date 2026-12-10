@@ -9,10 +9,13 @@ use tensor_view::journal::hex;
 use tensor_view::market::BID;
 use tensor_view::mirror::Mirror;
 use tensor_view::server::{self, Shared};
+use tensor_view::worm::Opening;
 
 const USAGE: &str =
-    "tensor-view serve --mirror DIR [--listen 127.0.0.1:4710] [--market ID=SYMBOL]...\n\
-tensor-view check DIR [--market ID=SYMBOL]...\n\
+    "tensor-view serve --mirror DIR [--listen 127.0.0.1:4710] [--market ID=SYMBOL]... [--worm-vm-open ID=SPEC]...\n\
+tensor-view check DIR [--market ID=SYMBOL]... [--worm-vm-open ID=SPEC]...\n\
+--worm-vm-open: market ID is a Worm VM v2 market opened with SPEC, TC_TERM_WORM_VM_OPEN's\n\
+  funds;allocations;units;margin_bps[;params[;mark]] then [;rows] (account=collateral atoms,...).\n\
 A read-only reader of the L1's certified history, after the fact; not a validator.";
 
 fn main() {
@@ -28,6 +31,7 @@ fn run() -> Result<(), String> {
     let mut mirror = None;
     let mut listen = "127.0.0.1:4710".to_string();
     let mut symbols = BTreeMap::new();
+    let mut openings = BTreeMap::new();
     let mut i = 1;
     while i < args.len() {
         let value = || {
@@ -53,6 +57,15 @@ fn run() -> Result<(), String> {
                 );
                 i += 2;
             }
+            "--worm-vm-open" => {
+                let v = value()?;
+                let (id, spec) = v.split_once('=').ok_or("--worm-vm-open ID=SPEC")?;
+                openings.insert(
+                    id.parse::<u32>().map_err(|e| e.to_string())?,
+                    Opening::parse(spec)?,
+                );
+                i += 2;
+            }
             other if mirror.is_none() && !other.starts_with('-') => {
                 mirror = Some(PathBuf::from(other));
                 i += 1;
@@ -63,14 +76,19 @@ fn run() -> Result<(), String> {
     let root = mirror.ok_or("no mirror directory")?;
     let names = Names { symbols };
     match command.as_str() {
-        "serve" => serve(root, &listen, names),
-        "check" => check(root, names),
+        "serve" => serve(root, &listen, names, openings),
+        "check" => check(root, names, openings),
         _ => Err(format!("unknown command {command}")),
     }
 }
 
-fn serve(root: PathBuf, listen: &str, names: Names) -> Result<(), String> {
-    let mut m = Mirror::open(&root);
+fn serve(
+    root: PathBuf,
+    listen: &str,
+    names: Names,
+    openings: BTreeMap<u32, Opening>,
+) -> Result<(), String> {
+    let mut m = Mirror::open(&root).with_openings(openings);
     m.poll();
     let shared = Arc::new(Shared {
         mirror: RwLock::new(m),
@@ -91,8 +109,8 @@ fn serve(root: PathBuf, listen: &str, names: Names) -> Result<(), String> {
     server::serve(shared, listen)
 }
 
-fn check(root: PathBuf, names: Names) -> Result<(), String> {
-    let mut m = Mirror::open(&root);
+fn check(root: PathBuf, names: Names, openings: BTreeMap<u32, Opening>) -> Result<(), String> {
+    let mut m = Mirror::open(&root).with_openings(openings);
     m.poll();
     if m.geneses.is_empty() {
         return Err(format!("nothing to read in {}", root.display()));
@@ -146,6 +164,19 @@ fn check(root: PathBuf, names: Names) -> Result<(), String> {
                 "   replay error {:?}; issues {} {:?}",
                 mk.replay_error, mk.issue_count, mk.issues
             );
+            if let Some(w) = mk.state.worm.as_deref() {
+                println!(
+                    "   worm vm: active {}, worms {}, manifest head {}, subroot {}, staged parts {}, rows not applied {}",
+                    w.bank.active_count(),
+                    w.bank.worms.len(),
+                    hex(&tensor_worm_vm::coreb::manifest::head(&w.bank)),
+                    tensor_view::worm::subroot(&w.bank)
+                        .map(|r| hex(&r))
+                        .unwrap_or_default(),
+                    w.bank.staging.len(),
+                    mk.worm_refused
+                );
+            }
             let kinds = |k: u32| mk.events.iter().filter(|e| e.kind == k).count();
             let rejected = mk.events.iter().filter(|e| e.rejected).count();
             println!("   committed events {} (grants {}, revokes {}, trades {}, market rejections {}), fills {}; tentative nodes {}, events {}, fills {}",

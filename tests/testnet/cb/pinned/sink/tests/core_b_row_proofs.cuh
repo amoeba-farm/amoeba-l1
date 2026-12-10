@@ -40,6 +40,19 @@
 // entry's leaf, and the entries' leaves and the nodes rebuild the certified root. A row whose entry and proof
 // would not fit one datagram alone (about 29 fills or more) goes as TC/api-proof/v1 parts, as before.
 //
+// Worm VM v2 rows (TC/api-proof/v3, TC_WORM_VM only; docs/worm.md): an
+// applied v2 row (kinds 19-23 with control 0: an upload part, REGISTER, CONTROL, the leader's TICK, WORM_FUND) has an
+// event leaf that binds H(pad32("amoeba/tensor/worm-vm-leaf/v2") || request id || the manifest head after the row) in
+// place of its request id (worm/worm_vm_auth.cuh worm_vm_leaf_at). The sink keeps each such head by position
+// (worm/worm_vm_proof.cuh) and batches these rows apart from a client's other rows, as TC/api-proof/v3: the v2 datagram
+// with V3_EXTRA bytes after each entry's receipt leaf (before its fill records, of which a v2 row has none):
+//   | head 32 (the manifest head the row's leaf bound) | number u64 | time u64
+// number and time are a TICK's two leader fields (its header's nonce and its body's first 8 bytes: the operator, its
+// client, never had its bytes and rebuilds the row from them; row_proofs.py leader_row_request), 0 for any other row.
+// A row whose head the sink no longer holds, or whose leaf the head does not remake, goes without proof
+// (UNPROVEN_ROWS), as any row whose leaf does not check. A TICK's placements (positions P + 1 .. P + n, no rows) are
+// leaves of the tree after the TICK's (receipt_leaf(placement_leaf(P, j), the TICK's arrival and slot)).
+//
 // Off the execution path (since 30 November): the sink's execution job only copies
 // what a range's proofs are built from (its rows, fills, arrival notes, request heads, row clients) into a small
 // ring, and a separate pass on its own stream builds them, so the next range never waits on proof building. A span
@@ -58,6 +71,9 @@ constexpr uint32_t SLOTS = 129;
 #endif
 constexpr uint32_t HEAD = 64, FILL = 24, HASH = 32, PAYLOAD = 1200;  // PAYLOAD: transport::FRAGMENT_BYTES
 constexpr uint32_t BATCH_HEAD = 32, ENTRY = 56, WINDOW = 256, BATCH_ROWS = 64;  // TC/api-proof/v2
+#if TC_WORM_VM
+constexpr uint32_t V3_EXTRA = 48;  // TC/api-proof/v3: head 32, number u64, time u64 after a v2 row's entry
+#endif
 constexpr uint32_t NONE = 0xffffffffu;
 // One datagram of a span: the first and last rows it proves (one client's, in one window), where its payload
 // starts (bytes from the span's start), its length. Parts are in window order (repair_proofs searches by window).

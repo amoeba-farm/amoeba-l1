@@ -73,6 +73,9 @@
 #error "Sparse normalization requires the adaptive opening verifier"
 #endif
 
+#if TC_PACKED_PENDING_REPLACE
+#include "core_b_tree_tiles.cuh"
+#endif
 #if TC_CB_GRID_C2_PRICE
 #include "core_b_chunked_grid.cuh"
 #endif
@@ -161,6 +164,9 @@ static __device__ __noinline__ void rolling_frame_digest(const auth::Request& ev
 #endif
 
 #include "core_b_exec/walk.cuh"
+#if TC_PACKED_PENDING_REPLACE
+#include "core_b_window_tree_tiled.cuh"
+#endif
 #if TC_CB_LIVE_RECEIPT_ROLLING_FUSION && !(TC_CB_CHAIN_RECEIPT_VOTES && defined(TC_LOAD_SOURCE))
 #include "core_b_receipt_rolling_fusion.cuh"
 #endif

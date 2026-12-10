@@ -384,7 +384,13 @@ pub(crate) fn calendar(o: &mut Oracle<'_>) -> Res<usize> {
         }
         let expiry = next_quarter(o.now);
         let key = contracts::period_address(&b.product, expiry);
-        if o.list.period_at(&key).is_none() {
+        // A later quarter's board (listed ahead of its quarter, its own period already open) gets no earlier one.
+        let later = o
+            .list
+            .periods
+            .values()
+            .any(|p| p.product_id == b.product && p.expiry_ts > expiry);
+        if o.list.period_at(&key).is_none() && !later {
             let call = Call::CreateQuarterPeriod {
                 product: b.product,
                 planned_listing_ts: o.now,

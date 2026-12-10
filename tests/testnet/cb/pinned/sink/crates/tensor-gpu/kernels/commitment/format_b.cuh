@@ -99,8 +99,10 @@ static __device__ __noinline__ void node_id(const uint8_t* genesis, uint32_t mar
 // The step tree's leaf: the event leaf and the arrival fields the ordering audit reads.
 static __device__ __noinline__ void receipt_leaf(const uint8_t* leaf, uint64_t arrival, uint32_t ring_slot,
                                                  uint8_t* out) {
-  Sha256 h; sha_init(&h); sha_update(&h, RECEIPT_LEAF_DOMAIN, 32); sha_update(&h, leaf, 32);
-  put_le(out, arrival, 8); put_le(out + 8, ring_slot, 4); sha_update(&h, out, 12); sha_final(&h, out);
+  sha_fixed_words<11>(RECEIPT_LEAF_DOMAIN, [&](unsigned i) {
+    if (i < 8) return sha_load_be(leaf + 4 * i);
+    return sha_bswap32(i == 8 ? uint32_t(arrival) : i == 9 ? uint32_t(arrival >> 32) : ring_slot);
+  }, out);
 }
 // The bytes the leader signs once a step (STEP_HEAD_BYTES).
 struct StepHead {

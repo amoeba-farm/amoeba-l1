@@ -10,6 +10,7 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
   auto& x = tc_cb_exec;
   const bool prepared = prepared_slots != 0;
 #if TC_BOOK_ROOT_GRID
+  if (!R0) invalidate_checked_book();
 #if TC_CB_GRID_PRICE_PACK || TC_CB_GRID_C2_PRICE
   parallel::book::check<parallel::GridGroup, true>(&c.market, &parallel::tc_root_book_work,
                                                    &merkle::tc_book_checked_ok, g);
@@ -17,6 +18,9 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
   parallel::book::check(&c.market, &parallel::tc_root_book_work, &merkle::tc_book_checked_ok, g);
 #endif
   if (!R0) {
+#if TC_CB_CHECKED_BOOK_CACHE
+    s->root_book_checked_ok = merkle::tc_book_checked_ok;
+#endif
     merkle::tc_book_checked = &c.market;
 #if TC_CB_TERM_ACK_LOOKAHEAD
     if (!verify_trades || s->precheck_all)
@@ -31,10 +35,7 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
   bool forest_rebuilt = false;
   // A short seal can run on the commitment lane while the remaining lanes
   // verify signatures. Large seals still share their preparation on the grid.
-  const uint32_t authority_words = 2 + decltype(s->authority)::ROOT_WORDS +
-      c.session_count * auth::AUTHORITY_SESSION_WORDS;
-  const bool overlap_seal = prepared && sha_domain_blocks(authority_words) <= 32 &&
-      merkle::ACCOUNT_GROUPS <= g.size() / 32;
+  const bool overlap_seal = exec_short_seal<decltype(s->authority)>(prepared_slots, c.session_count, g.size());
 #if TC_CB_DISJOINT_ROOT_FORESTS
   bool forest_finished = false;
 #endif
@@ -81,7 +82,7 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
   const uint32_t* grant_order = nullptr;
 #if TC_AUTH_MERKLE_AUTHORITY
   if (!overlap_seal && !s->authority.sealed) {
-    auth::refresh_auth_forest(live_committed(a), c, s->authority.changed, s->authority.digest, g);
+    auth::refresh_auth_forest(live_committed(a), c, s->authority.digest, g, s->authority.dirty_exact);
     if (!R0) s->authority.sealed = 1;
     g.sync();
   }
@@ -369,7 +370,8 @@ __device__ __noinline__ bool exec_try_auth_root(A& a, const auth::Request* event
       atomicOr(&s->auth_fallback, 1u);
       continue;
     }
-    parallel::prepare_fact<Frozen>(D, actor_genesis(a), events, i, fact, &s->session_index, &s->grant_index);
+    parallel::prepare_fact<Frozen>(D, actor_genesis(a), events, i, fact, &s->session_index, &s->grant_index,
+                                   Frozen, false, DeferredGrant ? nullptr : &w->scratch[i].parsed);
     if (kind == auth::TRADE && fact.profile == 2) {
       fact.valid = 1;
 #if TC_CB_INGRESS_AUTH
@@ -421,7 +423,7 @@ __device__ __noinline__ bool exec_try_auth_root(A& a, const auth::Request* event
       continue;
 #endif
     } else if ((kind == auth::GRANT || kind == auth::REVOKE) && fact.profile == 1) {
-      if constexpr (!DeferredGrant) exec_queue_falcon(fact, w->scratch[i], i, s->falcon_queue);
+      if constexpr (!DeferredGrant) exec_queue_falcon(fact, w->scratch[i], i, s->falcon_queue, true);
       if (DeferredGrant && kind == auth::GRANT) fact.valid = 1; // private hypothesis until both proofs join
       atomicOr(&s->auth_has_controls, 1u);
     }

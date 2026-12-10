@@ -25,7 +25,27 @@ struct MarketTrees {
   Tree<LEVEL_GROUPS> levels[2];
 };
 
-#if TC_COLLATERAL
+#if TC_SPOT
+// The spot market: the 48-byte rows {base, quote, base_received, base_sent, quote_received, quote_sent} under their own
+// label (the execution tree's commitment/market.cuh).
+TC_FN void accounts_leaf(const MarketState& m, uint32_t group, uint8_t* out) {
+  const char domain[32] = "amoeba/tensor/accounts-leaf/s1";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); hash_u32(h, group);
+  for (uint32_t a = group * GROUP; a < (group + 1) * GROUP; ++a) {
+    const Balance& r = m.accounts[a];
+    hash_u64(h, uint64_t(r.base)); hash_u64(h, uint64_t(r.quote));
+    hash_u64(h, r.base_received); hash_u64(h, r.base_sent); hash_u64(h, r.quote_received); hash_u64(h, r.quote_sent);
+  }
+  sha_final(&h, out);
+}
+// The spot header's fields after its label: market, executed, both totals, the grid.
+TC_FN void spot_header(Sha256& h, const MarketState& m) {
+  hash_u32(h, m.market); hash_u64(h, m.executed);
+  hash_u64(h, m.total_base); hash_u64(h, m.total_quote);
+  hash_u64(h, m.grid_lo); hash_u64(h, m.grid_step); hash_u64(h, m.grid_lot);
+  hash_u64(h, m.roll_lots[0]); hash_u64(h, m.roll_lots[1]); hash_u64(h, m.roll_ticks[0]); hash_u64(h, m.roll_ticks[1]);
+}
+#elif TC_COLLATERAL
 // Collateral: the 32-byte rows
 // {net_lots, collateral, sent, received} under their own label; the bytes are
 // the row memory, little-endian.
@@ -379,7 +399,15 @@ static __device__ __noinline__ bool market_root(const MarketState& m, MarketTree
 #if TC_FORMAT_B
   // Format B (plan I4): the header without the market digest, under its own
   // domain. A pure function of the state; a consumer pairs it with the node id (D7).
-#if TC_CHUNKED_LEVELS && TC_COLLATERAL
+#if TC_SPOT && TC_CHUNKED_LEVELS
+  // The spot market over chunked levels: market-state/s2 (the execution tree's commitment/market.cuh).
+  const char domain[32] = "amoeba/tensor/market-state/s2";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_SPOT
+  // The spot market: market-state/s1 (the execution tree's commitment/market.cuh).
+  const char domain[32] = "amoeba/tensor/market-state/s1";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_CHUNKED_LEVELS && TC_COLLATERAL
   // Chunked levels with collateral: market-state/c2,
   // c1's header (with the total) over c1's account leaves and b2's v3 level leaves.
   const char domain[32] = "amoeba/tensor/market-state/c2";
@@ -436,7 +464,15 @@ static __device__ __noinline__ bool market_root_stream(const MarketState& m, uin
 #if TC_FORMAT_B
   // Format B (plan I4): the header without the market digest, under its own
   // domain. A pure function of the state; a consumer pairs it with the node id (D7).
-#if TC_CHUNKED_LEVELS && TC_COLLATERAL
+#if TC_SPOT && TC_CHUNKED_LEVELS
+  // The spot market over chunked levels: market-state/s2 (the execution tree's commitment/market.cuh).
+  const char domain[32] = "amoeba/tensor/market-state/s2";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_SPOT
+  // The spot market: market-state/s1 (the execution tree's commitment/market.cuh).
+  const char domain[32] = "amoeba/tensor/market-state/s1";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_CHUNKED_LEVELS && TC_COLLATERAL
   // Chunked levels with collateral: market-state/c2,
   // c1's header (with the total) over c1's account leaves and b2's v3 level leaves.
   const char domain[32] = "amoeba/tensor/market-state/c2";
@@ -591,7 +627,12 @@ static __device__ __noinline__ bool market_root_kept(const MarketState& m, Kept&
 // check then refuses the state.
 TC_FN bool same_accounts(const MarketState& a, const MarketState& b, uint32_t group) {
   for (uint32_t i = group * GROUP; i < (group + 1) * GROUP; ++i)
-#if TC_COLLATERAL
+#if TC_SPOT
+    if (a.accounts[i].base != b.accounts[i].base || a.accounts[i].quote != b.accounts[i].quote ||
+        a.accounts[i].base_received != b.accounts[i].base_received || a.accounts[i].base_sent != b.accounts[i].base_sent ||
+        a.accounts[i].quote_received != b.accounts[i].quote_received ||
+        a.accounts[i].quote_sent != b.accounts[i].quote_sent) return false;
+#elif TC_COLLATERAL
     if (a.accounts[i].net_lots != b.accounts[i].net_lots || a.accounts[i].collateral != b.accounts[i].collateral ||
         a.accounts[i].sent != b.accounts[i].sent || a.accounts[i].received != b.accounts[i].received) return false;
 #else

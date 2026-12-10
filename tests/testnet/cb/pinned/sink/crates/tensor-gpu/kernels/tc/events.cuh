@@ -32,7 +32,18 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
 #endif
 
     int64_t lots = side == BID ? (int64_t)take : -(int64_t)take;
-#if TC_COLLATERAL
+#if TC_SPOT
+    // The spot market: LOT base units a lot from seller to buyer, cost(best), the maker's price, a lot from buyer to
+    // seller; the maker's resting lots leave its sums (what they reserved is what moves). Both fit i64: the side
+    // that pays had reserved it (the maker's resting order, or the taker's admission at a limit no better than best).
+    int64_t base = (int64_t)((__int128)lots * m->grid_lot);
+#ifdef TC_BREAK_SPOT_TAKER_PRICE
+    int64_t cash = (int64_t)spot_cost(m, lots, tx->price);  // Broken build: the fill at the taker's price.
+#else
+    int64_t cash = (int64_t)spot_cost(m, lots, best);
+#endif
+    co_agg_add(m->agg[maker_order->account], opp, -(int64_t)take, best);
+#elif TC_COLLATERAL
     // k * q * p of collateral from buyer to seller; the maker's resting lots
     // leave its sums (its reservation becomes the lock, or is paid).
     int64_t cash = lots * (int64_t)best * CO_K;
@@ -44,6 +55,15 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
 #endif
     Balance* maker = &m->accounts[maker_order->account];
     if (maker != taker) {
+#if TC_SPOT
+      taker->base += base;
+      taker->quote -= cash;
+      maker->base -= base;
+      maker->quote += cash;
+#ifndef TC_BREAK_SPOT_ROLL_SELF
+      spot_roll_add(m, take, best);   // the roll's input: fills between two accounts only
+#endif
+#else
       taker->net_lots += lots;
 #if TC_COLLATERAL
       taker->collateral -= cash;
@@ -56,10 +76,14 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
 #else
       maker->cash_ticks += cash;
 #endif
+#endif
       wrote_account(touched, tx->account);
       wrote_account(touched, maker_order->account);
     }
 
+#if TC_SPOT && defined(TC_BREAK_SPOT_ROLL_SELF)
+    spot_roll_add(m, take, best);  // Broken build: a self fill moves the roll's input too.
+#endif
     wrote_level(touched, opp, best);
     maker_order->remaining -= take;
     remaining -= take;
@@ -127,6 +151,59 @@ TC_FN uint8_t do_cancel(MarketState* m, const TxVector* tx, Outcome* o,
   return OK;
 }
 #if TC_COLLATERAL
+#if TC_SPOT
+// Deposit and withdraw in the spot market (docs/markets.md): side names the asset
+// (ASSET_QUOTE 0: USDC, ASSET_BASE 1: AMBA), reserved[0] the amount. A deposit carries the account's total of that
+// asset moved in: it credits total - received and sets received = total, so a resend credits nothing. Only a test
+// network's faucet (TC_TEST_FAUCET and the genesis flag, as the futures) or a deposit the validators observed
+// (OP_BRIDGE_IN, protocol/bridge_chain.cuh: USDC, the quote) credits; otherwise a deposit is UNKNOWN_OP. A withdraw
+// needs 0 < amount <= the asset's free; it is root-signed (auth).
+TC_FN uint8_t do_cash(MarketState* m, const TxVector* tx, Outcome* o, Touched* touched) {
+  Balance* a = &m->accounts[tx->account];
+  const bool base = tx->side == ASSET_BASE;
+  int64_t& held = base ? a->base : a->quote;
+  uint64_t& received = base ? a->base_received : a->quote_received;
+  uint64_t& sent = base ? a->base_sent : a->quote_sent;
+  uint64_t& total = base ? m->total_base : m->total_quote;
+  const uint64_t amount = tx->reserved[0];
+  switch (tx->op) {
+  case OP_DEPOSIT:
+  case OP_BRIDGE_IN: {
+    if (tx->op == OP_DEPOSIT && (!TC_TEST_FAUCET || !m->test_faucet)) return UNKNOWN_OP;
+    const uint64_t credit = amount > received ? amount - received : 0;
+    if ((unsigned __int128)total + credit > CO_TOTAL_MAX) return COLLATERAL_SHORT;
+#ifndef TC_BREAK_SPOT_DEPOSIT_TWICE
+    if (amount > received) received = amount;  // (Broken build: received kept, so a resend credits again.)
+#endif
+    held += (int64_t)credit;
+    total += credit;
+    o->notional = credit;
+    break;
+  }
+  case OP_WITHDRAW: {
+    if (amount == 0) return BAD_QTY;
+    // sent is the bridge's running total out (u64): a withdraw that would wrap it is refused, as the futures' shared-USDC
+    // build refuses one (and traffic/oracle.py Book).
+    if (amount > UINT64_MAX - sent) return ARITHMETIC_OVERFLOW;
+#ifdef TC_BREAK_SPOT_WITHDRAW_RESERVED
+    // Broken build: a withdraw of base bounded by the row, not its free (the asks' reserve can leave).
+    if ((__int128)amount > (base ? (__int128)a->base : spot_free_quote(m, tx->account))) return COLLATERAL_SHORT;
+#else
+    if ((__int128)amount > (base ? spot_free_base(m, tx->account) : spot_free_quote(m, tx->account)))
+      return COLLATERAL_SHORT;
+#endif
+    held -= (int64_t)amount;
+    sent += amount;
+    total -= amount;
+    o->notional = amount;
+    break;
+  }
+  default: return UNKNOWN_OP;
+  }
+  wrote_account(touched, tx->account);
+  return OK;
+}
+#else
 // Deposit and withdraw (spec section 4.1). A deposit credits the cash list's
 // outbound total less what was already received; the cash list is not built,
 // so only a test network's faucet (genesis flag test_faucet) stands in for it,
@@ -270,8 +347,30 @@ TC_FN uint8_t do_cash(MarketState* m, const TxVector* tx, Outcome* o, Touched* t
   return OK;
 }
 #endif
+#endif
 
-#if TC_COLLATERAL
+#if TC_SPOT
+// The spot market: ops 8, 9 and 10 carry their asset in side (0 or 1: BAD_SIDE past that, as an order's side), their
+// amount in reserved[0] and nothing in price, qty or target; a withdraw's reserved[1..2] hold its destination
+// commitment. The limit and cancel checks are the futures'.
+TC_FN uint8_t validate(const MarketState* m, const TxVector* tx) {
+  if (tx->version != VERSION) return BAD_VERSION;
+  const bool cash = tx->op == OP_DEPOSIT || tx->op == OP_WITHDRAW || tx->op == OP_BRIDGE_IN;
+  const bool destination = tx->op == OP_WITHDRAW;
+  if (tx->flags != 0 || tx->pad != 0 || (!cash && tx->reserved[0] != 0) ||
+      (!destination && (tx->reserved[1] != 0 || tx->reserved[2] != 0)) ||
+      (cash && (tx->price || tx->qty || tx->target))) {
+    return BAD_FORMAT;
+  }
+  if (tx->market != m->market) return BAD_MARKET;
+  if (tx->op != OP_LIMIT && tx->op != OP_CANCEL && !cash) return UNKNOWN_OP;
+  if (tx->account >= ACCOUNTS) return BAD_ACCOUNT;
+  if (tx->side > ASK) return BAD_SIDE;
+  if (tx->price >= TICKS) return BAD_PRICE;
+  if (tx->op == OP_LIMIT && tx->qty == 0) return BAD_QTY;
+  return OK;
+}
+#elif TC_COLLATERAL
 // With collateral: ops 8 and 9 carry their amount in reserved[0] and nothing in
 // side, price, qty or target. The limit and cancel checks are as before.
 TC_FN uint8_t validate(const MarketState* m, const TxVector* tx) {

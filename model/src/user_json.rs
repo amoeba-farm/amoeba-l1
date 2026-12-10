@@ -17,7 +17,7 @@
 //! value}, CashOut {amount} (oracle cash back to the account's collateral on the chain). A reveal: {value, source_ts, salt, origin?, lta?: {effective_from_ts, next_reset_ts, floor, ceiling},
 //! evidence?: {kind, commitment}}. A file: {bond, reason, alternative_value?, alternative_source_ts?, evidence?,
 //! reason_hash?}. Staking: Stake / Unstake {amount}, Point {source: {product, head, spec}, amount}, Settle {account,
-//! source}, Collect {account}.
+//! source}, Collect {account}, ToPool {amount} (AMBA, not staked, back to the account's free AMBA in the credit pool).
 use serde_json::{json, Map, Value};
 
 use crate::oracle::calls::{commitment, File, Reveal};
@@ -351,6 +351,9 @@ fn stake(v: &Value) -> R<Event> {
         "Collect" => Event::Collect {
             account: id(field(a, "account")?, "account")?,
         },
+        "ToPool" => Event::ToPool {
+            amount: u64_of(a, "amount")?,
+        },
         other => return Err(format!("no user staking event {other}")),
     })
 }
@@ -467,6 +470,7 @@ mod tests {
             json!({"Stake": {"amount": 1}}),
             json!({"Point": {"source": src, "amount": 1}}),
             json!({"Collect": {"account": {"account": 5}}}),
+            json!({"ToPool": {"amount": 1}}),
         ] {
             let v = json!({"chain": hex(&[7; 32]), "market": 1, "account": 5, "stake": s});
             request_from_json(&v).unwrap();

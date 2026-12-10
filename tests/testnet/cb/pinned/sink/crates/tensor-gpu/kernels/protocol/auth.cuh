@@ -24,6 +24,26 @@
 // Settlement and the oracle imports (crates/tensor-gpu/settle; chain_auth.cuh below).
 #include "../../settle/chain.cuh"
 #endif
+#if TC_WORM_VM
+#if TC_MAKER_SLOTS
+#error "Worm VM v2 (TC_WORM_VM) runs in core B, which has no maker slots"
+#endif
+// Worm VM v2 in core B (docs/worm.md, section 6): the machine and its core B embedding
+// (crates/tensor-gpu/worm_vm, a copy of crates/tensor-gpu/kernels/worm_vm that tensor/scripts/worm_vm_pinned_sync.sh
+// checks); the ordered effects are worm/worm_vm_auth.cuh below.
+#if !TC_COLLATERAL || !TC_FORMAT_B
+#error "Worm VM v2 (TC_WORM_VM) settles on the collateral rows (TC_COLLATERAL, TC_FORMAT_B)"
+#endif
+// The tick's working book holds the whole order pool (a tick that does not fit is refused), and the state arena every
+// registered worm at its tier's largest state (80 x 16 KiB), so the registry's capacity binds first, as the reference's.
+#ifndef TC_WORM_VM_BOOK
+#define TC_WORM_VM_BOOK TC_MARKET_ORDERS
+#endif
+#ifndef TC_WORM_VM_STATE_BYTES
+#define TC_WORM_VM_STATE_BYTES (80u * 16384u)
+#endif
+#include "../../worm_vm/coreb/coreb.cuh"
+#endif
 
 namespace tc::auth {
 #include "auth/sessions.cuh"
@@ -42,6 +62,12 @@ namespace tc::auth {
 #if TC_WORM_GUARD
 } // namespace tc::auth
 #include "../../worm/worm_auth.cuh"
+namespace tc::auth {
+#endif
+#if TC_WORM_VM
+} // namespace tc::auth
+#include "../../worm/worm_vm_auth.cuh"
+#include "../../worm/worm_vm_fund.cuh"
 namespace tc::auth {
 #endif
 #include "auth/backup.cuh"

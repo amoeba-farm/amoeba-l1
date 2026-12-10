@@ -42,7 +42,13 @@ TC_FN void market_init(MarketState* m, uint32_t market) {
     m->preflight.touched[i] = m->preflight.marked[i] = 0;
   }
 #if TC_COLLATERAL
+#if TC_SPOT
+  m->total_base = m->total_quote = 0;
+  m->grid_lo = m->grid_step = m->grid_lot = 0;  // no grid: the genesis sets it (spot_grid_valid)
+  m->roll_lots[0] = m->roll_lots[1] = m->roll_ticks[0] = m->roll_ticks[1] = 0;
+#else
   m->total_collateral = 0;
+#endif
   m->test_faucet = 0;
   m->co_pad = 0;
 #endif
@@ -138,6 +144,69 @@ TC_FN bool preflight_limit(MarketState* m, const TxVector* tx) {
 
 #endif
 #if TC_COLLATERAL
+#if TC_SPOT
+// ---- The spot market (docs/markets.md) ----------------------
+// A tick p costs cost(p) = lo + p * step quote units a lot of LOT base units. The resting sums are the futures' CoAgg
+// unchanged, so reserved quote = bid_lots * lo + bid_cost * step (the bids' cost at their own prices) and reserved
+// base = ask_lots * LOT; free = held - reserved, for each asset. Every rule keeps both frees at or above zero. Exact in
+// 128 bits.
+TC_FN __int128 spot_cost(const MarketState* m, __int128 lots, uint32_t price) {
+  return lots * ((__int128)m->grid_lo + (__int128)price * m->grid_step);
+}
+TC_FN __int128 spot_free_quote(const MarketState* m, uint32_t account) {
+  const CoAgg& g = m->agg[account];
+  return (__int128)m->accounts[account].quote -
+         ((__int128)g.bid_lots * m->grid_lo + (__int128)g.bid_cost * m->grid_step);
+}
+TC_FN __int128 spot_free_base(const MarketState* m, uint32_t account) {
+#ifdef TC_BREAK_SPOT_ASK_UNRESERVED
+  return m->accounts[account].base;  // Broken build: a resting ask reserves no base.
+#else
+  return (__int128)m->accounts[account].base - (__int128)m->agg[account].ask_lots * m->grid_lot;
+#endif
+}
+// A grid the market can hold: whole steps and lots (step, LOT >= 1, which also keeps the resting sums inside i64: each
+// is bounded by its asset's total), and every tick's cost and LOT within a market's total (CO_TOTAL_MAX), so a lot's
+// price is representable in the rows. For the opening to check: the engine assumes it.
+TC_FN bool spot_grid_valid(uint64_t lo, uint64_t step, uint64_t lot) {
+  return step && lot && lot <= CO_TOTAL_MAX && lo <= CO_TOTAL_MAX && step <= (CO_TOTAL_MAX - lo) / (TICKS - 1);
+}
+// The term's roll input: a fill of `take` lots at `tick` joins the sums (u128, [low, high]); a self fill does not
+// (the caller skips it). The roll's tick is their volume-weighted tick rounded to the nearest (ties up): with no
+// counted fill, NIL (the grid stays).
+TC_FN void spot_roll_add(MarketState* m, uint32_t take, uint32_t tick) {
+  unsigned __int128 lots = (unsigned __int128)m->roll_lots[1] << 64 | m->roll_lots[0];
+  unsigned __int128 ticks = (unsigned __int128)m->roll_ticks[1] << 64 | m->roll_ticks[0];
+  lots += take;
+  ticks += (unsigned __int128)take * tick;
+  m->roll_lots[0] = uint64_t(lots); m->roll_lots[1] = uint64_t(lots >> 64);
+  m->roll_ticks[0] = uint64_t(ticks); m->roll_ticks[1] = uint64_t(ticks >> 64);
+}
+// floor(n / d) for d > 0, bit by bit (no 128-bit division on the card).
+TC_FN unsigned __int128 spot_div(unsigned __int128 n, unsigned __int128 d) {
+  unsigned __int128 q = 0, r = 0;
+  for (int i = 127; i >= 0; --i) {
+    r = (r << 1) | ((n >> i) & 1);
+    if (r >= d) { r -= d; q |= (unsigned __int128)1 << i; }
+  }
+  return q;
+}
+TC_FN uint32_t spot_roll_tick(const uint64_t lots_words[2], const uint64_t ticks_words[2]) {
+  const unsigned __int128 lots = (unsigned __int128)lots_words[1] << 64 | lots_words[0];
+  const unsigned __int128 ticks = (unsigned __int128)ticks_words[1] << 64 | ticks_words[0];
+  if (!lots) return NIL;
+  return uint32_t(spot_div(2 * ticks + lots, 2 * lots));   // round(ticks / lots); <= the largest tick filled
+}
+// The taker's admission (design section 2): a buy of q at p needs q * cost(p) <= free quote (the limit's cost is
+// reserved; fills at the makers' lower prices spend less), a sell q * LOT <= free base. OK or COLLATERAL_SHORT, read
+// only. Makers need no check: a fill takes from the maker's row exactly what its resting order had reserved. The row
+// after any admitted event stays inside [0, the asset's total] (<= CO_TOTAL_MAX), so nothing needs an overflow check.
+TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capacity) {
+  (void)capacity;  // the reservation is the whole order's, whether or not its remainder can rest
+  if (tx->side == BID) return spot_cost(m, tx->qty, tx->price) <= spot_free_quote(m, tx->account) ? OK : COLLATERAL_SHORT;
+  return (__int128)tx->qty * m->grid_lot <= spot_free_base(m, tx->account) ? OK : COLLATERAL_SHORT;
+}
+#else
 // ---- Collateral ----------------------
 // free = collateral - k * (lock + reserve), exact in 128 bits (spec section 2):
 // lock = T * max(0, -n); reserve = max(0, -bid_gain, -ask_gain).
@@ -159,11 +228,13 @@ TC_FN __int128 co_free(int64_t net_lots, int64_t collateral, const CoAgg& g) {
 TC_FN __int128 co_free_of(const MarketState* m, uint32_t account) {
   return co_free(m->accounts[account].net_lots, m->accounts[account].collateral, m->agg[account]);
 }
+#endif
 // A resting order's lots join (lots > 0) or leave (lots < 0) its owner's sums.
 TC_FN void co_agg_add(CoAgg& g, uint32_t side, int64_t lots, int64_t price) {
   if (side == BID) { g.bid_lots += lots; g.bid_cost += lots * price; }
   else { g.ask_lots += lots; g.ask_cost += lots * price; }
 }
+#if !TC_SPOT
 // The taker's after-state, read-only (spec section 3.3): what the walk would
 // fill (self-trades included) and whether the remainder could rest
 // (`capacity`: live orders at most; ORDERS on the chain). OK, COLLATERAL_SHORT,
@@ -211,6 +282,7 @@ TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capac
 #endif
   return co_free(int64_t(n), int64_t(c), g) >= 0 ? OK : COLLATERAL_SHORT;
 }
+#endif
 // The sums recomputed from the book (recovery and checks: a state that came
 // from anywhere but the market's own rules). One thread.
 TC_FN void co_rebuild(MarketState* m) {
@@ -243,6 +315,20 @@ TC_FN bool co_sums_match(const MarketState* m, CoAgg* scratch) {
     if (scratch[a].bid_lots || scratch[a].bid_cost || scratch[a].ask_lots || scratch[a].ask_cost) return false;
   return true;
 }
+#if TC_SPOT
+// Every state the spot market keeps satisfies: for every account, both assets and both frees >= 0, and each asset's
+// rows sum to its total.
+TC_FN bool co_invariants(const MarketState* m) {
+  __int128 base = 0, quote = 0;
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) {
+    const Balance& r = m->accounts[a];
+    if (r.base < 0 || r.quote < 0 || spot_free_base(m, a) < 0 || spot_free_quote(m, a) < 0) return false;
+    base += r.base;
+    quote += r.quote;
+  }
+  return base == (__int128)m->total_base && quote == (__int128)m->total_quote;
+}
+#else
 // Every state the chain keeps satisfies: for every account, free >= 0 (I1),
 // collateral >= 0, and the rows' collateral sums to total_collateral (I2).
 TC_FN bool co_invariants(const MarketState* m) {
@@ -253,5 +339,6 @@ TC_FN bool co_invariants(const MarketState* m) {
   }
   return total == (__int128)m->total_collateral;
 }
+#endif
 #endif
 

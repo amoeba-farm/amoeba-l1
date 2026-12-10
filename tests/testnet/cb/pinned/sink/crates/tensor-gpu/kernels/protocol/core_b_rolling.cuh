@@ -63,6 +63,15 @@ TC_FN uint64_t rolling_backlog_index(const auth::Request& request) {
 }
 #endif
 
+#if TC_WORM_VM
+// The market's executed count after an applied event: its last position. A v2 tick's n placed orders rest inside its
+// own event at P + 1 .. P + n (worm/worm_vm_auth.cuh, core_b_exec/walk.cuh; n is its row's rested), so a node whose
+// last applied event is a TICK has executed P + n, not P (9 Dec card run: the frontier was refused, sink error 6).
+template<typename R> TC_FN uint64_t rolling_event_end(const R& r) {
+  return r.position + (r.kind == auth::WORM_TICK ? uint64_t(r.trade.rested) : 0);
+}
+#endif
+
 __device__ RollingFrontier tc_rolling_frontier[batch::WIRE_IDS];
 __device__ uint64_t tc_rolling_produced[batch::WIRE_IDS], tc_rolling_unavailable[batch::WIRE_IDS];
 
@@ -196,7 +205,11 @@ __device__ __noinline__ void rolling_make_independent(J& job, const RollingFront
     uint64_t last = 0;
     for (uint32_t k = uint32_t(cut-begin); k > prev-begin; --k) {
       if (w->admissions[k-1] != auth::APPLIED) continue;
+#if TC_WORM_VM
+      last = rolling_event_end(w->results[k-1]);
+#else
       last = w->results[k-1].position;
+#endif
       break;
     }
     job.interval_applied[i] = last;
@@ -299,7 +312,11 @@ __device__ __noinline__ void rolling_build(const X& x, const W* w, S* scratch, G
       }
       for (uint32_t i = uint32_t(cut - begin); i > at - begin; --i) {
         if (w->admissions[i - 1] != auth::APPLIED) continue;
+#if TC_WORM_VM
+        job.next.applied = rolling_event_end(w->results[i - 1]);
+#else
         job.next.applied = w->results[i - 1].position;
+#endif
         break;
       }
       auto& prefix = job.ready[job.count++];

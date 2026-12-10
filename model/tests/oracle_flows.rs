@@ -840,3 +840,110 @@ fn an_evicted_live_source_still_updates_its_frozen_contract_without_a_prize() {
     let after_epoch: Option<Epoch> = n.list.epoch(&P, epoch_month);
     assert_eq!(after_epoch.map_or(0, |e| e.prize_points), points_before);
 }
+
+/// The house's revenue (docs/oracle.md): what the chain moved into the oracle is the house's
+/// cash, then funds the board exactly as a Fund of the same amount does (the prize cut, then the delegators); a board
+/// that cannot take it leaves the cash with the house; nothing is refused.
+#[test]
+fn house_revenue_funds_the_board_as_a_fund_does() {
+    const HOUSE: u8 = 9;
+    let (mut n, mut f) = (net(), net());
+    n.cash += 1_000; // moved in from the chain (its OP_HOUSE_REVENUE import)
+    n.ok(
+        HOUSE,
+        Call::HouseRevenue {
+            product: P,
+            amount: 1_000,
+        },
+    );
+    f.ok(
+        FUNDER,
+        Call::Fund {
+            product: P,
+            amount: 1_000,
+        },
+    );
+    let (a, b) = (n.board(), f.board());
+    // params(): prize_cut 10%: 100 to this month's prizes, 900 to the delegators (in reserve: nothing is live yet).
+    assert_eq!(
+        (a.prize_funded, a.delegator_funded, a.reserve),
+        (100, 900, 900)
+    );
+    assert_eq!(
+        (
+            a.prize_funded,
+            a.delegator_funded,
+            a.reserve,
+            a.reward_index
+        ),
+        (
+            b.prize_funded,
+            b.delegator_funded,
+            b.reserve,
+            b.reward_index
+        )
+    );
+    assert_eq!(n.cash(HOUSE), 0, "all of it went to the board");
+    assert_eq!(n.list.cash_moved(), (1_000, 0), "counted in, as a CashIn");
+    // No board for that product: the cash stays the house's, still counted in.
+    n.cash += 500;
+    n.ok(
+        HOUSE,
+        Call::HouseRevenue {
+            product: [8; 32],
+            amount: 500,
+        },
+    );
+    assert_eq!(n.cash(HOUSE), 500);
+    assert_eq!(n.list.cash_moved(), (1_500, 0));
+    assert!(n
+        .try_as(
+            HOUSE,
+            Call::HouseRevenue {
+                product: P,
+                amount: 0
+            }
+        )
+        .is_err());
+}
+
+/// On a board as it is defined for a quarter (the 2027-Q1 RAMX board, Solana's Heads mold: prize cut 20%), the house's
+/// revenue goes 20% to this month's prize pool and 80% to the delegators.
+#[test]
+fn house_revenue_on_the_2027_q1_ramx_board_is_20_to_prizes_80_to_delegators() {
+    use tensor_model::board::BoardDef;
+    const HOUSE: u8 = 9;
+    let def = BoardDef::read(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("boards/ramx.heads.2027-q1.json"),
+    )
+    .unwrap();
+    assert_eq!(def.params.prize_cut_bps, 2_000);
+    let product = def.product_id();
+    let seats: Vec<Id> = (50..55).map(key).collect();
+    let list = OracleList::genesis(key(OPERATOR), &seats, []).unwrap();
+    let mut n = Net {
+        cash: 0,
+        list,
+        stake: Pointed::default(),
+        now: T0,
+        height: 1,
+    };
+    for call in def.setup() {
+        n.ok(OPERATOR, call);
+    }
+    n.cash += 1_234_567;
+    n.ok(
+        HOUSE,
+        Call::HouseRevenue {
+            product,
+            amount: 1_234_567,
+        },
+    );
+    let b: Board = n.get(&keys::board(&product));
+    // floor(1,234,567 x 20%) = 246,913 to the prizes, the rest 987,654 to the delegators (in reserve: none live yet).
+    assert_eq!(
+        (b.prize_funded, b.delegator_funded, b.reserve),
+        (246_913, 987_654, 987_654)
+    );
+    assert_eq!(n.cash(HOUSE), 0);
+}

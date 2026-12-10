@@ -2,33 +2,8 @@
 #include "../commitment/tree.cuh"
 
 namespace tc::consensus::tree_tiles {
-static __device__ __noinline__ void hash_pair(const uint8_t* left, const uint8_t* right, uint8_t* out) {
-  constexpr char domain[32] = "amoeba/tensor/merkle-node/v2";
-  alignas(4) uint8_t block[64];
-  // The canonical domain and two child digests occupy exactly 96 bytes.
-  Sha256 h;
-  sha_init(&h);
-#pragma unroll
-  for (unsigned i = 0; i < 32; ++i) {
-    block[i] = domain[i];
-    block[i + 32] = left[i];
-  }
-  sha_block(&h, block);
-#pragma unroll
-  for (unsigned i = 0; i < 32; ++i) {
-    block[i] = right[i];
-    block[i + 32] = 0;
-  }
-  block[32] = 0x80;
-  block[62] = 3;  // 96 bytes = 0x300 bits.
-  sha_block(&h, block);
-#pragma unroll
-  for (unsigned i = 0; i < 8; ++i) {
-    out[4 * i] = uint8_t(h.h[i] >> 24);
-    out[4 * i + 1] = uint8_t(h.h[i] >> 16);
-    out[4 * i + 2] = uint8_t(h.h[i] >> 8);
-    out[4 * i + 3] = uint8_t(h.h[i]);
-  }
+TC_FN void hash_pair(const uint8_t* left, const uint8_t* right, uint8_t* out) {
+  merkle::node_hash_words(left, right, out);
 }
 
 constexpr uint32_t TILE_LEVEL = 7;

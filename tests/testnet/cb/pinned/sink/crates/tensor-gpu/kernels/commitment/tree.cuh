@@ -17,10 +17,20 @@ TC_FN bool equal32(const uint8_t* a, const uint8_t* b) {
 }
 // One rule for every interior node of every tree. Leaves use their own domains,
 // so a leaf can never be read as a node or the reverse. `out` may be an input.
+static __device__ __noinline__ void node_hash_words(const uint8_t* left, const uint8_t* right, uint8_t* out) {
+  constexpr char domain[32] = "amoeba/tensor/merkle-node/v2";
+  sha_fixed_words<16>(domain, [&](unsigned i) {
+    return sha_load_be((i < 8 ? left : right) + 4 * (i % 8));
+  }, out);
+}
 TC_FN void node_hash(const uint8_t* left, const uint8_t* right, uint8_t* out) {
+#if TC_SHA_FAST
+  node_hash_words(left, right, out);
+#else
   const char domain[32] = "amoeba/tensor/merkle-node/v2";
   Sha256 h; sha_init(&h); sha_update(&h, domain, 32);
   sha_update(&h, left, 32); sha_update(&h, right, 32); sha_final(&h, out);
+#endif
 }
 TC_FN void empty_hash(uint8_t* out) {
   const char domain[32] = "amoeba/tensor/merkle-empty/v2";
@@ -140,6 +150,88 @@ template<uint32_t G> struct Tree {
   uint64_t dirty[(G + 63) / 64];
   uint32_t built, pad;
 };
+#if TC_CB_DISJOINT_ROOT_FORESTS || TC_AUTH_MERKLE_AUTHORITY
+// Narrow launches and small trees use the same dirty words at every height,
+// without a second per-node change bitmap.
+template<uint32_t N, class Leaf, class Grid>
+TC_FN void grid_tree_leaves(Tree<N>& tree, bool incremental, Leaf leaf, Grid g) {
+  for (unsigned i = g.rank(); i < N; i += g.size())
+    if (!incremental || ((tree.dirty[i / 64] >> (i % 64)) & 1)) leaf(i, tree.nodes[N + i]);
+}
+
+template<uint32_t N, class Grid>
+TC_FN void grid_tree_layer(Tree<N>& tree, unsigned width, bool incremental, Grid g) {
+  if (!width) return;
+  const unsigned span = N / width;
+  for (unsigned i = g.rank(); i < width; i += g.size()) {
+    const unsigned first = i * span;
+    bool dirty = !incremental;
+    if (incremental && span <= 64) {
+      const uint64_t mask = ~uint64_t(0) >> (64 - span);
+      dirty = ((tree.dirty[first / 64] >> (first % 64)) & mask) != 0;
+    } else if (incremental) {
+      for (unsigned t = first / 64; !dirty && t < (first + span) / 64; ++t) dirty = tree.dirty[t] != 0;
+    }
+    if (dirty) {
+      const unsigned node = width + i;
+      node_hash_words(tree.nodes[node * 2], tree.nodes[node * 2 + 1], tree.nodes[node]);
+    }
+  }
+}
+
+// All marked leaf digests are visible before the CTA enters this fold.
+template<uint32_t N>
+TC_FN void fold_tile_prehashed(Tree<N>& tree, uint32_t tile, uint64_t bits) {
+  for (unsigned width = 32, span = 2; width; width >>= 1, span <<= 1) {
+    const uint64_t mask = ~uint64_t(0) >> (64 - span);
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+      if ((bits >> (i * span)) & mask) {
+        const unsigned node = (N / 64 + tile) * width + i;
+        node_hash_words(tree.nodes[node * 2], tree.nodes[node * 2 + 1], tree.nodes[node]);
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// One complete CTA owns the 64 leaves selected by a dirty word. The word
+// stays intact until the upper tree has consumed it.
+template<uint32_t N, class Leaf>
+TC_FN void fold_tile(Tree<N>& tree, uint32_t tile, bool incremental, Leaf leaf) {
+  static_assert(N >= 64 && (N & (N - 1)) == 0);
+  const uint64_t bits = incremental ? tree.dirty[tile] : ~uint64_t(0);
+  if (!bits) return;
+  for (unsigned i = threadIdx.x; i < 64; i += blockDim.x) {
+    const unsigned index = tile * 64 + i;
+    if ((bits >> i) & 1) leaf(index, tree.nodes[N + index]);
+  }
+  __syncthreads();
+  fold_tile_prehashed(tree, tile, bits);
+}
+
+// Called after all tile roots are visible. Each upper node covers whole dirty words.
+template<uint32_t N>
+TC_FN void fold_tile_roots(Tree<N>& tree, bool incremental) {
+  constexpr unsigned tiles = N / 64;
+  bool changed = !incremental;
+  for (unsigned t = threadIdx.x; !changed && t < tiles; t += blockDim.x) changed = tree.dirty[t] != 0;
+  if (__syncthreads_or(changed)) {
+    for (unsigned width = tiles / 2, span = 2; width; width >>= 1, span <<= 1) {
+      for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        bool dirty = !incremental;
+        for (unsigned t = i * span; !dirty && t < (i + 1) * span; ++t) dirty = tree.dirty[t] != 0;
+        if (dirty) {
+          const unsigned node = width + i;
+          node_hash_words(tree.nodes[node * 2], tree.nodes[node * 2 + 1], tree.nodes[node]);
+        }
+      }
+      __syncthreads();
+    }
+    for (unsigned t = threadIdx.x; t < tiles; t += blockDim.x) tree.dirty[t] = 0;
+  }
+  if (!threadIdx.x) tree.built = 1;
+}
+#endif
 template<uint32_t G> TC_FN void tree_reset(Tree<G>& t) {
   for (uint32_t w = 0; w < (G + 63) / 64; ++w) t.dirty[w] = 0;
   t.built = 0; t.pad = 0;

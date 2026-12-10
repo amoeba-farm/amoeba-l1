@@ -1,0 +1,103 @@
+{
+  "schema": "amoeba.l1.board.v1",
+  "product": "NANDX",
+  "quarter": "2027-Q1",
+  "title": "NANDX 2027-Q1: the Heads board as on Solana, open to users' heads",
+  "provenance": {
+    "generator": "tensor/model/boards/from_heads_molds.py",
+    "molds": "oracle/governance/channel_molds.v1.json",
+    "moldsSha256": "d8311ecaf0678196ede01d3cc10d9e7bbacaeafdcacd62b4a6bfe6625c694d8c",
+    "params": "futures/ops/fixtures/heads-mainnet-params.proposed.json"
+  },
+  "params": {
+    "note": "Solana mainnet Heads parameters (futures/ops/fixtures/heads-mainnet-params.proposed.json), unchanged: USDC in base units (6 decimals), AMBA in atoms (9 decimals).",
+    "slashRateBps": 1000,
+    "maxStrikes": 2,
+    "proposerSlashBps": 10000,
+    "prizeCutBps": 2000,
+    "baseFillPrize": 5000000,
+    "fillPrizeSlopePpb": 0,
+    "baseUpdatePrize": 1000000,
+    "updatePrizeSlopePpb": 0,
+    "claimBond": 5000000,
+    "challengeBond": 5000000,
+    "challengeWindowSecs": 86400,
+    "challengeExtensionSecs": 21600,
+    "headTtlSecs": 1209600,
+    "cooldownSecs": 1209600,
+    "minDelegators": 1,
+    "minLiveSources": 3,
+    "minSettleWeight": 100000000000000,
+    "alphaBps": 0,
+    "floorPost": 50000000000000,
+    "betaBps": 5000,
+    "floorActivate": 100000000000000
+  },
+  "items": [
+    {
+      "key": "tlc_1tb",
+      "bucketId": "746c635f31746200000000000000000000000000000000000000000000000000",
+      "weightBps": 4000,
+      "mixBps": [
+        1000,
+        5200,
+        3800
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "USD per chip, new standard-production single-die packaged 3D NAND 1Tb TLC flash, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "USD per chip, new standard-production single-die packaged 3D NAND 1Tb TLC flash, supplier \u2192 OEM/ODM purchase not under an LTA, delivered during the observation month, price fixed during this negotiation period.",
+        "lta": "USD per chip, new standard-production single-die packaged 3D NAND 1Tb TLC flash, price in effect for deliveries during the observation month under an agreement of \u2265 1 year with committed volume. Evidence shows the price in effect, the period it covers, the next reset date, and any floor/ceiling."
+      }
+    },
+    {
+      "key": "qlc_1tb",
+      "bucketId": "716c635f31746200000000000000000000000000000000000000000000000000",
+      "weightBps": 3000,
+      "mixBps": [
+        1000,
+        4200,
+        4800
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "USD per chip, new standard-production single-die packaged 3D NAND 1Tb QLC flash, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "USD per chip, new standard-production single-die packaged 3D NAND 1Tb QLC flash, supplier \u2192 OEM/ODM purchase not under an LTA, delivered during the observation quarter, price fixed during this negotiation period.",
+        "lta": "USD per chip, new standard-production single-die packaged 3D NAND 1Tb QLC flash, price in effect for deliveries during the observation quarter under an agreement of \u2265 1 year with committed volume. Evidence shows the price in effect, the period it covers, the next reset date, and any floor/ceiling."
+      }
+    },
+    {
+      "key": "tlc_512gb",
+      "bucketId": "746c635f35313267620000000000000000000000000000000000000000000000",
+      "weightBps": 2000,
+      "mixBps": [
+        2000,
+        5700,
+        2300
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "USD per chip, new standard-production single-die packaged 3D NAND 512Gb TLC flash, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "USD per chip, new standard-production single-die packaged 3D NAND 512Gb TLC flash, supplier \u2192 OEM/ODM purchase not under an LTA, delivered during the observation month, price fixed during this negotiation period.",
+        "lta": "USD per chip, new standard-production single-die packaged 3D NAND 512Gb TLC flash, price in effect for deliveries during the observation month under an agreement of \u2265 1 year with committed volume. Evidence shows the price in effect, the period it covers, the next reset date, and any floor/ceiling."
+      }
+    },
+    {
+      "key": "tlc_256gb",
+      "bucketId": "746c635f32353667620000000000000000000000000000000000000000000000",
+      "weightBps": 1000,
+      "mixBps": [
+        3000,
+        5200,
+        1800
+      ],
+      "basis": "assumed",
+      "sentences": {
+        "spot": "USD per chip, new standard-production single-die packaged 3D NAND 256Gb TLC flash, immediately available inventory, open-market trade, as of the observation date.",
+        "contract": "USD per chip, new standard-production single-die packaged 3D NAND 256Gb TLC flash, supplier \u2192 OEM/ODM purchase not under an LTA, delivered during the observation month, price fixed during this negotiation period.",
+        "lta": "USD per chip, new standard-production single-die packaged 3D NAND 256Gb TLC flash, price in effect for deliveries during the observation month under an agreement of \u2265 1 year with committed volume. Evidence shows the price in effect, the period it covers, the next reset date, and any floor/ceiling."
+      }
+    }
+  ],
+  "sources": []
+}

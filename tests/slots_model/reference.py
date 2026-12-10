@@ -79,7 +79,7 @@ SLOT_NOT_OWNER, SLOT_STALE, SLOT_INVALID_PARAMS, SLOT_UNKNOWN, SLOT_ACTIVATION_B
 MALFORMED, POSITION_EXHAUSTED = "MALFORMED", "POSITION_EXHAUSTED"  # refusals: no position
 
 # Activation bound (spec 2 section 7.1): "values from deliverable 5". Placeholders,
-# named so they can be changed in one place; not measured, not the owner's numbers.
+# named so they can be changed in one place; not measured, not chosen values.
 ACTIVATIONS_MAX = 4
 ACTIVATION_WINDOW = 64
 

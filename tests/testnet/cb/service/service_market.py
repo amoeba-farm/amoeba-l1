@@ -1,7 +1,7 @@
 """The reader's side (service.py; docs/transactions.md, docs/keys-and-identity.md): the admission codes, the chain's
-authority as the card keeps it (Authority), a market's replayed book (Market), what a term's end carries into the
-next genesis (carried_roots, reanchor_recipients, credit_of, oracle_of), one term (Term), a request in flight
-(Pending) and what the markets share (Hub).
+authority as the card keeps it (Authority), a market's replayed book (Market), a VM-on market's Worm VM v2 bank as the
+replies show it (WormVm), what a term's end carries into the next genesis (carried_roots, reanchor_recipients,
+credit_of, oracle_of), one term (Term), a request in flight (Pending) and what the markets share (Hub).
 
 Part of service.py, which imports every name here and re-exports it (`import service` keeps working).
 """
@@ -17,7 +17,8 @@ from service_wire import (
     ALREADY_EXECUTED, AWAITING_BACKUP, BACKUP_CONTEXTS, BACKUP_WAYS, CHAIN_ID_FIELD, CONTROL_OK,
     GRANT_BEFORE_REVOKE, KEY, KEY_PART, NO_FREE_SLOT, NONCE_EXPIRED, NONCE_GAP, NONCE_WINDOW, OP_DEPOSIT,
     OP_ORACLE_IN, OP_WITHDRAW, OPEN, PENDING_KEYS, PENDING_WAYS, REVOKED_SESSION, RING_PRUNE_PLACED, ROOT_KINDS,
-    SESSION_NOT_FOUND, UNKNOWN_OP, UNKNOWN_SESSION, VALIDATORS, WORM_KINDS
+    SESSION_NOT_FOUND, UNKNOWN_OP, UNKNOWN_SESSION, VALIDATORS, WORM_CONTROL, WORM_KINDS, WORM_REGISTER, WORM_TICK,
+    WORM_UPLOAD_PART, WORM_VM_CLIENT_KINDS, WORM_VM_REFUSALS, WORM_FUND, parse_leader_row_record
 )
 import fixture as F
 import genesis as G
@@ -26,6 +27,7 @@ import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the va
 import service_state as SS  # pinned/bundle/driver: the validators' state exports
 import commitment_v2_model as CM  # pinned/bundle/driver: the opened root, auth.cuh opened_step
 import oracle_gateway as OG  # this folder: the oracle services beside the validators, settlement
+import bridge as B  # this folder: the bridge; its state files' load_state and save_json
 
 
 # ---- the reader's market --------------------------------------------------------------------------------------
@@ -63,6 +65,23 @@ class Authority:
         self.backup = {}
         # The market's deprecated schemes (bit 1 << scheme id; docs/keys-and-identity.md).
         self.deprecated = int(deprecated or 0)
+        # Gateway admission limits (service_guard.py): what this term's applied rows took of the chain's per-term key
+        # pools, rebuilt by the replay with the rest of this authority. `falcon_carried`: the Falcon sessions the
+        # opening carries, revoked ones too (each takes a Falcon key entry when the term opens); `falcon_installed`:
+        # Falcon grants installed this term (each at most one more entry); `opens`: OPENs and OPEN_PAIRs this term;
+        # `root_changes`: ROOT_CHANGEs this term. `live`: account -> [live Ed25519, live Falcon sessions];
+        # `term_grants`: account -> [Ed25519, Falcon] grants installed this term; `term_changes`: account -> its
+        # ROOT_CHANGEs this term.
+        self.limits = dict(falcon_carried=sum(1 for v in self.sessions if v.get('scheme') == F.SCHEME_FALCON),
+                           falcon_installed=0, opens=0, root_changes=0)
+        self.live, self.term_grants, self.term_changes = {}, {}, {}
+        for v in self.sessions:
+            if v.get('active'):
+                self.live_add(int(v['account']), v.get('scheme') == F.SCHEME_FALCON, 1)
+
+    def live_add(self, account, falcon, delta):
+        row = self.live.setdefault(account, [0, 0])
+        row[bool(falcon)] = max(0, row[bool(falcon)] + delta)
 
     def genesis_keyed(self, account):
         return self.keyless_from is None or account < self.keyless_from or account in self.genesis_opened
@@ -107,6 +126,7 @@ class Authority:
             raise RuntimeError(f'an OPEN of slot {account} whose KEY parts the replay does not hold')
         self.opened[account] = self.joined(named, account)
         self.opened_init[account] = self.opened[account]
+        self.limits['opens'] += 1
         if slh is not None:
             self.opened_slh[account] = slh
             self.opened_root = pair_step(self.opened_root, False, account, named, slh)
@@ -174,7 +194,11 @@ class Authority:
         self.opened_root = pair_step(self.opened_root, True, account, named, slh)
         for v in self.sessions:
             if v['account'] == account:
+                if v['active']:
+                    self.live_add(account, v.get('scheme') == F.SCHEME_FALCON, -1)
                 v['active'] = 0
+        self.limits['root_changes'] += 1
+        self.term_changes[account] = self.term_changes.get(account, 0) + 1
         self.cursor(account)[2] = nonce + 1
         self.bucket(account).remove(self.entry(named, account))
         self.consume(account)
@@ -283,6 +307,8 @@ class Authority:
         if self.capacity is not None and slot >= self.capacity:
             revoked = [i for i, v in enumerate(self.sessions) if not v['active']]
             slot = min(revoked, key=lambda i: self.sessions[i]['granted_at']) if revoked else None
+        if slot is not None and nonce >= c[2] and self.session_caps_reached(account, scheme == F.SCHEME_FALCON):
+            slot = None          # the chain's caps on the sessions a grant installs: NO_FREE_SLOT, as a full table
         if nonce < c[2]:
             control = GRANT_BEFORE_REVOKE
         elif slot is None:
@@ -301,12 +327,32 @@ class Authority:
                 self.sessions.append(v)
             else:
                 self.sessions[slot] = v
+            falcon = joined is not None
+            self.live_add(account, falcon, 1)
+            self.term_grants.setdefault(account, [0, 0])[falcon] += 1
+            if falcon:
+                self.limits['falcon_installed'] += 1
         self.consume(account)
         return control
+
+    # The chain's caps on the sessions a grant installs (auth/apply_with.cuh session_caps_reached; its defaults): an
+    # account's live sessions (any scheme), its live Falcon sessions, and for a Falcon grant the term's Falcon session
+    # keys (PoolCounts.falcon: those the opening carried, revoked ones too, and those this term's grants installed).
+    SESSION_ACCOUNT_CAP, FALCON_ACCOUNT_CAP, FALCON_INSTALL_CAP = 64, 16, 12288
+
+    def session_caps_reached(self, account, falcon):
+        """Whether a grant of `account` (a Falcon one when `falcon`) is past one of the chain's caps."""
+        if falcon and self.limits['falcon_carried'] + self.limits['falcon_installed'] >= self.FALCON_INSTALL_CAP:
+            return True
+        live = [v for v in self.sessions if v['account'] == account and v['active']]
+        return len(live) >= self.SESSION_ACCOUNT_CAP or (
+            falcon and sum(v.get('scheme') == F.SCHEME_FALCON for v in live) >= self.FALCON_ACCOUNT_CAP)
 
     def revoke(self, account, nonce, session):
         v = self.find(account, session)
         if v is not None:
+            if v['active']:
+                self.live_add(account, v.get('scheme') == F.SCHEME_FALCON, -1)
             v['active'] = 0
         self.cursor(account)[2] = nonce + 1
         self.consume(account)
@@ -349,6 +395,240 @@ def pair_step(root, change, account, named, slh):
     return hashlib.sha256(domain + root + struct.pack('<I', account) + named + slh).digest()
 
 
+# ---- Worm VM v2 (TC_WORM_VM): the bank as this gateway's replies show it ------------------------------------------
+class WormVm:
+    """A VM-on market's Worm VM v2 bank as this gateway's reply stream shows it (tensor/docs/
+    docs/worm.md): the term's opening (the bank its
+    opening carries, from_carried, else TC_TERM_WORM_VM_OPEN's owners' funds and sub-account allocations, the spec every
+    validator opens a fresh bank with), then the effects
+    of every applied v2 row this gateway committed, in chain position order, as the reference's registry applies them
+    (tensor-worm-vm coreb/registry.rs): a part (an image's head part is kept by its request id: its payload's first 152
+    bytes are the worm's header), REGISTER (the worm from that header, its stake out of its owner's funds, its
+    sub-account bound), CONTROL (PAUSE, RESUME, UPDATE_WEIGHTS, UPDATE_LIMITS, STAKE_DELTA: stake between the owner's
+    funds and that owner's worm only; withdrawn stake waits, `unstaking`; withdrawing all of it stops the worm), the
+    leader's TICK and SLOT rows (counted). The chain decided each row; nothing here checks a v2 rule.
+
+    Not the validators' watch lines: those carry only the active count, the manifest head and the subroot, and only in
+    TEST runs (TC_TERM_WORM_VM_WATCH). What the replies cannot show is not shown as known: a tick's own effects on the
+    bank (a worm its faults paused, withdrawn stake released at the first tick of a later epoch: the leader-stamped
+    tick time is in no reply), the worms' orders and fills (tensor-view replays those through the reference crate), and,
+    with open clients, the v2 rows other clients sent straight to the leader (a CONTROL of a worm this gateway never saw
+    registered is counted `unmatchedControls`). A worm whose image parts another client sent is listed with its owner and
+    sub-account and no header (`wormId` null)."""
+    HEADER = 152      # tensor-worm-vm abi.rs WormHeader: in an image's head part's payload, whole
+    HEADER_FORMAT = struct.Struct('<Q32sQ32s32sQHBBIIIq8s')
+    OBJECT_IMAGE = 1
+    PAUSE, RESUME, UPDATE_WEIGHTS, UPDATE_LIMITS, STAKE_DELTA = 0, 1, 2, 3, 4
+    # The owner-level ops (worm_id 0; docs/worm.md).
+    ALLOCATE, DEALLOCATE, FUNDS_OUT = 5, 6, 7
+    RETIRE = 8                       # a stopped worm leaves the registry; its sub-account is free
+    PARAMS = ('minSlotStake', 'notionalPerAmba', 'levelsBase', 'levelsStep', 'levelsMax', 'epochMs', 'faultLimit')
+    TEST_PARAMS = (10_000 * 10**9, 10**6, 8, 8, 32, 3_600_000, 3)     # registry.rs TEST_STAKE (no params in the spec)
+
+    @staticmethod
+    def parse_opening(spec):
+        """TC_TERM_WORM_VM_OPEN, "funds;allocations;units;margin_bps[;params[;mark]]", as worm_vm_host.parse_opening
+        reads it for the validators (not imported: that module loads the driver's checkpoint and GPU helpers).
+        ValueError when it is not one."""
+        fields = spec.split(';')
+        if len(fields) < 4:
+            raise ValueError('worm vm: funds;allocations;units;margin_bps[;params[;mark]]')
+        params = [int(x) for x in fields[4].split(',')] if len(fields) > 4 and fields[4] else None
+        if params is not None and len(params) != 7:
+            raise ValueError('worm vm: params are 7 integers')
+        mark = int(fields[5]) if len(fields) > 5 and fields[5] else 0
+        if not 0 <= mark <= 1022:
+            raise ValueError('worm vm: the mark is a tick in 1..1022 (0: none)')
+        pairs = lambda text: [tuple(int(x) for x in item.split('=')) for item in text.split(',') if item]   # noqa: E731
+        return pairs(fields[0]), pairs(fields[1]), int(fields[2]), int(fields[3]), params, mark
+
+    def __init__(self, spec=None):
+        self.opened = bool(spec)
+        self.carried = False
+        funds, allocations, units, margin, params, mark = self.parse_opening(spec) if spec else ([], [], 0, 0, None, 0)
+        self.units, self.margin_bps, self.mark = units, margin, mark
+        self.params = tuple(params) if params else (self.TEST_PARAMS if spec else None)
+        self.funds = {int(o): dict(available=int(a), unstaking=0, withdrawnAt=None) for o, a in funds}
+        self.allocations = {int(s): int(o) for s, o in allocations}
+        self.amba = {}           # owner -> {received, sent}: the bridged AMBA (WORM_FUND, FUNDS_OUT)
+        self.worms = {}          # worm id (or 'sub-N' when its header is unknown here) -> its entry
+        self.heads = {}          # an applied image head part's request id -> the worm header its payload starts with
+        # ticks: the applied TICKs; placements: the orders they placed (each TICK's reply's rested), inside their events
+        self.counts = dict(parts=0, registered=0, controls=0, ticks=0, placements=0, funded=0, fundsOut=0)
+        self.last_tick = None
+        self.book_from = None    # the first applied TICK: from there the replay's book lacks the worms' orders
+        self.refusals = {}       # control (cls << 8 | code) -> count: this gateway's clients' refused v2 rows
+        self.unmatched = 0
+        self.carry_error = None  # a carried bank this gateway could not read (ChainLink.worm_vm_model)
+        # Gateway admission limits (service_guard.py), this term's: an applied head part's request id -> (object, the
+        # object's length: its session word's low half), what each applied REGISTER and UPDATE_WEIGHTS appended
+        # (`blob_ops`: (what, owner, object length or None, state length or None)), the parts each owner staged.
+        self.head_len = {}
+        self.blob_ops = []
+        self.owner_parts = {}
+
+    @classmethod
+    def from_carried(cls, section, market):
+        """The bank a term opens with when its opening carries one (the manifest's `worm_vm`, hex: the v2 section of
+        pinned/bundle/driver/worm_vm_section.py, which the sink installs in place of TC_TERM_WORM_VM_OPEN's fresh
+        opening): every worm, fund and allocation as the chain carried them, tick effects included. Raises ValueError
+        (worm_vm_section.Refused) for a section no installer takes."""
+        import worm_vm_section as WVS        # pinned/bundle/driver: plain hashlib and struct
+        d = WVS.decode(bytes.fromhex(section), market)
+        m, p = d['parsed'], d['parsed']['params']
+        vm = cls()
+        vm.opened = vm.carried = True
+        vm.units, vm.margin_bps, vm.mark = d['words']['units'], d['words']['margin_bps'], m['mark'] or 0
+        vm.params = (p['min_slot_stake'], p['notional_per_amba'], p['levels_base'], p['levels_step'], p['levels_max'],
+                     p['epoch_ms'], p['fault_limit'])
+        vm.funds = {f['owner']: dict(available=f['available'], unstaking=f['unstaking'], withdrawnAt=None)
+                    for f in m['funds']}
+        vm.allocations = dict(m['allocations'])
+        vm.amba = {a['owner']: dict(received=a['received'], sent=a['sent']) for a in m.get('amba', [])}
+        for w in m['worms']:
+            vm.worms[w['worm_id']] = dict(owner=w['owner'], subAccount=w['sub_account'], registeredAt=None,
+                                          request=None, lastControl=None, wormId=w['worm_id'], stake=w['staked_amba'],
+                                          tier=w['tier'], active=w['active'], notional=w['max_position_notional'],
+                                          drawdown=w['max_drawdown_bps'])
+        return vm
+
+    def fund(self, owner):
+        return self.funds.setdefault(owner, dict(available=0, unstaking=0, withdrawnAt=None))
+
+    def part(self, request, position, request_id):
+        self.counts['parts'] += 1
+        nonce, session = struct.unpack_from('<QQ', request, 80)
+        owner = struct.unpack_from('<I', request, 72)[0]
+        self.owner_parts[owner] = self.owner_parts.get(owner, 0) + 1
+        if nonce == 0:
+            self.head_len[request_id] = (session >> 32, session & 0xffffffff)
+        if nonce == 0 and session >> 32 == self.OBJECT_IMAGE and session & 0xffffffff >= self.HEADER:
+            at = F.HEADER_BYTES + 32         # the payload, after the next part's id
+            self.heads[request_id] = bytes(request[at:at + self.HEADER])
+
+    def register(self, signer, body, position, request_id):
+        """An applied REGISTER (the chain checked the worm's owner, the allocation, the stake and the image): its worm."""
+        self.counts['registered'] += 1
+        head, sub = body[:32], struct.unpack_from('<I', body, 32)[0]
+        header = self.heads.pop(head, None)
+        length = self.head_len.pop(head, (None, None))[1]
+        self.blob_ops.append(('register', signer, length,
+                              struct.unpack_from('<I', header, 132)[0] if header is not None else None))
+        w = dict(owner=signer, subAccount=sub, registeredAt=position, request=request_id.hex(), lastControl=None,
+                 wormId=None, stake=None, tier=None, active=1, notional=None, drawdown=None)
+        if header is None:
+            self.worms[f'sub-{sub}'] = w
+            return
+        worm_id, _, staked, _, _, notional, drawdown, tier, active = self.HEADER_FORMAT.unpack(header)[:9]
+        w.update(wormId=worm_id, stake=staked, tier=tier, active=active, notional=notional, drawdown=drawdown)
+        self.worms[worm_id] = w
+        f = self.fund(signer)
+        f['available'] = max(0, f['available'] - staked)
+
+    def bridged(self, owner, total, position):
+        """An applied WORM_FUND (kind 23): the bridge credited total - received to the owner's available AMBA."""
+        self.counts['funded'] += 1
+        a = self.amba.setdefault(owner, dict(received=0, sent=0))
+        f = self.fund(owner)
+        f['available'] += max(0, total - a['received'])
+        a['received'] = max(a['received'], total)
+
+    def control(self, signer, body, position):
+        """An applied CONTROL (registry.rs control): the chain checked the owner and the op's rules."""
+        self.counts['controls'] += 1
+        op, worm_id = body[0], struct.unpack_from('<Q', body, 8)[0]
+        if op == self.UPDATE_WEIGHTS:      # the weights object its head (body 16..48) names, appended to the arena
+            self.blob_ops.append(('weights', signer, self.head_len.pop(bytes(body[16:48]), (None, None))[1], None))
+        if op == self.ALLOCATE:          # the signer is the sub-account
+            self.allocations[signer] = struct.unpack_from('<I', body, 16)[0]
+            return
+        if op == self.DEALLOCATE:
+            self.allocations.pop(signer, None)
+            return
+        if op == self.FUNDS_OUT:         # the signer is the owner; `after` is its sent from here
+            amount, after = struct.unpack_from('<QQ', body, 16)
+            f = self.fund(signer)
+            f['available'] = max(0, f['available'] - amount)
+            self.amba.setdefault(signer, dict(received=0, sent=0))['sent'] = after
+            self.counts['fundsOut'] += 1
+            return
+        w = self.worms.get(worm_id)
+        if w is None:
+            self.unmatched += 1
+            return
+        w['lastControl'] = position
+        if op == self.RETIRE:
+            del self.worms[worm_id]
+            return
+        if op == self.PAUSE:
+            w['active'] = 0
+        elif op == self.RESUME:
+            w['active'] = 1
+        elif op == self.UPDATE_LIMITS:
+            w['notional'], w['drawdown'] = struct.unpack_from('<QH', body, 16)
+        elif op == self.STAKE_DELTA:
+            magnitude, withdraw = struct.unpack_from('<Q', body, 16)[0], body[24]
+            f = self.fund(w['owner'])
+            if withdraw:
+                w['stake'] -= magnitude
+                f['unstaking'] += magnitude
+                f['withdrawnAt'] = position
+                if not w['stake']:
+                    w['active'] = 0          # all of it: the worm stops at once
+            else:
+                w['stake'] += magnitude
+                f['available'] = max(0, f['available'] - magnitude)
+
+    def leader_row(self, position, kind, code):
+        """An applied TICK at `position` (code: the orders it placed, at position + 1 .. position + code inside its
+        event): the replay's book has no worm orders from here on (the VM decided them; book_from)."""
+        if kind != WORM_TICK:
+            raise ValueError(f'kind {kind} is no leader row (only WORM_TICK since 9 December)')
+        self.counts['ticks'] += 1
+        self.counts['placements'] += code
+        self.last_tick = position
+        if self.book_from is None or position < self.book_from:
+            self.book_from = position
+
+    def refused(self, control):
+        self.refusals[control] = self.refusals.get(control, 0) + 1
+
+    @staticmethod
+    def status(w):
+        """tensor-view worm.rs status: active, paused (stake still held) or stopped (its whole stake withdrawn)."""
+        return 'active' if w['active'] == 1 else 'stopped' if w['stake'] == 0 else 'paused'
+
+    def view(self, position):
+        """GET /v1/markets/:m `wormVm` (service_api.Api.worm_vm): tensor-view's /v1/markets/:m/worms names where the
+        replies give the value; `source` says where it comes from."""
+        text = lambda v: None if v is None else str(v)       # noqa: E731
+        worms = sorted(self.worms.values(), key=lambda w: (w['registeredAt'] or 0, w['wormId'] or 0))
+        bound = {w['subAccount'] for w in worms}
+        return {
+            "vm": True, "source": "replies", "opened": self.opened, "carried": self.carried, "position": position,
+            "activeCount": sum(1 for w in worms if w['active'] == 1),
+            "worms": [{"wormId": text(w['wormId']), "owner": w['owner'], "subAccount": w['subAccount'],
+                       "stake": text(w['stake']), "tier": w['tier'], "status": self.status(w),
+                       "maxPositionNotional": text(w['notional']), "maxDrawdownBps": w['drawdown'],
+                       "registeredAt": w['registeredAt'], "request": w['request'], "lastControl": w['lastControl']}
+                      for w in worms],
+            "funds": [{"owner": o, "available": str(f['available']), "unstaking": str(f['unstaking']),
+                       "withdrawnAt": f['withdrawnAt']} for o, f in sorted(self.funds.items())],
+            "allocations": [{"subAccount": s, "owner": o, "bound": s in bound} for s, o in sorted(self.allocations.items())],
+            "bridgedAmba": [{"owner": o, "received": str(a['received']), "sent": str(a['sent'])}
+                            for o, a in sorted(self.amba.items())],
+            "stakeRules": dict(zip(self.PARAMS, (str(v) for v in self.params))) if self.params else None,
+            "units": self.units, "marginBps": self.margin_bps, "openingMark": self.mark or None,
+            "rows": dict(self.counts, lastTick=self.last_tick, stagedHeads=len(self.heads)),
+            "refused": [{"control": c, "class": c >> 8, "code": c & 0xff,
+                         "name": WORM_VM_REFUSALS.get(c & 0xff) if c >> 8 == 2 else None, "count": n}
+                        for c, n in sorted(self.refusals.items())],
+            "unmatchedControls": self.unmatched,
+            "bookReplayedBefore": self.book_from,
+            "carryError": self.carry_error,
+        }
+
+
 class Market:
     """oracle.Book in chain position order, with times, fills and the resting book for display, and the authority
     (Authority). A term continues the chain's positions from `executed`, with the resting orders (each at its own
@@ -383,6 +663,9 @@ class Market:
         # A paired root's request applied at its last piece's position: position -> the request's signed bytes (the
         # row there, so its proof, is the piece's; Chain.proven_withdraw).
         self.backup_applied = {}
+        # A VM-on market's v2 bank as the replies show it (WormVm): opened by the chain from TC_TERM_WORM_VM_OPEN before
+        # its first commit (ChainLink.worm_vm_model), or empty at the first v2 row (a restart's replay_market).
+        self.worm_vm = None
         self.fills = []            # dicts, oldest first
         self.placed = {}           # order position -> ms
         self.applied = 0
@@ -465,6 +748,24 @@ class Market:
         return dict(kind='transfer-in' if inbound else 'transfer-out', wire_kind=13 if inbound else F.CASH,
                     **dict(zip(('status', 'reason', 'fills', 'filled', 'rested', 'notional'), out)))
 
+    # -- the asset counters the bridge reads (a spot market, service_spot.SpotMarket, has two assets) --
+    spot = False
+
+    def counters(self, account, asset='USDC'):
+        """(received, sent) of the account's `asset` in this market: a futures market holds USDC only."""
+        row = self.book.rows[account]
+        return (row[3], row[2]) if asset == 'USDC' else (0, 0)
+
+    def held(self, account, asset='USDC'):
+        return self.book.rows[account][1] if asset == 'USDC' else 0
+
+    def total(self, asset='USDC'):
+        return self.book.total if asset == 'USDC' else 0
+
+    def withdraw_after(self, request, account):
+        """The account's sent total after a CASH withdraw applied (its USDC)."""
+        return self.book.rows[account][2]
+
     def skip_to(self, position):
         """Open clients: positions up to `position` hold other clients' requests, which this gateway never sees
         (docs/transactions.md); the replay goes on without them."""
@@ -478,6 +779,10 @@ class Market:
 
     @classmethod
     def of(cls, manifest, mark=None):
+        if manifest.get('spot'):
+            # The AMBA/USDC spot market (service_spot.py; docs/markets.md): its own book.
+            from service_spot import SpotMarket
+            return SpotMarket.of(manifest, mark)
         # A manifest from before the carried state (no 'executed') lists resting orders the gateway placed again
         # (its ledger holds them): none rests at its opening.
         carried = 'executed' in manifest
@@ -489,12 +794,22 @@ class Market:
                    genesis_slh(manifest), manifest.get('deprecated') or 0, oracle_of(manifest), manifest.get('terms'),
                    manifest.get('marketTransfer'), manifest.get('market'))
 
-    def apply(self, position, request, ms, backup=False):
+    def vm(self):
+        if self.worm_vm is None:
+            self.worm_vm = WormVm()
+        return self.worm_vm
+
+    def apply(self, position, request, ms, backup=False, leaf_id=None):
         """One applied request at its chain position. Returns the outcome dict. A paired root's request opens its
         backup context (an AWAITING_BACKUP control at its position, docs/keys-and-identity.md); its pieces take
-        positions; the last piece applies the request (`backup`) at the last piece's position."""
+        positions; the last piece applies the request (`backup`) at the last piece's position (`leaf_id`: the piece's
+        request id, which the row's leaf binds). A leader row's stand-in (service_wire.leader_row_record) takes its
+        position (leader_row)."""
         if position != self.position + 1:
             raise RuntimeError(f'chain position {position} after {self.position}: a committed request is missing')
+        leader = parse_leader_row_record(request)
+        if leader is not None:
+            return self.leader_row(position, leader[1], leader[3])
         kind, _, account, _, nonce, session = struct.unpack_from('<IIIIQQ', request, 64)
         self.position = position
         self.applied += 1
@@ -525,9 +840,20 @@ class Market:
             self.position -= 1
             self.applied -= 1
             self.backup_applied[position] = c['signed']
-            out = self.apply(position, c['signed'] + b'\2\0\0\0', ms, backup=True)
+            piece = F.request_id(request[:F.HEADER_BYTES + struct.unpack_from('<I', request, 96)[0]])
+            out = self.apply(position, c['signed'] + b'\2\0\0\0', ms, backup=True, leaf_id=piece)
             self.authority.backup_done(account)
             return out
+        if kind in WORM_VM_CLIENT_KINDS:
+            return self.worm_vm_row(position, request, backup, leaf_id)
+        if kind == WORM_FUND and request[:32] == BV.AUTH_DOMAIN:
+            # Bridged AMBA into an owner's worm-stake funds (kind 23, worm/worm_vm_fund.cuh): the chain checked the
+            # quorum; one position, no book change.
+            total = struct.unpack_from('<Q', request, F.HEADER_BYTES)[0]
+            book.pos += 1
+            book.fills = []
+            self.vm().bridged(account, total, position)
+            return dict(kind='vm-fund', control=0, wire_kind=kind)
         if kind in ROOT_KINDS and not backup and self.authority.slh(account) is not None:
             book.pos += 1
             book.fills = []
@@ -635,6 +961,50 @@ class Market:
         status, reason, fills, filled, rested, notional = out
         return dict(kind='limit' if op == F.OP_LIMIT else 'cancel', status=status, reason=reason, fills=fills,
                     filled=filled, rested=rested, notional=notional)
+
+    def worm_vm_row(self, position, request, backup, leaf_id):
+        """An applied v2 row of an account (auth.cuh apply_with, worm_vm_auth.cuh): no book change; a REGISTER or a root
+        CONTROL uses its root nonce (a paired root's first opens its backup context: AWAITING_BACKUP, its v2 rules run
+        at the last piece), a hot PAUSE its session's nonce, a part none. A refused one never reaches the replay (no
+        position, no nonce). The bank's side: WormVm."""
+        kind, _, account, _, nonce, session = struct.unpack_from('<IIIIQQ', request, 64)
+        body_len = struct.unpack_from('<I', request, 96)[0]
+        body = request[F.HEADER_BYTES:F.HEADER_BYTES + body_len]
+        root = kind == WORM_REGISTER or (kind == WORM_CONTROL and body[1] == 1)
+        book = self.book
+        book.pos += 1
+        book.fills = []
+        if root and not backup and self.authority.slh(account) is not None:
+            self.authority.backup_open(account, nonce, request, position)
+            return dict(kind='backup', control=AWAITING_BACKUP, wire_kind=kind)
+        if leaf_id is None:
+            leaf_id = F.request_id(request[:F.HEADER_BYTES + body_len])
+        vm = self.vm()
+        if kind == WORM_UPLOAD_PART:
+            vm.part(request, position, leaf_id)
+            return dict(kind='vm-part', control=0, wire_kind=kind)
+        if root:
+            self.authority.consume(account)
+        else:
+            v = self.authority.find(account, session)
+            if v is not None:
+                self.authority.use(v, nonce)
+        if kind == WORM_REGISTER:
+            vm.register(account, body, position, leaf_id)
+            return dict(kind='vm-register', control=0, wire_kind=kind)
+        vm.control(account, body, position)
+        return dict(kind='vm-control', control=0, wire_kind=kind)
+
+    def leader_row(self, position, kind, code):
+        """The leader's WORM_TICK row at `position` P (its reply came to this gateway, the operator), whose tick placed
+        `code` orders (its reply's rested): the event takes positions P .. P + code (9 December: the placed orders rest
+        inside it, the j-th at P + j). Its effects on the book (the batch's fills and cancellations, the placed orders)
+        are the VM's, which this replay does not run (WormVm.book_from)."""
+        self.vm().leader_row(position, kind, code)
+        self.position = position + code
+        self.book.pos += 1 + code
+        self.book.fills = []
+        return dict(kind='vm-tick', control=0, code=code, wire_kind=kind)
 
     def resting(self):
         out = []
@@ -769,6 +1139,16 @@ def reanchor_recipients(last, end, chain=None):
     return dict(sorted(pins.items(), key=lambda kv: int(kv[0])))
 
 
+def transfer_moved(transfer):
+    """What a market's transfer section (an opening's or end's `marketTransfer`: service_state.decode_transfer's dict)
+    says moved between markets, or None when nothing did: every lane's sequences, totals and tip zero and no par row
+    (the shared-USDC spec, sections 4 and 6). A re-anchored chain may leave the section only then (resume_point)."""
+    lanes = [lane['marketId'] for lane in transfer.get('lanes') or ()
+             if any(int(lane[k]) for k in ('outSeq', 'inSeq', 'outTo', 'inFrom')) or int(lane['outTip'], 16)]
+    par = len(transfer.get('par') or ())
+    return f'lanes to or from markets {lanes} moved, {par} par rows' if lanes or par else None
+
+
 def oracle_of(state):
     """A TC_ORACLE_CASH market's two totals (docs/oracle.md) from an opening, a manifest, an end record
     or a parsed export (top-level oracle_in / oracle_out, or a parsed export's `oracle` dict), or None without them."""
@@ -829,6 +1209,14 @@ class Term:
         self.dropped = set()
         self.error = None
         self.granting = {}         # account -> Event while its grant is on the way
+        # Worm VM v2 (WormVm): outcome mismatches of rows after the first applied TICK or SLOT (the replay's book has no
+        # worm orders from there: counted here, not as the chain's), v2 rows released on their certificate without a
+        # row proof (only with row_proofs.WORM_VM_PROVEN off: the sink sends TC/api-proof/v3 since 9 December), leader
+        # rows the replay had passed.
+        self.vm_mismatches = 0
+        self.vm_first_mismatch = None
+        self.vm_unproven = 0
+        self.vm_passed = 0
 
 
 class StateMismatch(Exception):
@@ -880,12 +1268,10 @@ class Hub:
         self.changed = threading.Condition(self.lock)
         self.version = 0
         self.events = []
-        path = root / 'accounts.json'
-        self.accounts = json.loads(path.read_text()) if path.exists() else {}     # owner -> account
+        self.accounts = B.load_state(root / 'accounts.json', {})     # owner -> account
         # Accounts opened on a chain (KEY, OPEN): account -> the Falcon root public key its OPEN installed. Its owner
         # in `accounts` is root:<sha256 of that key>, so the bridge routes take it and the wallet finds it again.
-        path = root / 'opened.json'
-        self.opened = {int(a): bytes.fromhex(v) for a, v in json.loads(path.read_text()).items()} if path.exists() else {}
+        self.opened = {int(a): bytes.fromhex(v) for a, v in B.load_state(root / 'opened.json', {}).items()}
         self.stop = threading.Event()
         self.chains = []
         self.bridge = None
@@ -923,9 +1309,7 @@ class Hub:
             return self.accounts[owner]
 
     def save(self, name, value):
-        draft = self.root / f'{name}.tmp'
-        draft.write_text(json.dumps(value))
-        draft.replace(self.root / f'{name}.json')
+        B.save_json(self.root / f'{name}.json', value)
 
     def bind(self, account, public):
         """An OPEN committed: `account` belongs to the root key `public` (owner root:<sha256(public)>). The first OPEN
@@ -949,8 +1333,14 @@ class Hub:
                 self.save('accounts', self.accounts)
 
     def chain(self, key):
+        """The market chain `key` names: its key (l1-3), symbol (RAMX-27Q1), market id, or label ("RAMX Q1 27"; "RAMX
+        L1"). A product alone (RAMX) names only the market whose symbol it is, never another quarter's."""
         key = str(key or '').upper()
         for c in self.chains:
-            if key in (c.key.upper(), c.symbol, f'{c.symbol} L1', str(c.market_id)):
+            labels = {f'{c.symbol} L1'}
+            if getattr(c, 'oracle', None) is not None:
+                import oracle_gateway as OG  # noqa: PLC0415
+                labels.add(OG.quarter_label(getattr(c, 'product', c.symbol), c.oracle.d['expiry']).upper())
+            if key in (c.key.upper(), c.symbol, str(c.market_id)) or key in labels:
                 return c
         return None

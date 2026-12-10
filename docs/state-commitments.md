@@ -19,6 +19,9 @@ The production code is the source of truth. The host-side reference implementati
 | State root `auth-state/w2` (with the worm table digest) | Implemented, production |
 | Incremental ("kept") trees for the market and the authority | Implemented, production |
 | Per-range receipt root, result certificates, row proofs | Implemented, production |
+| Worm VM v2: the subroot fold `auth-worm/v2`, v2 event leaves, row proofs `TC/api-proof/v3` | Production in the VM-on profiles (`TC_WORM_VM=1`) |
+| Transfer-section hash `xfer/state/v1` in the market header | Shared-USDC builds (`TC_MARKET_TRANSFER=1`, the `-transfer` profiles) |
+| Spot market root `market-state/s2` over `accounts-leaf/s1` | The AMBA/USDC spot market's build (`TC_SPOT=1`) |
 | Host replay of a full state to its state root | Implemented (`checkpoint_export.py: state_roots`) |
 | Inclusion proofs for a single account row or price level | Supported by the format; no API serves them |
 | Format 2's running transcript root and `event-leaf/v2` | Present in the source; not in production's state root |
@@ -61,6 +64,8 @@ the settlement record, the worm table and bookkeeping. Committed fields:
 | Backup contexts | open SLH-DSA backup contexts | Authority wrapper |
 | Deprecated schemes | a bit set | Authority wrapper |
 | Worm table | house-maker slots and the oracle mark | Its running digest |
+| Worm VM v2 bank (VM-on builds) | stake rules, funds, allocations, registered worms and their states, bridged AMBA, the v2 mark, the last tick | The subroot of the active worms in the authority, and the manifest head in every v2 event leaf ([worm.md](worm.md)) |
+| Transfer section (shared-USDC builds) | the market's lanes to its peer markets ([markets.md](markets.md#usdc-between-markets)) | Its hash in the market header |
 
 Not committed: slot numbers, free lists, links and best-price caches of the book, the per-account resting-order sums
 (`tc.cuh: CoAgg`, rebuilt from the book), the receipt ring of recent results, the kept trees, scratch, and each
@@ -119,6 +124,7 @@ market_root = H(D("amoeba/tensor/market-state/c2")
                 || market u32 || executed u64 || total_collateral u64
                 || [credit builds: credit_owner u32 || credit_limit u64 || short_d u64 || short_r u64]
                 || [oracle-cash builds: oracle_in u64 || oracle_out u64]
+                || [shared-USDC builds: H(D("amoeba/xfer/state/v1") || transfer section)]
                 || TICKS u32 || ORDERS u32 || ACCOUNTS u32 || GROUP u32 || live u32
                 || tree(accounts leaves) || tree(bid level leaves) || tree(ask level leaves))
 ```
@@ -140,13 +146,45 @@ closed_root = H(D("amoeba/tensor/market-closed/b1") || market_root (Open form) |
 final_root  = H(D("amoeba/tensor/market-settled/c1") || market u32 || executed u64 || events
                 || TICKS u32 || ORDERS u32 || ACCOUNTS u32 || GROUP u32
                 || n u64 || source u8 || value u64 || k u64 || s u64 || total_collateral u64
-                || [credit fields] || [oracle fields]
+                || [credit fields] || [oracle fields] || [transfer-section hash]
                 || tree(settled leaves))
 settled_leaf(g) = H(D("amoeba/tensor/settled-leaf/c1") || g u32 || the 16 rows' 512 bytes, as account leaves)
 ```
 
 `first` is one past the position of the node the state was based on (`State.settle.base`), and `count` runs to
 `executed`. A Final market has an empty book, so its root carries no level trees and no `live` count.
+
+The transfer-section hash (`transfer.cuh: hash`) covers the market's whole shared-USDC section as its bytes lie.
+
+### The spot market
+
+The AMBA/USDC spot market ([markets.md](markets.md#the-ambausdc-spot-market)) has two-asset rows of 48 bytes and its
+own header (`commitment/market.cuh: accounts_leaf, spot_header, market_root`). Its levels are the chunked levels
+above.
+
+```text
+spot_leaf(g) = H(D("amoeba/tensor/accounts-leaf/s1") || g u32
+                 || for a in [16g, 16g+16): base i64 || quote i64 || base_received u64 || base_sent u64
+                                            || quote_received u64 || quote_sent u64)
+market_root  = H(D("amoeba/tensor/market-state/s2")
+                 || market u32 || executed u64 || total_base u64 || total_quote u64
+                 || grid_lo u64 || grid_step u64 || grid_lot u64
+                 || roll_lots[0] u64 || roll_lots[1] u64 || roll_ticks[0] u64 || roll_ticks[1] u64
+                 || TICKS u32 || ORDERS u32 || ACCOUNTS u32 || GROUP u32 || live u32
+                 || tree(spot leaves) || tree(bid level leaves) || tree(ask level leaves))
+```
+
+`roll_lots` and `roll_ticks` are the term's roll input, each a u128 as its low and high words. The spot build has
+neither the worm guard nor the VM, so its state root is the `auth-state/b2` form (below). A spot market never
+settles. Its other layouts are its own:
+
+- the next opening's digest starts with `D("amoeba/dev-service/opening/s1")` and binds the rolled grid, each root's
+  six row words and the orders the rolled grid places (`core_b_spot.cuh: opening_market`);
+- its state export's market words start with the mark `SPOTMKT1` (`core_b_spot.cuh: export_market`);
+- its background checkpoint layout carries, after the mark `SPOTCKP1`, where both totals, the grid and the roll input
+  lie, so a host hashes the root from the snapshot alone (`core_b_spot.cuh: checkpoint_layout`);
+- its compressed market image sets feature bit 8192, so a spot image never loads into a futures build, nor the
+  reverse (`market_compress.cuh: FEATURES`).
 
 ## The authority
 
@@ -174,6 +212,15 @@ authority = H(D("amoeba/tensor/auth-opened/v1") || authority || opened_root)   i
 authority = H(D("amoeba/tensor/auth-backup/v1") || authority || backup_root)   if a backup context is open
 authority = H(D("amoeba/tensor/auth-deprec/v1") || authority || deprecated u32) if a scheme is deprecated
 ```
+
+In VM-on builds (`TC_WORM_VM=1`) a fourth wrapper applies last, while at least one Worm VM v2 worm is active:
+
+```text
+authority = H(D("amoeba/tensor/auth-worm/v2") || authority || subroot)          if a worm is active
+```
+
+The subroot is a tree over the active worms' headers and persistent states ([worm.md](worm.md), section 6.6). With
+no worm active, the authority is what it would be without the VM (`auth/commitment.cuh`).
 
 The opened root starts at 32 zero bytes in each term. Each applied `OPEN` steps it as
 `H(D("amoeba/tensor/opened/v1") || root || account u32 || H(Falcon key))`. `OPEN_PAIR` and `ROOT_CHANGE` step it with
@@ -253,6 +300,16 @@ hashed in the order they occur. Other event kinds use the same leaf form:
 - **Cash and import events** have no fill records. Where they report an amount in `fills` and `filled` (a credit
   shortfall or a withdraw recovery, [markets.md](markets.md#credit)), the leaf binds the head as it is
   (`settle/chain.cuh: finish_credit_event`).
+- **Worm VM v2 rows** (kinds 19 to 23, VM-on builds) are control events (status 2, `filled` = kind, `rested` = the
+  row's code) whose leaf binds the bank's manifest head after the row in place of the plain request id. A
+  `WORM_TICK` applied at position P that placed n orders also gives each position P + j (1 <= j <= n) a leaf, with
+  the tick's arrival and ring slot (`worm_vm_auth.cuh: worm_vm_leaf_at`; `coreb/leaf.cuh`):
+
+```text
+v2_request_id = H(D("amoeba/tensor/worm-vm-leaf/v2") || request_id || manifest head after the row)
+placement(P,j)= H(D("amoeba/tensor/event-leaf/b1") || H(D("amoeba/tensor/worm-vm-place/v2") || P u64 || j u32)
+                  || outcome_head(P + j, status 2, reason 0, fills 0, filled 22, rested j, notional 0))
+```
 
 `arrival` and `ring_slot` are the arrival number and receive slot the leader assigned. They are bound so a receipt
 also records the ordering audit's inputs.
@@ -338,15 +395,24 @@ with its known sibling if there is one. Otherwise it takes the next proof node a
 last node with no sibling, in which case it goes up unchanged (`row_proofs.py: multiproof_root`). Each datagram
 stands alone. A row too large for a batch (about 29 fills or more) goes in the v1 form.
 
+**Worm VM v2 rows, `TC/api-proof/v3`.** A v2 row's leaf binds the manifest head, which neither the reply row nor a
+v2 batch carries. The leader proves a client's v2 rows in their own batches, tagged `TC/api-proof/v3`: the v2 batch
+with 48 bytes after each entry's `receipt_leaf`, `manifest head (32) | number u64 | time u64`. Number and time are a
+`WORM_TICK`'s nonce and leader-stamped time, from which its client rebuilds the tick row
+(`row_proofs.py: leader_row_request`); they are 0 for any other row. A tick's placements are the leaves that follow
+the tick's in the tree (`core_b_row_proofs.cuh`).
+
 **Check** (`row_proofs.py: verify_row`):
 
 1. The row is 68 bytes, its admission is `APPLIED`, and its first 32 bytes equal `H(request)`.
-2. The row's kind is the request's kind. For a control row, `filled == kind` and `rested == control`.
+2. The row's kind is the request's kind. For a control row, `filled == kind` and `rested == control`. An applied v2
+   row has status 2, control 0 and `filled == kind`; its code is in `rested`. (On the spot market kind 23 is an
+   amount row, not a v2 row.)
 3. Rebuild `outcome_head` from the row's position, status, reason, fills, filled, rested and notional. For a trade,
    the head's `fills` must equal the number of fill records.
-4. `event_leaf` from `request_id(request)`, the fills and the head. Then `receipt_leaf` with the proof's arrival and
-   ring slot.
-5. For v2, the leaf must equal the entry's `receipt_leaf`, and the datagram's leaves and nodes must rebuild the
+4. `event_leaf` from `request_id(request)`, the fills and the head; for a v2 row, from `v2_request_id` with the
+   entry's manifest head. Then `receipt_leaf` with the proof's arrival and ring slot.
+5. For v2 and v3, the leaf must equal the entry's `receipt_leaf`, and the datagram's leaves and nodes must rebuild the
    certified `receipt_root`. For v1, the audit path from index `leaf` in a tree of `leaves` must give that root.
 
 ## Reference implementations

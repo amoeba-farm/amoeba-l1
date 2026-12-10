@@ -1,5 +1,6 @@
 #pragma once
 #include "auth.cuh"
+#include "../protocol/core_b_checked_book.cuh"
 #if TC_BOOK_ROOT_GRID
 #include "book_check.cuh"
 #endif
@@ -378,6 +379,7 @@ tc_settle_replayed:
   // instead of one thread inside market_root; bound to exactly this state for the root just below.
   if constexpr(BookRootGrid<Group>::value) {
     if(work.replay.admission==auth::APPLIED) {
+      if (!group.rank()) consensus::coreb::invalidate_checked_book();
       book::check(&work.replay.candidate.market,&tc_root_book_work,&merkle::tc_book_checked_ok,group);
       if(!group.rank())merkle::tc_book_checked=&work.replay.candidate.market;
       group.sync();

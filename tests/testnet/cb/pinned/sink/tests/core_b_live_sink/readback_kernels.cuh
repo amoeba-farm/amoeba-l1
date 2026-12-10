@@ -43,6 +43,12 @@ extern "C" __global__ void tc_live_sink_exec_diag(uint64_t* out) {
 // Independent final readback of the whole funded book and uncached state root.
 template<typename S> TC_FN void book_readback(const S& state,uint64_t* out,uint8_t* root) {
   const auto& m=state.market;
+#if TC_SPOT
+  // The spot market's export words (spot_state.py words; core_b_spot.cuh export_market): live at [2] and ok at [3]
+  // as the futures', 13 + 6 x ACCOUNTS + 4 x live words.
+  const uint64_t n=spot_term::export_market(m,out);
+  out[3]=n && out[3] && auth::commitment(state,actor_genesis(validator),root);
+#else
   out[0]=m.executed; out[1]=m.total_collateral; out[2]=m.live; out[3]=0;
   for (uint32_t a=0;a<ACCOUNTS;++a) {
     auto* row=out+4+4*a; const auto& account=m.accounts[a];
@@ -56,6 +62,7 @@ template<typename S> TC_FN void book_readback(const S& state,uint64_t* out,uint8
       row[0]=side*1024+tick; row[1]=order.position; row[2]=order.account; row[3]=order.remaining;
     }
   out[3]=count==m.live && auth::commitment(state,actor_genesis(validator),root);
+#endif
 }
 extern "C" __global__ void tc_live_sink_book(uint64_t* out,uint8_t* root) {
   if (blockIdx.x || threadIdx.x) return;

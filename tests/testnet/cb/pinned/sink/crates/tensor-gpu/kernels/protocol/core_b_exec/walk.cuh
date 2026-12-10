@@ -27,7 +27,7 @@ __device__ __noinline__ void exec_facts(const auth::State<R,S,H>& parent, const 
   for (uint32_t i = first; i < n; i += g.size()) {
     if (grouped) dense::active[i] = 0;
     auto& f = facts[i];
-    parallel::prepare_fact(parent, genesis, ev, i, f, directory, grants, frozen_falcon);
+    parallel::prepare_fact(parent, genesis, ev, i, f, directory, grants, frozen_falcon, true, &scratch[i].parsed);
     if (f.profile == 2) {
       const unsigned active = __activemask();
       if (threadIdx.x % 32 == unsigned(__ffs(active) - 1)) atomicAdd(&queue.session_count, uint32_t(__popc(active)));
@@ -39,7 +39,7 @@ __device__ __noinline__ void exec_facts(const auth::State<R,S,H>& parent, const 
         if (threadIdx.x % 32 == unsigned(__ffs(roots) - 1)) atomicAdd(&queue.root_count, uint32_t(__popc(roots)));
       }
 #endif
-      exec_queue_falcon(f, scratch[i], i, queue);
+      exec_queue_falcon(f, scratch[i], i, queue, true);
     }
   }
   g.sync();
@@ -82,6 +82,11 @@ __device__ __noinline__ void exec_facts(const auth::State<R,S,H>& parent, const 
   }
 }
 
+#if TC_WORM_VM
+// The walk's record pass marks a tick's placement positions in its map with their TICK row's index and this bit, for
+// the side-by-side pass that makes their receipt leaves (exec_walk).
+constexpr uint32_t WORM_VM_PLACED = 0x80000000u;
+#endif
 // One event's result final in the state (auth::record's format B body), without the state's running `history`
 // (the last applied event's leaf, set once after): so every applied event is recorded side by side.
 template<uint32_t R, uint32_t S, uint32_t H>
@@ -94,12 +99,21 @@ TC_FN bool record_one(auth::State<R,S,H>& s, auth::Result& result) {
     if (result.trade.position != result.position) return false;
   } else
 #endif
+#if TC_WORM_VM
+  // A v2 event's leaf was formed where it ran (auth::record / worm_vm_auth.cuh), binding the manifest head after it.
+  if (auth::worm_vm_kind(result.kind) || result.kind == auth::WORM_FUND) {
+    if (result.trade.position != result.position) return false;
+  } else
+#endif
 #if TC_COLLATERAL
   // The ordered walk computes CASH leaves with the actual cash outcome, like trades.
   if (result.kind == auth::TRADE || result.kind == auth::CASH ||
       result.kind == 7u /* settle::IMPORT_KIND */ || result.kind == 8u /* PLACEMENT_KIND */ ||
 #if TC_MARKET_TRANSFER
       result.kind == 13u ||
+#endif
+#if TC_SPOT
+      result.kind == 23u /* a spot market's observed AMBA, as kind 12 */ ||
 #endif
       result.kind == 12u /* bridge_chain::DEPOSIT_KIND */) {
 #elif TC_SETTLEMENT
@@ -168,6 +182,13 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
                                                   bool frozen_falcon = false) {
   auto& x = tc_cb_exec; auto& D = live_committed(a); auto& c = live_candidate(a, w); auto& sr = w->srun; const auto& genesis = actor_genesis(a);
   const uint32_t rank = g.rank(), G = g.size();
+#if TC_ADMIT_REPLAY
+  bool kept_untouched = true;
+#else
+  bool kept_untouched = false;
+#endif
+  const uint32_t* active_accounts = nullptr;
+  uint32_t active_count = 0;
 #if TC_CB_INERT_KEPT
   bool whole_market_inert = false;
 #endif
@@ -191,6 +212,8 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
         previous.publication == live_state_bank_publications &&
         previous.source == live_state_bank && previous.destination == live_bank_next(live_state_bank) &&
         equal(previous.node, x.execution_parent, 32) && !exec_speculative(x);
+    // The leased copy includes kept: it was made after set_version and
+    // before publishing this exact parent bank (run_exec_job).
     if (!rank && previous.ready) ++copy_ahead_stats[prepared ? 1 : 3];
     if (!prepared)
 #endif
@@ -209,6 +232,9 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
     sr.begin = sr.end = sr.imports = sr.stop = 0; sr.executed = 0; sr.adm = auth::APPLIED; w->trade_count = 0;
     s->falcon_queue.clear();
     s->authority.sealed = 0;
+#if TC_AUTH_MERKLE_AUTHORITY
+    s->authority.dirty_exact = 0;
+#endif
 #if TC_CB_ROLLING_FRAME_PREHASH
     s->rolling_frames_ready = 0;
 #endif
@@ -238,6 +264,12 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
   if (!rank) parallel::wadmit::work_reset(w->admit);
 #endif
   g.sync(); CBX_T(S_FACTS);
+#if TC_CB_PARALLEL_KEPT_SLOTS && TC_CB_EXEC_OPENING_MAP && !TC_MAKER_SLOTS
+  bool parent_book_checked = false;
+#if TC_CB_CHECKED_BOOK_CACHE
+  bool reused_root_book = false;
+#endif
+#endif
   for (;;) {
     if (!rank) { w->trade_count = 0; sr.end = n; }
     g.sync();
@@ -245,39 +277,41 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
     g.sync();
     const uint32_t from = *reinterpret_cast<volatile uint32_t*>(&sr.begin), to = *reinterpret_cast<volatile uint32_t*>(&sr.end);
 #if defined(TC_ADMIT_REPLAY) && TC_ADMIT_REPLAY
+    const parallel::wadmit::WalkOutputs outputs{w->results, w->admissions, &sr.stop};
 #if TC_CB_DEFER_GRANT_PROOF
     if constexpr (DeferredGrant) {
       if (from || to != n || !facts_ready || !s->grant_index.deferred_count) return auth::CAPACITY_UNAVAILABLE;
-      parallel::wadmit::window<false>(&c, &genesis, ev, from, to, w->outs, w, w->facts, w->scratch, g,
+      parallel::wadmit::window<false>(&c, &genesis, ev, from, to, outputs, w, w->facts, w->scratch, g,
                                      lease.parent ? &lease : nullptr, prepared_slots, &s->grant_index);
       if (w->admit.deferred_failed) return auth::CAPACITY_UNAVAILABLE;
     } else
 #endif
     {
-      parallel::wadmit::window<false>(&c, &genesis, ev, from, to, w->outs, w, w->facts, w->scratch, g,
+      parallel::wadmit::window<false>(&c, &genesis, ev, from, to, outputs, w, w->facts, w->scratch, g,
 #if TC_CB_TEST_STATE_BANK
                                      lease.parent ? &lease : nullptr,
 #else
                                      nullptr,
 #endif
-                                     prepared_slots);
+                                     prepared_slots, true);  // both ordinary fact producers cache Falcon parses
     }
 #if TC_CB_TEST_STATE_BANK && TC_ADMIT_REPLAY
     if (lease.failed) return auth::CORRUPT_STATE;
 #endif
-    for (uint32_t j = from + rank; j < to; j += G) {
-      const auto ad = w->outs[j].admission;
-      w->results[j] = w->outs[j].result; w->admissions[j] = ad;
-      if (ad == auth::CORRUPT_STATE || ad == auth::CAPACITY_UNAVAILABLE) atomicOr(&sr.stop, 1u);  // the validator stops
-    }
+    kept_untouched &= !w->admit.scalar_admission;
+#if TC_AUTH_MERKLE_AUTHORITY
+    if (!from && to == n && w->admit.admit_exact &&
+        !exec_short_seal<decltype(s->authority)>(prepared_slots, c.session_count, G) &&
+        c.auth_kept.roots.built == 1 && c.auth_kept.sessions.built == 1 &&
+        D.auth_kept.roots.built == 1 && D.auth_kept.sessions.built == 1)
+      mark_authority_chains(c, w->admit, s->authority, g);
+#endif
 #else
     if (!rank) for (uint32_t j = from; j < to; ++j) {
       parallel::FactVerification fact{w->facts[j]}; parallel::DeferredExecution<W> execution{*w, j};
       w->admissions[j] = auth::apply_with(c, genesis, ev[j].bytes, ev[j].length, w->results[j], w->scratch[0], fact, execution);
     }
-#endif
     g.sync();
-#if !(defined(TC_ADMIT_REPLAY) && TC_ADMIT_REPLAY)
     for (uint32_t j = from + rank; j < to; j += G)
       if (w->admissions[j] == auth::CORRUPT_STATE || w->admissions[j] == auth::CAPACITY_UNAVAILABLE) atomicOr(&sr.stop, 1u);
 #endif
@@ -291,9 +325,10 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
 #endif
     }
     g.sync();
-    if (!rank && sr.stop) sr.adm = auth::CORRUPT_STATE;
     CBX_T(S_ADMIT);
-    if (*reinterpret_cast<volatile uint32_t*>(&sr.stop)) return sr.adm;
+    // All lanes must return the same code before run_exec_job can use it
+    // as a barrier predicate. sr.stop is final at the preceding join.
+    if (*reinterpret_cast<volatile uint32_t*>(&sr.stop)) return auth::CORRUPT_STATE;
     const uint32_t trades = *reinterpret_cast<volatile uint32_t*>(&w->trade_count);
     if (trades) {
 #if TC_CB_EXEC_OPENING_MAP
@@ -323,8 +358,26 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
       if (!inert && trades >= engine::INDEX_MIN &&
           ((TC_COLLATERAL && TC_ENGINE_RESIDENT == 0 && !TC_MAKER_SLOTS) || c.market.live >= ORDERS / 4)) {
         auto& book = s->opening_book;
-        parallel::book::check(&c.market, &book, &s->opening_book_ok, g);
-        if (s->opening_book_ok) {
+#if TC_CB_PARALLEL_KEPT_SLOTS && !TC_MAKER_SLOTS
+        // Deferred admission leaves the first opening book intact but advances
+        // executed. A check against the earlier position proves both maps.
+        parent_book_checked = false;
+#if TC_CB_CHECKED_BOOK_CACHE
+        if (checked_book_cache.opening(from, c.market.executed, live_state_bank_mode, exec_speculative(x),
+                                       &a, D.market, live_state_bank, live_state_bank_publications)) {
+          reused_root_book = parent_book_checked = true;
+          list_end = parallel::tc_root_book_work.jump[parallel::book::ROUNDS & 1];
+          owner = parallel::tc_root_book_work.owner;
+        } else
+#endif
+        if (!from && c.market.executed >= D.market.executed) {
+          parallel::book::check(&D.market, &book, &s->opening_book_ok, g);
+          parent_book_checked = s->opening_book_ok;
+        }
+        if (!parent_book_checked)
+#endif
+          parallel::book::check(&c.market, &book, &s->opening_book_ok, g);
+        if (!list_end && s->opening_book_ok) {
           list_end = book.jump[parallel::book::ROUNDS & 1];
           owner = book.owner;
         }
@@ -334,6 +387,14 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
 #else
       constexpr bool inert = false;
       const bool ok = parallel::walk_window<ExecTypes<A>::H>(c.market, w->trades, w->requests, w->positions, trades, w->walk, g);
+#endif
+#if TC_ENGINE && TC_CO_SERIAL_MARGIN_BOUND && TC_MARKET_ACCOUNTS > 1024
+      const auto& engine = w->walk.engine;
+      if (kept_untouched && !inert && to == n && engine.active_accounts_complete &&
+          engine.active_count <= ExecTypes<A>::H + ORDERS) {
+        active_accounts = engine.active_accounts;
+        active_count = engine.active_count;
+      }
 #endif
 #if TC_CB_ROW_PROOFS
       if (ok) row_fills::capture(w, trades, inert, g);
@@ -350,8 +411,23 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
     if (*reinterpret_cast<volatile uint32_t*>(&sr.stop)) return sr.adm;
     const uint32_t at = *reinterpret_cast<volatile uint32_t*>(&sr.end);
     if (at >= n) break;
+    kept_untouched = false;
 #if TC_CB_TEST_STATE_BANK && TC_ADMIT_REPLAY
     if (!parallel::wadmit::materialize<ExecTypes<A>::H>(&lease,c.receipts,g,true)) return auth::CORRUPT_STATE;
+#endif
+#if TC_WORM_VM
+    // A v2 tick's event takes 1 + n positions (worm/worm_vm_auth.cuh: its n placed orders rest inside it, 9 December),
+    // n at most coreb placement_bound of the market's units. A node holds at most H positions (its receipts and
+    // leaves), so a TICK row whose worst case would not fit beside the node's later rows (one position each at most)
+    // is refused as a misplaced import is below: MALFORMED, no position, nothing changed, and the walk goes on. The
+    // leader closes a range with a TICK only with that room (core_b_external_api_receive.cuh worm_vm_place_group), so
+    // only a broken or hostile order meets this. Otherwise its VM phase runs on the whole grid before rank 0 applies its
+    // row (worm/worm_vm_auth.cuh worm_vm_grid_tick).
+    const bool vm_tick = auth::worm_vm_row_kind(ev[at].bytes, ev[at].length) == auth::WORM_TICK;
+    const bool vm_tick_fits = !vm_tick ||
+        c.market.executed - x.parent_executed + (n - at) +
+                tc_worm::coreb::placement_bound(c.worm_vm_units, tc_worm::coreb::WORMS) <= uint64_t(ExecTypes<A>::H);
+    if (vm_tick && vm_tick_fits) auth::worm_vm_grid_tick(c, genesis, ev[at].bytes, ev[at].length, g);
 #endif
     if (!rank) {
       if (at + 1 < n && settle::is_import(ev[at].bytes, ev[at].length)) {
@@ -365,6 +441,16 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
         w->results[at] = {};
         w->admissions[at] = auth::MALFORMED;
         sr.begin = at + 1;
+#if TC_WORM_VM
+      } else if (!vm_tick_fits) {
+        // A TICK row without room for its worst case in this node (above): refused, as a misplaced import.
+#if TC_SETTLEMENT && TC_FORMAT_B
+        auth::settle_rebase(c);  // what apply_with does first, for any request
+#endif
+        w->results[at] = {};
+        w->admissions[at] = auth::MALFORMED;
+        sr.begin = at + 1;
+#endif
       } else {
         parallel::FactVerification fact{w->facts[at]}; auth::ScalarExecution execution; execution.kept = &c.kept;
         w->admissions[at] = auth::apply_with(c, genesis, ev[at].bytes, ev[at].length, w->results[at], w->scratch[0], fact, execution);
@@ -385,6 +471,15 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
 #endif
       }
     }
+#if TC_WORM_VM
+    // An applied tick's manifest head on the whole grid, between rank 0's commit and the tick's leaf and record
+    // (worm/worm_vm_auth.cuh WormVmHead, worm_vm_grid_head; nothing to do unless rank 0 left it armed).
+    if (vm_tick && vm_tick_fits) {
+      g.sync();
+      const auth::Admission head = auth::worm_vm_grid_head(c, genesis, w->results[at], g);
+      if (!rank && head == auth::CORRUPT_STATE) { w->admissions[at] = auth::CORRUPT_STATE; sr.adm = auth::CORRUPT_STATE; sr.stop = 1; }
+    }
+#endif
     g.sync(); CBX_T(S_BARRIER);
     if (*reinterpret_cast<volatile uint32_t*>(&sr.stop)) return sr.adm;
   }
@@ -405,7 +500,12 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
     if (whole_market_inert && r.kind != auth::TRADE && r.kind != auth::GRANT)
       atomicOr(&s->other_applied_kind, 1u);
 #endif
+#if TC_WORM_VM
+    // A tick's event has positions past its row's (its placements): the node's positions are bounded by H (its leaves).
+    if (!record_one(c, r) || r.position < first || r.position - first >= ExecTypes<A>::H) { atomicOr(&sr.stop, 1u); continue; }
+#else
     if (!record_one(c, r) || r.position < first || r.position - first >= n) { atomicOr(&sr.stop, 1u); continue; }
+#endif
     const uint32_t t = uint32_t(r.position - first);
     uint64_t number; uint32_t slot;
 #if TC_CB_CHAIN_SPEC_EXEC
@@ -415,8 +515,39 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
       arrival_get(x.identity, x.in.events.start + i, number, slot);
     merkle::b::receipt_leaf(r.history, number, slot, s->leaves[t]);
     s->map[t] = i;
+#if TC_WORM_VM
+    // An applied tick's placements (its code, rested, n): positions P + 1 .. P + n, whose receipts and leaves its record
+    // kept (auth::record worm_vm_placed). Each receipt leaf takes the TICK row's arrival, made below by the whole grid:
+    // here only their row, marked (WORM_VM_PLACED).
+    if (r.kind == auth::WORM_TICK) {
+      if (uint64_t(t) + r.trade.rested >= ExecTypes<A>::H || i >= WORM_VM_PLACED) { atomicOr(&sr.stop, 1u); continue; }
+      for (uint32_t j = 1; j <= r.trade.rested; ++j) s->map[t + j] = i | WORM_VM_PLACED;
+    }
+#endif
   }
   g.sync();
+#if TC_WORM_VM
+  // The placements' receipt leaves, side by side: every position of the node marked above (each in the node's first
+  // executed - parent positions, all of which the pass above wrote), with its TICK row's arrival.
+  {
+    const uint64_t span = c.market.executed - x.parent_executed;
+    for (uint32_t t = rank; t < span && t < ExecTypes<A>::H; t += G) {
+      if (!(s->map[t] & WORM_VM_PLACED)) continue;
+      const uint32_t i = s->map[t] & ~WORM_VM_PLACED;
+      const auto* kept = auth::receipt_at(c, first + t);
+      if (i >= n || !kept || kept->result.kind != auth::WORM_TICK) { atomicOr(&sr.stop, 1u); continue; }
+      s->map[t] = i;
+      uint64_t number; uint32_t slot;
+#if TC_CB_CHAIN_SPEC_EXEC
+      if (x.speculative) { number = s->speculative_arrival[i]; slot = s->speculative_slot[i]; }
+      else
+#endif
+        arrival_get(x.identity, x.in.events.start + i, number, slot);
+      merkle::b::receipt_leaf(kept->result.history, number, slot, s->leaves[t]);
+    }
+  }
+  g.sync();
+#endif
   if (!rank) {
 #if TC_CB_MIXED_SPARSE_NONCE
     const bool failed = atomicAdd(&sr.stop, 0u);
@@ -442,7 +573,8 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
     }
   }
 #endif
-  g.sync(); CBX_T(S_RECORD);
+  if (x.out.refused_first < n) g.sync();
+  CBX_T(S_RECORD);
 #if TC_CB_MIXED_SPARSE_NONCE
   if (sr.stop) return auth::CORRUPT_STATE;
 #endif
@@ -467,19 +599,29 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
 #else
     if (!same_leaves && D.market.live >= ORDERS / 4) {
 #endif
-      // Rebuild against the committed parent even if settlement or a control
-      // split the market walk. The subsequent state-root check still validates
-      // the child independently.
-      auto& book = s->opening_book;
-      parallel::book::check(&D.market, &book, &s->opening_book_ok, g);
-      if (s->opening_book_ok) {
-        ends = book.jump[parallel::book::ROUNDS & 1];
-        owners = book.owner;
+      // Only the pre-match map of the first segment describes the parent.
+      // Later segments can overwrite opening_book. The root workspace still
+      // describes D until exec_state_root starts after this walk has returned.
+      auto* book = &s->opening_book;
+#if TC_CB_CHECKED_BOOK_CACHE
+      if (reused_root_book) {
+        book = &parallel::tc_root_book_work;
+        parent_book_checked = true;
+      }
+#endif
+      if (!parent_book_checked) {
+        parallel::book::check(&D.market, book, &s->opening_book_ok, g);
+        parent_book_checked = s->opening_book_ok;
+      }
+      if (parent_book_checked) {
+        ends = book->jump[parallel::book::ROUNDS & 1];
+        owners = book->owner;
         if (!rank) ++kept_slot_comparisons;
       }
     }
 #endif
-    merkle::kept_derive(D.market, D.kept, c.market, c.kept, g, same_leaves, ends, owners);
+    merkle::kept_derive(D.market, D.kept, c.market, c.kept, g, same_leaves, ends, owners,
+                        kept_untouched, active_accounts, active_count);
   }
   g.sync(); CBX_T(S_KEPT);
   return *reinterpret_cast<volatile auth::Admission*>(&sr.adm);

@@ -260,6 +260,10 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
     bool lookup_ring=true, uint32_t virtual_slot=S,
     typename VirtualGrantSigner<PendingGrants>::Key virtual_signer=nullptr, int virtual_falcon=-1) {
   a->key[i] = NO_CHAIN; a->ring[i] = 0; a->flags[i] = 0; a->assume[i] = 0; a->match[i] = 0; a->code[i] = PASS;
+  auto refuse = [&](auth::Admission reason) {
+    a->code[i] = a->adm[i] = reason;
+    atomicOr(&a->static_refused, 1u);
+  };
 #if TC_MARKET_TRANSFER
   if (auth::transfer_barrier(rq->bytes,rq->length)) { a->key[i]=BARRIER; return; }
 #endif
@@ -272,9 +276,28 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
   if (tc::bridge_chain::is_deposit(rq->bytes, rq->length)) {
     const auto refused = auth::deposit_refusal(*s, *genesis, rq->bytes, rq->length, *scratch);
     if (refused == auth::APPLIED || refused == auth::CORRUPT_STATE) a->key[i] = BARRIER;
+    else refuse(refused);
+    return;
+  }
+#if TC_SPOT
+  // Kind 23 on a spot market (bridge_chain.cuh deposit_refusal takes it): as kind 12.
+  if (tc::bridge_chain::is_fund(rq->bytes, rq->length)) {
+    const auto refused = auth::deposit_refusal(*s, *genesis, rq->bytes, rq->length, *scratch);
+    if (refused == auth::APPLIED || refused == auth::CORRUPT_STATE) a->key[i] = BARRIER;
+    else refuse(refused);
+    return;
+  }
+#endif
+#if TC_WORM_VM
+  // Kind 23 WORM_FUND (worm/worm_vm_fund.cuh), as kind 12: one its admission refuses is a static refusal, else a barrier
+  // (its bank rules run in the scalar walk).
+  if (tc::bridge_chain::is_fund(rq->bytes, rq->length)) {
+    const auto refused = auth::fund_refusal(*s, *genesis, rq->bytes, rq->length, *scratch);
+    if (refused == auth::APPLIED || refused == auth::CORRUPT_STATE) a->key[i] = BARRIER;
     else a->code[i] = a->adm[i] = refused;
     return;
   }
+#endif
 #endif
 #if TC_WORM_GUARD
   if (worm::is_worm(rq->bytes, rq->length)) { a->key[i] = BARRIER; return; }
@@ -302,10 +325,10 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
     p.session = auth::read64(rq->bytes + 88);
   } else
 #endif
-  if (!auth::parse(rq->bytes, rq->length, p)) { a->code[i] = a->adm[i] = auth::MALFORMED; return; }
-  if (!auth::equal(rq->bytes + 32, auth::signing_chain(genesis->id), 32)) { a->code[i] = a->adm[i] = auth::WRONG_GENESIS; return; }
-  if (p.market != s->market.market) { a->code[i] = a->adm[i] = auth::WRONG_MARKET; return; }
-  if (p.account >= R) { a->code[i] = a->adm[i] = auth::UNKNOWN_ACCOUNT; return; }
+  if (!auth::parse(rq->bytes, rq->length, p)) { refuse(auth::MALFORMED); return; }
+  if (!auth::equal(rq->bytes + 32, auth::signing_chain(genesis->id), 32)) { refuse(auth::WRONG_GENESIS); return; }
+  if (p.market != s->market.market) { refuse(auth::WRONG_MARKET); return; }
+  if (p.account >= R) { refuse(auth::UNKNOWN_ACCOUNT); return; }
 #if TC_MAKER_SLOTS
   const bool root = !auth::session_kind(p.kind);
 #else
@@ -324,16 +347,16 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
   bool inactive = false;
   if (root) {
     // apply_with's order: a keyless slot (one that opens on the chain) takes nothing root-signed but its OPEN.
-    if (!auth::root_keyed(*s, p.account)) { a->code[i] = a->adm[i] = auth::UNKNOWN_ACCOUNT; return; }
+    if (!auth::root_keyed(*s, p.account)) { refuse(auth::UNKNOWN_ACCOUNT); return; }
     const uint8_t* key = auth::root_key(*s, *genesis, p.account);  // apply_with's: CORRUPT_STATE when not the state's
-    if (!key) { a->code[i] = a->adm[i] = auth::CORRUPT_STATE; return; }
+    if (!key) { refuse(auth::CORRUPT_STATE); return; }
     // A paired root (an SLH-DSA half): its request opens a backup context in apply_with, in order (a barrier). So
     // does a request with an R commitment (auth_wire.cuh): apply_with refuses one of a Falcon-only root (MALFORMED).
     // So does every root-signed request while the market has a deprecated scheme (auth.cuh scheme_deprecated).
     if (auth::root_slh(*s, *genesis, p.account) || auth::r_committed(rq->bytes) || s->deprecated) {
       a->key[i] = BARRIER; return;
     }
-    if (!fact_verify(*fact, true, key, rq, p, *scratch)) { a->code[i] = a->adm[i] = auth::BAD_SIGNATURE; return; }
+    if (!fact_verify(*fact, true, key, rq, p, *scratch)) { refuse(auth::BAD_SIGNATURE); return; }
   } else {
     // A grant can reuse this slot between the opening fact and this window.
     // Rebind the hint to the current session before using its key or nonce.
@@ -343,7 +366,7 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
     else if (hint < S && hint < s->session_count &&
         s->sessions[hint].account == p.account && s->sessions[hint].id == p.session) session = hint;
     else session = fact_session(*s, p, &a->sessions);
-    if (session == S) { a->code[i] = a->adm[i] = auth::UNKNOWN_SESSION; return; }
+    if (session == S) { refuse(auth::UNKNOWN_SESSION); return; }
     // A session of a deprecated scheme (auth.cuh scheme_deprecated: SCHEME_REFUSED before its signature): a barrier.
     if (!appended && auth::scheme_deprecated(*s, auth::session_falcon(s->sessions[session]) ? auth::SCHEME_FALCON
                                                                                                   : auth::SCHEME_ED25519)) {
@@ -382,7 +405,7 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
       }
     }
     if (!valid) {
-      a->code[i] = a->adm[i] = auth::BAD_SIGNATURE; return;
+      refuse(auth::BAD_SIGNATURE); return;
     }
   }
 #if TC_CREDIT

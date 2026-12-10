@@ -1,6 +1,30 @@
 // Part of auth.cuh, included only from there (inside namespace tc::auth).
 // The ordered admission itself (apply_with), apply, and the pool's questions (spent, ready).
 
+// The caps on the sessions a grant installs (NO_FREE_SLOT past them, as with every slot held): an account's live
+// sessions (active, any scheme) and live Falcon sessions, and the term's Falcon session keys (PoolCounts.falcon,
+// FALCON_INSTALL_CAP). So no account holds more than its share of the session table, and no Falcon grant needs a key
+// pool entry the pool may not have.
+#ifndef TC_SESSION_ACCOUNT_CAP
+#define TC_SESSION_ACCOUNT_CAP 64
+#endif
+#ifndef TC_FALCON_ACCOUNT_CAP
+#define TC_FALCON_ACCOUNT_CAP 16
+#endif
+constexpr uint32_t SESSION_ACCOUNT_CAP = TC_SESSION_ACCOUNT_CAP, FALCON_ACCOUNT_CAP = TC_FALCON_ACCOUNT_CAP;
+static_assert(FALCON_ACCOUNT_CAP && FALCON_ACCOUNT_CAP <= SESSION_ACCOUNT_CAP, "the Falcon sessions are some of them");
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN bool session_caps_reached(const State<R,S,H>& s, uint32_t account, bool falcon) {
+  if (falcon && s.pools.falcon >= FALCON_INSTALL_CAP) return true;
+  uint32_t live = 0, falcons = 0;
+  for (uint32_t i = 0; i < s.session_count; ++i) {
+    const Session& v = s.sessions[i];
+    if (v.account != account || !v.active) continue;
+    ++live;
+    if (session_falcon(v)) ++falcons;
+  }
+  return live >= SESSION_ACCOUNT_CAP || (falcon && falcons >= FALCON_ACCOUNT_CAP);
+}
 // Verification facts and deferred private replay may specialize these two
 // operations. All ordered admission, retry and nonce rules stay in this body.
 template<uint32_t R, uint32_t S, uint32_t H,typename Verification,typename Execution>
@@ -22,6 +46,14 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
   if (transfer_request(bytes,length)) return apply_transfer_credit(s,genesis,bytes,length,result,scratch);
 #endif
   if (bridge_chain::is_deposit(bytes, length)) return apply_bridge_deposit(s, genesis, bytes, length, result, scratch);
+#if TC_WORM_VM
+  // Kind 23 WORM_FUND, kind 12's form: bridged AMBA into an owner's worm-stake funds (worm/worm_vm_fund.cuh).
+  if (bridge_chain::is_fund(bytes, length)) return apply_worm_vm_fund(s, genesis, bytes, length, result, scratch);
+#endif
+#if TC_SPOT
+  // Kind 23 on a spot market: the validators' observed AMBA into the base (bridge_chain.cuh apply_bridge_deposit).
+  if (bridge_chain::is_fund(bytes, length)) return apply_bridge_deposit(s, genesis, bytes, length, result, scratch);
+#endif
 #endif
 #if TC_WORM_GUARD
   if (worm::is_worm(bytes, length)) return apply_worm(s, genesis, bytes, length, result, scratch, verification);
@@ -35,6 +67,16 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
   if (p.market != s.market.market) return WRONG_MARKET;
   if (p.account >= R) return UNKNOWN_ACCOUNT;
   if (!consistent(s)) return CORRUPT_STATE;
+#if TC_WORM_VM
+  // A worm's sub-account is the VM's alone: nothing its slot signs or sends acts (docs/worm.md, section 6).
+  // (A leader row's account field is always 0 and names no signer: not checked.)
+  if (!worm_vm_row(p.kind) && tc_worm::coreb::is_bound(s.worm_vm, p.account)) {
+    result.control = 2u << 8 | 8u; return WORM_REFUSED;
+  }
+  // (A tick places its orders inside its own event: there is no open group for a later row to end. 9 December.)
+  if (p.kind == WORM_UPLOAD_PART) return apply_worm_vm_part(s, genesis, bytes, p, result);
+  if (p.kind == WORM_TICK) return apply_worm_vm_tick(s, genesis, bytes, p, result);
+#endif
   if (p.kind == KEY || p.kind == OPEN || p.kind == OPEN_PAIR) return apply_key(s, genesis, bytes, p, result, scratch);
   // SLH_PART: a piece of a paired root's backup signature (apply_slh_part). A piece that is not the last ends here; the
   // last one's root request is applied by the rest of this body in its place (`backup`: its Falcon signature was
@@ -50,6 +92,9 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
   }
 #if TC_MAKER_SLOTS
   const bool root = !session_kind(p.kind);
+#elif TC_WORM_VM
+  // A WORM_CONTROL signed with the owner's hot session (authority byte 0: PAUSE) is a session request.
+  const bool root = p.kind != TRADE && !(p.kind == WORM_CONTROL && p.body[1] == 0);
 #else
   const bool root = p.kind != TRADE;
 #endif
@@ -200,6 +245,11 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
     for (uint32_t i = 0; i < S; ++i)
       if (!s.sessions[i].active && (slot == S || s.sessions[i].granted_at < s.sessions[slot].granted_at)) slot = i;
   }
+  // The same rejection, NO_FREE_SLOT, for a grant that would install a session past a cap (session_caps_reached): the
+  // account's live sessions, its live Falcon sessions, or for a Falcon session the term's Falcon keys.
+  if (grant && slot != S && !(p.nonce < s.roots[p.account].revoked) &&
+      session_caps_reached(s, p.account, mark == SCHEME_FALCON))
+    slot = S;
 #if TC_MAKER_SLOTS
   // With slots on, stream positions end at 2^63 - 1 (bit 63 marks slot quote ids).
   if (s.market.executed >= slots::POSITION_LAST) return POSITION_EXHAUSTED;
@@ -208,6 +258,8 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 #endif
   // A paired root (an SLH-DSA half: docs/keys-and-identity.md): every rule above passed, so the request
   // opens its backup context instead of applying (backup_open); it applies when its last SLH_PART verifies.
+  // The term's cap on ROOT_CHANGEs (PoolCounts.changed), as OPEN's (apply_key).
+  if (p.kind == ROOT_CHANGE && s.pools.changed >= CHANGED_INSTALL_CAP) return KEY_POOL_FULL;
   if (root && !backup && root_slh(s, genesis, p.account)) return backup_open(s, genesis, bytes, p, id, result);
   // A ROOT_CHANGE that applies writes its pair into this validator's changed_keys here, before the first change (way:
   // the one the slot's cursor does not name), at the position it takes.
@@ -228,6 +280,7 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
     }
     if (!changed_key_write(p.account, change_way, p.body, &s.pending[change_parts].part[0][0], p.body + 32,
                            s.market.executed + 1, genesis.id, changes)) return CORRUPT_STATE;
+    ++s.pools.changed;
   }
   // A Falcon grant that installs (not GRANT_BEFORE_REVOKE, not NO_FREE_SLOT) writes its key into this validator's
   // table here, after the last refusal and before the first change: only a grant that applies writes one, and a
@@ -236,8 +289,10 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
   uint32_t way = 0;
   if (mark == SCHEME_FALCON && slot < s.session_count && session_falcon(s.sessions[slot]))
     way = session_way(s.sessions[slot]) ^ 1u;
-  if (mark == SCHEME_FALCON && !(p.nonce < s.roots[p.account].revoked) && slot != S &&
-      !falcon_key_write(slot, way, granted, &s.pending[parts].part[0][0])) return CORRUPT_STATE;
+  if (mark == SCHEME_FALCON && !(p.nonce < s.roots[p.account].revoked) && slot != S) {
+    if (!falcon_key_write(slot, way, granted, &s.pending[parts].part[0][0])) return CORRUPT_STATE;
+    ++s.pools.falcon;
+  }
   result.kind = p.kind;
 #if TC_MAKER_SLOTS
 #if TC_COLLATERAL
@@ -295,7 +350,17 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 #else
     execution.apply(&s.market, &p.trade, &result.trade);
 #endif
+#if TC_WORM_VM
+  } else if (p.kind == WORM_REGISTER || p.kind == WORM_CONTROL) {
+    // Every v2 rule before the first change (refused: no position, the nonce unused); applied: the effects, then the
+    // position, the nonce and the receipt below, its leaf binding the manifest head (record).
+    const Admission v2 = apply_worm_vm_signed(s, p, result);
+    if (v2 != APPLIED) return v2;
+    ++s.market.executed;
   } else {
+#else
+  } else {
+#endif
     ++s.market.executed;
     if (grant && p.nonce < s.roots[p.account].revoked) result.control = GRANT_BEFORE_REVOKE;
     else if (grant && slot == S) result.control = NO_FREE_SLOT;
@@ -377,7 +442,11 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 #endif
   }
 #endif
+#if TC_SPOT
+  saved.session = root ? root_receipt_word(p.kind, p.trade.op, p.trade.side) : p.session; saved.nonce = p.nonce;
+#else
   saved.session = root ? root_receipt_word(p.kind, p.trade.op) : p.session; saved.nonce = p.nonce;
+#endif
   for (unsigned i = 0; i < 32; ++i) saved.request[i] = id[i];
   if (s.receipt_count < H) ++s.receipt_count;
   // Every check that could refuse this event ran before the first change above.
@@ -407,6 +476,15 @@ template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN bool spent(const State<R,S,H>& s, const Parsed& p) {
   if (p.account >= R) return true;
   if (p.kind == KEY) return false;  // no nonce: a part can always be sent
+#if TC_WORM_VM
+  if (unsigned_kind(p.kind)) return false;   // v2 parts and leader rows have no nonce either
+  if (p.kind == WORM_CONTROL && p.body[1] == 0) {   // a hot control: its session's window, as a trade's
+    for (uint32_t i = 0; i < s.session_count && i < S; ++i)
+      if (s.sessions[i].account == p.account && s.sessions[i].id == p.session)
+        return !s.sessions[i].active || window_state(s.sessions[i].nonce, p.nonce) != NONCE_FREE;
+    return false;
+  }
+#endif
 #if TC_MAKER_SLOTS
   if (!session_kind(p.kind)) return p.nonce < s.roots[p.account].next;
 #else
@@ -422,6 +500,15 @@ template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN bool ready(const State<R,S,H>& s, const Parsed& p) {
   if (p.account >= R || s.session_count > S) return false;
   if (p.kind == KEY) return true;
+#if TC_WORM_VM
+  if (unsigned_kind(p.kind)) return true;
+  if (p.kind == WORM_CONTROL && p.body[1] == 0) {
+    for (uint32_t i = 0; i < s.session_count; ++i)
+      if (s.sessions[i].account == p.account && s.sessions[i].id == p.session)
+        return s.sessions[i].active && window_state(s.sessions[i].nonce, p.nonce) == NONCE_FREE;
+    return false;
+  }
+#endif
 #if TC_MAKER_SLOTS
   if (!session_kind(p.kind)) {
 #else

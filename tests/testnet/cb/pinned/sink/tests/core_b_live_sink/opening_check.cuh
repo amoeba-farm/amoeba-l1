@@ -66,10 +66,20 @@ extern "C" __global__ void tc_live_sink_end_fields(const uint8_t* leaves,uint64_
                                                    uint32_t add,uint8_t* out) {
   write_end_fields(leaves,pairs,next,add,out);
 }
-#if TC_CAN_ACTIVATE_TRANSFER
+#if TC_CAN_ACTIVATE_TRANSFER && !TC_MARKET_TRANSFER
 extern "C" __global__ void tc_live_sink_activate_transfer(const uint8_t* leaves,uint64_t* pairs,const uint8_t* next,
     uint32_t add,uint8_t* out,const uint8_t* group,uint64_t size,const uint8_t* proofs,uint64_t bytes) {
   activation::Input input{group,size,proofs,bytes};
+  write_end_fields(leaves,pairs,next,add,out,&input);
+}
+#endif
+#if TC_CAN_ACTIVATE_TRANSFER && TC_MARKET_TRANSFER
+// The term-end fields of an activated chain whose successor opening takes the approved registry G' (`group`, `size`
+// bytes): tc_live_sink_end_fields with activation::upgrade's section (ok 0 when G' is no valid upgrade of this
+// chain's registry; docs/markets.md).
+extern "C" __global__ void tc_live_sink_upgrade_transfer(const uint8_t* leaves,uint64_t* pairs,const uint8_t* next,
+    uint32_t add,uint8_t* out,const uint8_t* group,uint64_t size) {
+  activation::Input input{group,size,nullptr,0};
   write_end_fields(leaves,pairs,next,add,out,&input);
 }
 #endif

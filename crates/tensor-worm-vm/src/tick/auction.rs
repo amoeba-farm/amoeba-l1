@@ -1,6 +1,7 @@
 use super::*;
 
 /// Returns whether this intent passed validation, including canonical NONE.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn stage(
     book: &mut Vec<Order>,
     market: &MarketSnapshot,
@@ -9,6 +10,7 @@ pub(super) fn stage(
     initial_margin_bps: u16,
     idx: u32,
     i: &OrderIntent,
+    embedding: &dyn Embedding,
 ) -> bool {
     let (Ok(action), Ok(side)) = (Action::try_from(i.action), Side::try_from(i.side)) else {
         return false;
@@ -111,6 +113,9 @@ pub(super) fn stage(
         size: i.size,
         priority: Priority::Fresh(tie_key(&market.block_hash, h.worm_id, idx), h.worm_id, idx),
     };
+    if !embedding.admit(book, replace, &fresh) {
+        return false;
+    }
     if let Some(index) = replace {
         book[index] = fresh;
     } else {
@@ -124,6 +129,7 @@ pub(super) struct Batch {
     pub book: Vec<Order>,
     pub positions: BTreeMap<Account, i64>,
     pub fills: Vec<Fill>,
+    pub fresh: Vec<(Account, u64)>,
     volume: u128,
 }
 fn offer(o: &Order, pos: i64) -> i64 {
@@ -249,6 +255,7 @@ pub(super) fn clear(
         book,
         positions,
         fills: Vec::new(),
+        fresh: Vec::new(),
         volume: 0,
     };
     let (price, mut batch) = match opening.winning_trial(mark) {
@@ -279,6 +286,12 @@ pub(super) fn clear(
         };
     }
     batch.book.sort_unstable_by_key(|o| o.priority);
+    batch.fresh = batch
+        .book
+        .iter()
+        .filter(|o| matches!(o.priority, Priority::Fresh(..)))
+        .map(|o| (o.account, o.id))
+        .collect();
     for (i, o) in batch.book.iter_mut().enumerate() {
         o.priority = Priority::Opening(i as u64);
     }

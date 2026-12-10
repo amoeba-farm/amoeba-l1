@@ -18,7 +18,8 @@
 //!    it cannot forge, alter or replay one (a submission's id holds its position: applied once, ever).
 //!
 //! What a user may ask is [`allowed`]: the calls any account may make (claims, challenges, heads, delegation,
-//! rewards, the stakers' votes) and the staking list's own (stake, unstake, point, settle, collect). The operator's,
+//! rewards, the stakers' votes) and the staking list's own (stake, unstake, point, settle, collect, and AMBA back to
+//! the credit pool: `ToPool`). The operator's,
 //! the council's and the validators' events are not: their signers are not user accounts, and the model's own checks
 //! refuse a user who names them anyway.
 use std::collections::BTreeMap;
@@ -29,7 +30,8 @@ use sha2::{Digest, Sha256};
 use crate::oracle::Call;
 use crate::order::{Digest32, Submission};
 use crate::pipe::{
-    request, trade_body, trade_fields, Header, BID, HEADER_BYTES, KIND_CASH, KIND_TRADE, OP_CANCEL,
+    request, trade_body, trade_fields, Header, BID, HEADER_BYTES, KIND_CASH, KIND_IMPORT,
+    KIND_TRADE, OP_CANCEL,
 };
 use crate::stake::Event;
 use crate::Id;
@@ -43,6 +45,9 @@ pub const CALL_PRICE: u32 = 8;
 pub const CALL_PIECES: usize = 4;
 /// A user submission's stamp: this bit and the position of its call note's last piece.
 pub const USER_STAMP: u64 = 1 << 62;
+/// With [`USER_STAMP`]: AMBA from the credit pool, stamped with its `oracle_in` line's pool log position
+/// ([`pool_submission`]), not a chain position.
+pub const POOL_STAMP: u64 = 1 << 61;
 /// The largest request bytes the gateway keeps (a Seal's bytes are the only long field).
 pub const MAX_REQUEST_BYTES: usize = 4096;
 pub const VERSION: u8 = 1;
@@ -50,6 +55,11 @@ const DOMAIN: &[u8] = b"amoeba/tensor/oracle-user-request/v1";
 /// `tc.cuh` (TC_ORACLE_CASH): a cash request moving the account's collateral into the oracle
 /// (tensor/release/docs/oracle.md section 8). The amount is its body's reserved[0].
 pub const OP_ORACLE_IN: u8 = 11;
+/// `settle/chain.cuh` (TC_CREDIT and TC_ORACLE_CASH): the house's revenue, an import (kind 7) of the settle ring's op
+/// namespace that no ring row backs: the card checks its amount against its own state
+/// (docs/oracle.md). Body: account = the credit owner, target n = oracle_in after it,
+/// reserved[0] = the amount, which must be exactly the credit owner's revenue once the market is Final.
+pub const OP_HOUSE_REVENUE: u8 = 9;
 
 /// The id of market-chain account `account` in that chain's lists.
 pub fn account_id(account: u32) -> Id {
@@ -108,8 +118,11 @@ pub fn allowed(body: &Body) -> bool {
     match body {
         Body::Oracle(c) => !matches!(
             c,
-            // A CashIn is backed by the account's own OP_ORACLE_IN on the chain, never by a call note.
+            // A CashIn is backed by the account's own OP_ORACLE_IN on the chain, never by a call note (nor is a
+            // FromPool: the pool's applied oracle_in line backs it).
             Call::CashIn { .. }
+                // A HouseRevenue is backed by the chain's own OP_HOUSE_REVENUE import, never by a call note.
+                | Call::HouseRevenue { .. }
                 | Call::SetCouncil { .. }
                 | Call::InitBoard { .. }
                 | Call::SetBoardParams { .. }
@@ -127,7 +140,19 @@ pub fn allowed(body: &Body) -> bool {
                 | Event::Point { .. }
                 | Event::Settle { .. }
                 | Event::Collect { .. }
+                | Event::ToPool { .. }
         ),
+    }
+}
+
+/// The leader's submission for AMBA from the credit pool: the pool applied `account`'s move of `amount` into this
+/// chain's staking list at pool log position `pool_position` (`credit::Event::OracleIn`, read by
+/// `credit::PoolFeed`); its staking-list AMBA grows by that much.
+pub fn pool_submission(pool_position: u64, account: u32, amount: u64) -> Submission {
+    Submission::Stake {
+        stamp: USER_STAMP | POOL_STAMP | pool_position,
+        signer: account_id(account),
+        event: Event::FromPool { amount },
     }
 }
 
@@ -166,6 +191,36 @@ pub fn deposit_of(h: &Header) -> Option<(u32, u64)> {
     }
     let amount = u64::from_le_bytes(h.body[40..48].try_into().unwrap());
     (amount > 0).then_some((h.account, amount))
+}
+
+/// The house's revenue moved into the oracle: (the credit owner's account, amount) when `h` is an `OP_HOUSE_REVENUE`
+/// import of its own market (the feed carries only those the chain applied).
+pub fn revenue_of(h: &Header) -> Option<(u32, u64)> {
+    if h.kind != KIND_IMPORT || h.body.len() != 64 || h.body[1] != OP_HOUSE_REVENUE {
+        return None;
+    }
+    let b = &h.body;
+    if u32::from_le_bytes(b[4..8].try_into().unwrap()) != h.market {
+        return None;
+    }
+    let account = u32::from_le_bytes(b[8..12].try_into().unwrap());
+    let amount = u64::from_le_bytes(b[40..48].try_into().unwrap());
+    (amount > 0).then_some((account, amount))
+}
+
+/// The leader's submission for the house's revenue: the chain moved `amount` of the credit owner `account`'s cash into
+/// the oracle by the import at `position`; it funds `product`'s board (the market chain's own).
+pub fn revenue_submission(
+    position: u64,
+    account: u32,
+    product: [u8; 32],
+    amount: u64,
+) -> Submission {
+    Submission::Oracle {
+        stamp: USER_STAMP | position,
+        signers: vec![account_id(account)],
+        call: Call::HouseRevenue { product, amount },
+    }
 }
 
 /// The four call note pieces for `digest` from `account`'s session `session`, at session nonces
@@ -236,6 +291,18 @@ pub struct CallNotes {
     pub dropped: u64,
     /// Every deposit applied on the chain: its position -> (account, amount) (`OP_ORACLE_IN`).
     pub deposits: BTreeMap<u64, (u32, u64)>,
+    /// Every move of AMBA from the credit pool into this chain's staking list that the pool applied: its pool log
+    /// position -> (account, amount) (`credit::PoolFeed`).
+    pub pool_ins: BTreeMap<u64, (u32, u64)>,
+    /// The market's board is locked (`board::BoardDef::locked`: the house's bootstrap quarter): a user's call backs
+    /// nothing but moving its own money back out (a CashOut, a ToPool; a deposit's CashIn and a pool's FromPool still
+    /// land), so nothing a user sent in is ever stuck.
+    pub locked: bool,
+    /// Every house revenue import applied on the chain: its position -> (the credit owner's account, amount)
+    /// (`OP_HOUSE_REVENUE`).
+    pub revenue: BTreeMap<u64, (u32, u64)>,
+    /// The product of the chain's market (its log's genesis): the only board a HouseRevenue may fund. None: none may.
+    pub product: Option<[u8; 32]>,
 }
 
 impl CallNotes {
@@ -286,6 +353,40 @@ impl CallNotes {
                         held == *amount && signers.as_slice() == [account_id(account)]
                     });
         }
+        // AMBA from the credit pool: that account's applied oracle_in line of that amount at that pool position. Never
+        // otherwise (a FromPool would mint AMBA).
+        if let Submission::Stake {
+            stamp,
+            signer,
+            event: Event::FromPool { amount },
+        } = s
+        {
+            let pooled = USER_STAMP | POOL_STAMP;
+            return stamp & pooled == pooled
+                && self
+                    .pool_ins
+                    .get(&(stamp & !pooled))
+                    .is_some_and(|&(account, held)| {
+                        held == *amount && *signer == account_id(account)
+                    });
+        }
+        // The house's revenue: that import of that amount at that position, signed by its account, for this market's board.
+        if let Submission::Oracle {
+            stamp,
+            signers,
+            call: Call::HouseRevenue { product, amount },
+        } = s
+        {
+            let position = stamp & !USER_STAMP;
+            return stamp & USER_STAMP != 0
+                // A locked board (the house's bootstrap) is not funded by the house's own revenue: its delegators are
+                // the house's bootstrap sources. The revenue stays the house's oracle cash (no board: the zero
+                // product), for the next quarter's open board.
+                && Some(*product) == (if self.locked { Some([0; 32]) } else { self.product })
+                && self.revenue.get(&position).is_some_and(|&(account, held)| {
+                    held == *amount && signers.as_slice() == [account_id(account)]
+                });
+        }
         let (stamp, signers, body) = match s {
             Submission::Oracle {
                 stamp,
@@ -305,6 +406,14 @@ impl CallNotes {
             return false;
         };
         if signers != [account_id(*account)] || !allowed(&body) {
+            return false;
+        }
+        if self.locked
+            && !matches!(
+                body,
+                Body::Oracle(Call::CashOut { .. }) | Body::Stake(Event::ToPool { .. })
+            )
+        {
             return false;
         }
         let request = UserRequest {
@@ -386,6 +495,10 @@ mod tests {
             call: Call::Poke,
         };
         assert!(!notes.backs(&forged, &r.chain, 1));
+        // A locked board's market backs no user call but a CashOut.
+        let mut locked = notes.clone();
+        locked.locked = true;
+        assert!(!locked.backs(&s, &r.chain, 1));
         let own = Submission::Oracle {
             stamp: 5,
             signers: vec![crate::feed::account("keeper")],
@@ -488,6 +601,78 @@ mod cash_tests {
         assert!(allowed(&Body::Oracle(Call::CashOut { amount: 1 })));
     }
 
+    fn revenue_import(market: u32, account: u32, n: u64, amount: u64) -> Vec<u8> {
+        let mut body = [0u8; 64];
+        body[1] = OP_HOUSE_REVENUE;
+        body[4..8].copy_from_slice(&market.to_le_bytes());
+        body[8..12].copy_from_slice(&account.to_le_bytes());
+        body[32..40].copy_from_slice(&n.to_le_bytes());
+        body[40..48].copy_from_slice(&amount.to_le_bytes());
+        request(&[7; 32], KIND_IMPORT, market, 0, 0, 0, &body, &[])
+    }
+
+    #[test]
+    fn a_revenue_import_backs_exactly_its_house_revenue() {
+        let h = crate::pipe::parse(&revenue_import(1, 63, 900, 900)).unwrap();
+        assert_eq!(revenue_of(&h), Some((63, 900)));
+        // Another market in the body, nothing, or a deposit's form: not one.
+        assert_eq!(
+            revenue_of(
+                &crate::pipe::parse(&revenue_import(2, 63, 900, 900))
+                    .map(|mut h| {
+                        h.market = 1;
+                        h
+                    })
+                    .unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            revenue_of(&crate::pipe::parse(&revenue_import(1, 63, 0, 0)).unwrap()),
+            None
+        );
+        assert_eq!(
+            revenue_of(&crate::pipe::parse(&cash_in_request(5, 300)).unwrap()),
+            None
+        );
+        let product = [4; 32];
+        let mut notes = CallNotes::default();
+        notes.revenue.insert(40, (63, 900));
+        let s = revenue_submission(40, 63, product, 900);
+        // No product known: nothing may fund.
+        assert!(!notes.backs(&s, &[7; 32], 1));
+        notes.product = Some(product);
+        assert!(notes.backs(&s, &[7; 32], 1));
+        // Another amount, account, position, board, or no user stamp: not backed.
+        assert!(!notes.backs(&revenue_submission(40, 63, product, 901), &[7; 32], 1));
+        assert!(!notes.backs(&revenue_submission(40, 62, product, 900), &[7; 32], 1));
+        assert!(!notes.backs(&revenue_submission(41, 63, product, 900), &[7; 32], 1));
+        assert!(!notes.backs(&revenue_submission(40, 63, [5; 32], 900), &[7; 32], 1));
+        // A locked board's market: the revenue funds no board (the zero product), so it stays the house's cash.
+        let mut locked = notes.clone();
+        locked.locked = true;
+        assert!(!locked.backs(&s, &[7; 32], 1));
+        assert!(locked.backs(&revenue_submission(40, 63, [0; 32], 900), &[7; 32], 1));
+        let unstamped = Submission::Oracle {
+            stamp: 40,
+            signers: vec![account_id(63)],
+            call: Call::HouseRevenue {
+                product,
+                amount: 900,
+            },
+        };
+        assert!(!notes.backs(&unstamped, &[7; 32], 1));
+        // A user's deposit at that position does not back it, nor the revenue a CashIn.
+        notes.deposits.insert(41, (63, 900));
+        assert!(!notes.backs(&revenue_submission(41, 63, product, 900), &[7; 32], 1));
+        assert!(!notes.backs(&deposit_submission(40, 63, 900), &[7; 32], 1));
+        // A call note cannot carry one (it would mint oracle cash).
+        assert!(!allowed(&Body::Oracle(Call::HouseRevenue {
+            product,
+            amount: 1
+        })));
+    }
+
     #[test]
     fn cash_in_then_out_gives_ordered_payout_rows() {
         let roots = (0..4).map(feed::stand_in_root).collect();
@@ -534,5 +719,130 @@ mod cash_tests {
         // Its import request names the payee and parses back to the same row.
         let req = crate::pipe::import_request(&[7; 32], payouts[0]);
         assert_eq!(crate::pipe::import_row(&req), Some(*payouts[0]));
+    }
+    #[test]
+    fn a_pool_move_backs_exactly_its_from_pool_and_no_call_note_carries_one() {
+        let mut notes = CallNotes::default();
+        notes.pool_ins.insert(12, (5, 300));
+        assert!(notes.backs(&pool_submission(12, 5, 300), &[7; 32], 1));
+        // Another amount, account or pool position: not backed. Nor a chain-stamped or unstamped one.
+        assert!(!notes.backs(&pool_submission(12, 5, 301), &[7; 32], 1));
+        assert!(!notes.backs(&pool_submission(12, 6, 300), &[7; 32], 1));
+        assert!(!notes.backs(&pool_submission(13, 5, 300), &[7; 32], 1));
+        for stamp in [USER_STAMP | 12, 12, POOL_STAMP | 12] {
+            let s = Submission::Stake {
+                stamp,
+                signer: account_id(5),
+                event: Event::FromPool { amount: 300 },
+            };
+            assert!(!notes.backs(&s, &[7; 32], 1), "{stamp:x}");
+        }
+        // A deposit at chain position 12 does not back the pool's move 12, nor the other way round.
+        let mut chain_only = CallNotes::default();
+        chain_only.deposits.insert(12, (5, 300));
+        assert!(!chain_only.backs(&pool_submission(12, 5, 300), &[7; 32], 1));
+        assert!(!notes.backs(&deposit_submission(12, 5, 300), &[7; 32], 1));
+        // A call note cannot carry a FromPool (it would mint AMBA); ToPool is a user's call.
+        assert!(!allowed(&Body::Stake(Event::FromPool { amount: 1 })));
+        assert!(allowed(&Body::Stake(Event::ToPool { amount: 1 })));
+        let r = UserRequest {
+            version: VERSION,
+            chain: [7; 32],
+            market: 1,
+            account: 5,
+            body: Body::Stake(Event::FromPool { amount: 300 }),
+        };
+        let mut noted = CallNotes::default();
+        let d = request_digest(&r.to_bytes());
+        for (i, p) in call_pieces(&r.chain, 1, 5, 9, 0, &d, &mut |_| vec![0; 64])
+            .iter()
+            .enumerate()
+        {
+            noted.piece(i as u64, &crate::pipe::parse(p).unwrap());
+        }
+        assert!(!noted.backs(&submission(3, &r), &r.chain, 1));
+    }
+
+    /// Pool AMBA in a chain's staking list backs a user's own source like any AMBA, and the rest goes back.
+    #[test]
+    fn pool_amba_is_staked_pointed_and_posts_a_head_then_goes_back() {
+        use crate::stake::Target;
+        use sha2::{Digest as _, Sha256};
+        let roots = (0..4).map(feed::stand_in_root).collect();
+        let mut cfg = Config::new(7, Scenario::Live, roots);
+        cfg.market = 1;
+        let g = feed::genesis(&cfg);
+        let mut s = Service::new(&g).unwrap();
+        let t = g.time + 10;
+        let user = account_id(21);
+        let amount = 100_000 * 1_000_000_000; // 100,000 AMBA in atoms
+        let before = s.lists.stake_now().total().unwrap();
+        s.apply(&Entry::Stake {
+            events: vec![(user, Event::FromPool { amount: amount + 5 })],
+        })
+        .unwrap();
+        assert_eq!(s.lists.stake_now().amba(&user), amount + 5);
+        let spec_bytes = b"RAMX: account 21's source, backed by bridged AMBA (test)".to_vec();
+        let spec: [u8; 32] = Sha256::digest(&spec_bytes).into();
+        let product = cfg.product;
+        let head = s.lists.oracle_now().board(&product).unwrap().head_count;
+        let source = crate::Source {
+            product,
+            head,
+            spec,
+        };
+        s.apply(&Entry::Stake {
+            events: vec![
+                (user, Event::Stake { amount }),
+                (
+                    user,
+                    Event::Point {
+                        target: Target::Source(source),
+                        amount,
+                    },
+                ),
+            ],
+        })
+        .unwrap();
+        s.apply(&Entry::Oracle {
+            time: t,
+            calls: vec![
+                (
+                    vec![user],
+                    Call::Seal {
+                        kind: 2,
+                        bytes: spec_bytes,
+                    },
+                ),
+                (
+                    vec![user],
+                    Call::PostHead {
+                        product,
+                        expected_head: head,
+                        component: 0,
+                        access_class: 0,
+                        amount,
+                        spec,
+                        name: "account 21 source".into(),
+                    },
+                ),
+            ],
+        })
+        .unwrap();
+        let h = s.lists.oracle_now().head(&product, head).expect("posted");
+        assert_eq!((h.proposer, h.delegation), (user, amount));
+        // The 5 atoms not staked go back to the pool: a payout, n = 5; the list's AMBA is the genesis's plus 100,000.
+        s.apply(&Entry::Stake {
+            events: vec![(user, Event::ToPool { amount: 5 })],
+        })
+        .unwrap();
+        let st = s.lists.stake_now();
+        assert_eq!(st.amba(&user), 0);
+        assert_eq!(st.pool_moved(), (amount + 5, 5));
+        assert_eq!(
+            st.pool_payouts().last().map(|p| (p.account, p.amount, p.n)),
+            Some((21, 5, 5))
+        );
+        assert_eq!(st.total().unwrap(), before + amount);
     }
 }

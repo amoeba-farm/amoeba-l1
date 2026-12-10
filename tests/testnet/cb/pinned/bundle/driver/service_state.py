@@ -33,9 +33,14 @@ finish in service mode):
   docs/oracle.md; the switch requires TC_CREDIT) ends with the credit line and then the
   market's two oracle totals, ORACLE_WORDS words [oracle_in, oracle_out] (oracle_out <= oracle_in); the next term's
   opening carries them right after the credit line.
+  A TC_WORM_VM sink's export whose market opened its v2 bank ends, after all of that (a transfer section too), with the
+  bank's v2 section (worm_vm_section.py; Slice 3, recovery): the carried manifest, the market's v2 words and every
+  blob its registry names, found from the end by its trailer ("WVMBEND1"); the next term's opening carries it
+  (`worm_vm`, hex) and binds it last. A market without the VM, or with it compiled in and never opened, exports as
+  before (no section), whatever its format.
 - state-{v}.json: FORMAT, validator, genesis, market, accounts (rows), live, roots, sessions, words, sha256 (of
   the .bin), market_sha256 (of its market words: live_cbx terminal_market_words_sha256), and the last executed
-  range's position, node and state_root.
+  range's position, node and state_root; with a v2 section, wormVm {head, bytes, worms, active}.
 
 A term that does not end cleanly (an endpoint crashed or failed, the term-end timeout, a gateway restart: SIGTERM)
 still leaves each surviving validator's committed state (docs/runtime.md): the validator stops (the leader closes its
@@ -60,7 +65,16 @@ FORMAT_V3 = 'amoeba-service-state/v3'          # no settlement record (read as O
 FORMAT_V5 = 'amoeba-service-state/v5'          # a TC_CREDIT sink's: v4 and the credit line's words
 FORMAT_V6 = 'amoeba-service-state/v6'          # a TC_ORACLE_CASH sink's: v5 and the oracle's two totals
 FORMAT_V7 = 'amoeba-service-state/v7'
-FORMATS = (FORMAT_V3, FORMAT, FORMAT_V5, FORMAT_V6, FORMAT_V7)
+# The AMBA/USDC spot market's export (spot_state.py: its own rows, grid and totals, the futures' authority words after
+# them; docs/markets.md): every reader here hands a spot export (first word SPOT_MARK) to it.
+FORMAT_SPOT = 'amoeba-service-state/spot1'
+FORMATS = (FORMAT_V3, FORMAT, FORMAT_V5, FORMAT_V6, FORMAT_V7, FORMAT_SPOT)
+
+
+def is_spot(raw):
+    """Whether `raw` is a spot market's export (spot_state.SPOT_MARK first)."""
+    import spot_state
+    return spot_state.is_spot(raw)
 VALIDATORS = 4
 HEADER_WORDS, ROW_WORDS = 4, 4
 CURSOR_WORDS, SESSION_WORDS, OPENED_WORDS, OPENED_ROOT_WORDS = 3, 9, 114, 4
@@ -266,6 +280,19 @@ def export_header(role, genesis, market, accounts, raw, last_row, format=FORMAT)
     export is v5, a TC_ORACLE_CASH sink's v6)."""
     if format is not None and format not in FORMATS:
         raise ValueError(f'not a state export format: {format}')
+    if format == FORMAT_SPOT or (format is None and is_spot(raw)):
+        import spot_state
+        return spot_state.export_header(role, genesis, market, accounts, raw, last_row)
+    if is_spot(raw):
+        raise ValueError(f'a spot market export named {format}')
+    import worm_vm_section as WV
+    full = raw
+    raw, vm = WV.split(raw)            # the v2 section is last (a TC_WORM_VM market whose bank was opened)
+    vm_fields = {}
+    if vm:
+        d = WV.decode(vm)
+        vm_fields = dict(wormVm=dict(head=d['head'].hex(), bytes=d['bytes'], worms=len(d['parsed']['worms']),
+                                     active=WV.active_count(d['parsed'])))
     words = len(raw) // 8
     live = struct.unpack_from('<Q', raw, 16)[0]
     at = market_words(accounts, live)
@@ -310,9 +337,9 @@ def export_header(role, genesis, market, accounts, raw, last_row, format=FORMAT)
                          (' and credit line' if format in (FORMAT_V5, FORMAT_V6) else '') +
                          (' and oracle totals' if format == FORMAT_V6 else ''))
     return dict(format=format, validator=role, genesis=genesis, market=market, accounts=accounts, live=live,
-                roots=roots, sessions=sessions, words=words, sha256=hashlib.sha256(raw).hexdigest(),
+                roots=roots, sessions=sessions, words=len(full) // 8, sha256=hashlib.sha256(full).hexdigest(),
                 market_sha256=hashlib.sha256(raw[:8 * at]).hexdigest(), position=last_row['ordered'],
-                node=last_row['node'], state_root=last_row['state_root'], **extra)
+                node=last_row['node'], state_root=last_row['state_root'], **extra, **vm_fields)
 
 
 # Header fields of an export written when the term did not end cleanly (Live.stop_export): why it stopped and how
@@ -392,7 +419,15 @@ def parse(raw, accounts, roots, market=None, group=None):
     Open; a v3 export has none), and for a v5 export (a TC_CREDIT sink's) the credit line under CREDIT_FIELDS' keys
     (credit_owner None for none; absent from a v3 or v4 export's dict), and for a v6 export (a TC_ORACLE_CASH sink's)
     the credit line and `oracle` {oracle_in, oracle_out} (absent from a v3, v4 or v5 export's dict). The rows above
-    `roots` (the market's power-of-two padding) must be empty."""
+    `roots` (the market's power-of-two padding) must be empty. A TC_WORM_VM export's v2 section (last) is checked
+    (worm_vm_section.decode) and given as `worm_vm` (hex), what the next opening carries; absent without one."""
+    import worm_vm_section as WV
+    if is_spot(raw):
+        import spot_state
+        return spot_state.parse(raw, accounts, roots, market, group)
+    raw, vm = WV.split(raw)
+    if vm:
+        WV.decode(vm, market=market, executed=struct.unpack_from('<Q', raw)[0])
     words = struct.unpack(f'<{len(raw) // 8}Q', raw)
     executed, total, live, _ = words[:HEADER_WORDS]
     rows = [list(words[HEADER_WORDS + ROW_WORDS * a:HEADER_WORDS + ROW_WORDS * (a + 1)]) for a in range(accounts)]
@@ -472,6 +507,8 @@ def parse(raw, accounts, roots, market=None, group=None):
         out.update(credit_of(words[at + SETTLE_WORDS:at + SETTLE_WORDS + CREDIT_WORDS]))
     if len(words) == at + SETTLE_WORDS + CREDIT_WORDS + ORACLE_WORDS:
         out['oracle'] = oracle_of(words[at + SETTLE_WORDS + CREDIT_WORDS:])
+    if vm:
+        out['worm_vm'] = vm.hex()
     if section:
         base = struct.unpack_from('<Q', section, 8)[0]
         final = bool(settlement and settlement['phase'] == PHASE_FINAL)
@@ -537,6 +574,20 @@ def replay_words(book_words, accounts, authority=()):
 
 def first_word_difference(a, b, accounts):
     """Where two exports first differ, in words a person reads."""
+    import worm_vm_section as WV
+    if is_spot(a) and is_spot(b):
+        import spot_state
+        return spot_state.first_difference(a, b, accounts)
+    if is_spot(a) != is_spot(b):
+        return 'one export is a spot market\'s, the other not'
+    try:
+        (a, va), (b, vb) = WV.split(a), WV.split(b)
+    except ValueError:
+        va = vb = b''
+    if a == b and va != vb:      # the words agree, the v2 banks (the section after them) do not
+        at = next((i for i in range(min(len(va), len(vb))) if va[i] != vb[i]), min(len(va), len(vb)))
+        heads = [x[32:64].hex()[:16] if len(x) >= 64 else None for x in (va, vb)]
+        return f'v2 bank section byte {at} (carried heads {heads[0]} != {heads[1]})'
     wa, wb = struct.unpack(f'<{len(a) // 8}Q', a), struct.unpack(f'<{len(b) // 8}Q', b)
     names = ('executed', 'total_collateral', 'live', 'ok')
     live = wa[2] if len(wa) > 2 else 0
@@ -898,11 +949,11 @@ def write_checkpoint(run, role, raw, genesis, market, accounts, last_row, ranges
 
 RAW_FORMAT = 'amoeba-checkpoint-raw/v1'
 RAW_FILES = ('raw-{v}.json', 'raw-{v}.state.z', 'raw-{v}.keys.z', 'raw-{v}.falcon.z', 'raw-{v}.changed.z',
-             'certificate-{v}.bin', 'state-{v}.json', 'state-{v}.bin')
+             'raw-{v}.wormvm.z', 'certificate-{v}.bin', 'state-{v}.json', 'state-{v}.bin')
 
 
 def write_raw_checkpoint(run, role, state, keys, layout, genesis, market, accounts, last_row, ranges, certificate,
-                         taken_at=None, falcon=b'', changed=b''):
+                         taken_at=None, falcon=b'', changed=b'', worm_vm=b''):
     """Validator `role`'s checkpoint as the driver takes it since 1 December (cb_live_term_gpu.Checkpointer): the raw
     committed state its card copied (sizeof(State) bytes) and the occupied opened-key pool prefix (an older sink's flat
     opened-keys table), both as the copy engine
@@ -916,7 +967,10 @@ def write_raw_checkpoint(run, role, state, keys, layout, genesis, market, accoun
     raw-{v}.falcon.z and hashed in the meta (falcon_sha256) only when there is one: a checkpoint without a Falcon session
     is written as before. `changed`: both ways' changed-key entries of every slot whose root a ROOT_CHANGE moved this
     term (checkpoint_export.changed_record's records; docs/keys-and-identity.md), as raw-{v}.changed.z
-    with changed_sha256, only when there is one."""
+    with changed_sha256, only when there is one. `worm_vm`: the blobs an opened v2 bank's registry names, read from the
+    sink's arena at the take (worm_vm_section.blob_records' records; worm_vm_host.fetch_blobs), as raw-{v}.wormvm.z
+    with worm_vm_sha256, only when there are any (the layout's VM fields, when the sink names them, are in the meta's
+    layout with the rest)."""
     import zlib
     directory = checkpoint_dir(run, ranges)
     directory.mkdir(parents=True, exist_ok=True)
@@ -931,6 +985,8 @@ def write_raw_checkpoint(run, role, state, keys, layout, genesis, market, accoun
         durable_write(directory / f'raw-{role}.falcon.z', zlib.compress(falcon, 1))
     if changed:
         durable_write(directory / f'raw-{role}.changed.z', zlib.compress(changed, 1))
+    if worm_vm:
+        durable_write(directory / f'raw-{role}.wormvm.z', zlib.compress(worm_vm, 1))
     if certificate:
         durable_write(directory / f'certificate-{role}.bin', certificate)
     meta = dict(format=RAW_FORMAT, validator=role, genesis=genesis, market=market, accounts=accounts,
@@ -941,6 +997,8 @@ def write_raw_checkpoint(run, role, state, keys, layout, genesis, market, accoun
         meta['falcon_sha256'] = hashlib.sha256(falcon).hexdigest()
     if changed:
         meta['changed_sha256'] = hashlib.sha256(changed).hexdigest()
+    if worm_vm:
+        meta['worm_vm_sha256'] = hashlib.sha256(worm_vm).hexdigest()
     durable_write(directory / f'raw-{role}.json', json.dumps(meta).encode())
     mine = sorted(d for d in (Path(run) / CHECKPOINTS).iterdir() if (d / f'raw-{role}.json').exists()
                   or (d / f'state-{role}.json').exists())
@@ -970,6 +1028,7 @@ def load_raw_checkpoint(directory, v, genesis=None):
     certificate names exactly its position, node and state root."""
     import zlib
     from checkpoint_export import (CREDIT_LAYOUT_VERSION, FALCON_LAYOUT, ORACLE_LAYOUT, POOL_LAYOUT, POOL_LAYOUT_MARK, ROOT_PAIR_LAYOUT, TRANSFER_LAYOUT,
+                                   VM_LAYOUT, VM_AMBA_LAYOUT, validate_vm_layout, SPOT_LAYOUT, validate_spot_layout,
                                    LAYOUT,
                                    LAYOUT_CREDIT, NO_POSITION,
                                    opened_chain, opened_steps,
@@ -996,6 +1055,10 @@ def load_raw_checkpoint(directory, v, genesis=None):
     changed = zlib.decompress((directory / f'raw-{v}.changed.z').read_bytes()) if 'changed_sha256' in meta else b''
     if 'changed_sha256' in meta and hashlib.sha256(changed).hexdigest() != meta['changed_sha256']:
         raise ValueError('the changed-key entries do not hash to what was written')
+    # The v2 bank's blob records (write_raw_checkpoint `worm_vm`): only a checkpoint of an opened bank with a worm.
+    worm_vm = zlib.decompress((directory / f'raw-{v}.wormvm.z').read_bytes()) if 'worm_vm_sha256' in meta else b''
+    if 'worm_vm_sha256' in meta and hashlib.sha256(worm_vm).hexdigest() != meta['worm_vm_sha256']:
+        raise ValueError('the v2 bank\'s blob records do not hash to what was written')
     layout = dict(meta['layout'])
     for name in SETTLE:                       # a version 1 layout written before the record: laid out Open
         layout.setdefault(name, NO_SETTLEMENT)
@@ -1024,7 +1087,17 @@ def load_raw_checkpoint(directory, v, genesis=None):
         layout.update(oracle_fields)
     if any(name in meta['layout'] for name in TRANSFER_LAYOUT):
         layout.update({name: int(meta['layout'][name]) for name in TRANSFER_LAYOUT})
-    raw = export_words(state, keys, layout, falcon, changed)
+    # A TC_WORM_VM sink's bank (checkpoint_export.VM_LAYOUT): all of its fields, or none.
+    if any(name in meta['layout'] for name in VM_LAYOUT):
+        layout.update({name: int(meta['layout'][name]) for name in VM_LAYOUT})
+        # A version-2 layout's bridged AMBA (VM_AMBA_LAYOUT): all of them, as the sink wrote them (version 1: none).
+        layout.update({name: int(meta['layout'][name]) for name in VM_AMBA_LAYOUT if name in meta['layout']})
+        validate_vm_layout(layout)
+    # A TC_SPOT sink's market fields (checkpoint_export.SPOT_LAYOUT): all of them, or none; its export is FORMAT_SPOT.
+    if any(name in meta['layout'] for name in SPOT_LAYOUT):
+        layout.update({name: int(meta['layout'][name]) for name in SPOT_LAYOUT})
+        validate_spot_layout(layout)
+    raw = export_words(state, keys, layout, falcon, changed, worm_vm)
     row = dict(meta['row'])
     header = checkpoint_header(v, meta['genesis'], meta['market'], meta['accounts'], raw, row)
     header.update(stop='checkpoint', ranges=int(meta['ranges']), checkpoint=dict(
@@ -1033,11 +1106,13 @@ def load_raw_checkpoint(directory, v, genesis=None):
     expected = bytes.fromhex(row['state_root'])
     roots = snapshot_roots(state, raw, layout, genesis)
     fold = 'all'
-    record = len(raw) - 8 * RECORD_WORDS.get(header['format'], 0)
-    if expected not in roots and header['format'] == FORMAT_V7:
-        # The same v7 layout serves both Format B level commitments. The certified root selects its encoding.
+    import worm_vm_section as WV
+    base_raw = WV.split(raw)[0]               # the record's words end the export before a v2 section
+    record = len(base_raw) - 8 * RECORD_WORDS.get(header['format'], 0)
+    if expected not in roots and header['format'] in (FORMAT_V7, FORMAT_SPOT):
+        # The same v7 (or spot) layout serves both Format B level commitments. The certified root selects its encoding.
         roots = snapshot_roots(state, raw, layout, genesis, chunked=False)
-    elif expected not in roots and raw[record:record + 8] == struct.pack('<Q', PHASE_FINAL):
+    elif expected not in roots and base_raw[record:record + 8] == struct.pack('<Q', PHASE_FINAL):
         # A sink before 1 December's settled-fold fix: its Final root binds only the first 4,095 settled leaves
         # (checkpoint_export.OLD_SETTLED_FOLD_LEAVES). Accepted as that sink certified it, and said (settled_fold).
         roots, fold = snapshot_roots(state, raw, layout, bytes.fromhex(meta['genesis']), old_fold=True), 'old-4095'
@@ -1433,11 +1508,31 @@ def carried_bridge_recipients(manifest, chain_state, authority, chain_id):
     return out
 
 
-def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_recipients=None, deprecated=None, activation=None):
+def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_recipients=None, deprecated=None, activation=None,
+                           upgrade=None):
     """service/genesis.py opening_hash of the opening the next term takes from this export (the chain id it names,
     the faucet flag it keeps): the export's words in opening_hash's layout. A v5 export's credit line (TC_CREDIT) is
     hashed right after the faucet flag, four u64 (credit_owner None as CREDIT_NONE), and a v6 export's oracle totals
-    (TC_ORACLE_CASH) right after it, two u64 [oracle_in, oracle_out], as the card's opening_digest."""
+    (TC_ORACLE_CASH) right after it, two u64 [oracle_in, oracle_out], as the card's opening_digest. `activation`: a
+    base-format export's successor takes that registry (zero lanes); `upgrade`: a v7 export's successor takes that
+    registry G' (upgrade_section: docs/markets.md). A TC_WORM_VM export's v2
+    section is bound last (worm_vm_section.opening_binding: its carried manifest head with `chain` in its chain field,
+    the units, the mark's oracle position, the margin), as the card's opening_digest binds an opened bank; it is
+    split off first, so an activation or an upgrade sees the transfer section last."""
+    import worm_vm_section as WV
+    if is_spot(raw):
+        import spot_state
+        return spot_state.opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_recipients,
+                                                 deprecated, activation, upgrade)
+    raw, vm = WV.split(raw)
+    if upgrade is not None:
+        if activation is not None:
+            raise ValueError('a term end activates or upgrades, not both')
+        prior = parse(raw, accounts, roots)
+        section = prior.get('transferSection')
+        if not section or not raw.endswith(section):
+            raise ValueError('a registry upgrade needs an activated (v7) predecessor')
+        raw = raw[:len(raw) - len(section)] + upgrade_section(section, upgrade)
     if activation is not None:
         prior = parse(raw, accounts, roots)
         if 'transferSection' in prior:
@@ -1449,6 +1544,7 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
         if local is None or test_faucet:
             raise ValueError('activation differs from the funded predecessor')
         raw += encode_transfer(new, local, roots, [row[1] for row in prior['rows']], False)
+    raw += vm
     chain_state = parse(raw, accounts, roots)
     if 'transferSection' in chain_state:
         if test_faucet:
@@ -1490,6 +1586,8 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
     deprecated = int(chain_state.get('deprecated') or 0) if deprecated is None else int(deprecated)
     if deprecated:
         out += pad32('amoeba/tensor/deprecated/v1') + struct.pack('<I', deprecated)
+    if chain_state.get('worm_vm'):        # a TC_WORM_VM market's opened bank, last (term_end::opening_digest)
+        out += WV.opening_binding(bytes.fromhex(chain_state['worm_vm']), chain)
     return hashlib.sha256(bytes(out)).digest()
 
 
@@ -1570,13 +1668,19 @@ def transfer_suffix(raw, record_at):
     raise ValueError('unknown service state suffix')
 
 
-def decode_transfer(section, market, roots, collateral, final_short, group=None):
-    """Validate X. Supplying the trusted G also resolves the successor manifest's registry."""
+# A spot market's transfer section (spot_state.py; docs/markets.md): its base
+# format names the spot export (not 4, 5 or 6), its lanes move the quote side (USDC), and it never holds par rows.
+SPOT_TRANSFER_BASE = 8
+
+
+def decode_transfer(section, market, roots, collateral, final_short, group=None, spot=False):
+    """Validate X. Supplying the trusted G also resolves the successor manifest's registry. `spot`: a spot market's X
+    (base SPOT_TRANSFER_BASE, `collateral` its quote column)."""
     from bridge_validators import parse_group
     if len(section) < 80 or section[:8] != b'AMXFER01' or section[-8:] != b'AMXEND01':
         raise ValueError('invalid transfer section markers')
     base, n, k = struct.unpack_from('<QQQ', section, 8)
-    if (base not in (4, 5, 6) or n == 0 or len(section) != 80 + 120*n + 16*k or
+    if (base not in ((SPOT_TRANSFER_BASE,) if spot else (4, 5, 6)) or n == 0 or len(section) != 80 + 120*n + 16*k or
             struct.unpack_from('<Q', section, len(section)-16)[0] != len(section)):
         raise ValueError('invalid transfer section length or base')
     gid = section[32:64]
@@ -1610,7 +1714,7 @@ def decode_transfer(section, market, roots, collateral, final_short, group=None)
     return result
 
 
-def encode_transfer(manifest, market, roots, collateral, final_short):
+def encode_transfer(manifest, market, roots, collateral, final_short, spot=False):
     from bridge_validators import parse_group
     group = bytes.fromhex(manifest['group'])
     peers = parse_group(group)['peers']
@@ -1626,7 +1730,7 @@ def encode_transfer(manifest, market, roots, collateral, final_short):
     for row in par:
         section += struct.pack('<QQ', row['account'], int(row['atoms']))
     section += struct.pack('<Q', len(section) + 16) + b'AMXEND01'
-    decoded = decode_transfer(section, market, roots, collateral, final_short, group)
+    decoded = decode_transfer(section, market, roots, collateral, final_short, group, spot)
     if (decoded != manifest or type(manifest['baseFormat']) != int or
             any(type(lane['marketId']) != int for lane in lanes) or any(type(row['account']) != int for row in par)):
         raise ValueError('noncanonical transfer manifest')
@@ -1638,11 +1742,51 @@ def opening_transfer_section(opening):
     chain = bytes.fromhex(opening.get('chain') or opening.get('chain_id') or '')
     peers = parse_group(bytes.fromhex(manifest['group']))['peers']
     market = next((m for m, _, c in peers if c == chain), None)
-    base = 6 if 'oracle_in' in opening else 5 if 'credit_owner' in opening else 4
+    spot = bool(opening.get('spot'))      # a spot market's (spot_state.py): its quote is `collateral`
+    base = SPOT_TRANSFER_BASE if spot else 6 if 'oracle_in' in opening else 5 if 'credit_owner' in opening else 4
     if market is None or manifest['baseFormat'] != base or opening.get('test_faucet'):
         raise ValueError('transfer opening needs its permanent chain, funded base format and no faucet')
     return encode_transfer(manifest, market, len(opening['collateral']), opening['collateral'],
-                           (opening.get('settlement') or {}).get('phase') == PHASE_FINAL and opening.get('short_d'))
+                           (opening.get('settlement') or {}).get('phase') == PHASE_FINAL and opening.get('short_d'),
+                           spot)
+
+
+def upgrade_section(section, group):
+    """The transfer section X' the successor of a v7 state with section X opens with under the approved registry G'
+    (`group`): the card's core_b_transfer_activation.cuh `upgrade`, byte for byte. G is rebuilt from G''s head and X's
+    entries and must hash to X's group id; G' must be a registry upgrade of it (bridge_validators.group_upgrade). X'
+    keeps the base format, every old lane (sequences, totals, tip) and the par rows exactly, adds a zero lane for each
+    new peer, and names H(G')."""
+    from bridge_validators import group_upgrade
+    if len(section) < 80 or section[:8] != b'AMXFER01' or section[-8:] != b'AMXEND01':
+        raise ValueError('invalid transfer section markers')
+    base, n, k = struct.unpack_from('<QQQ', section, 8)
+    if len(section) != 80 + 120*n + 16*k or len(group) < 264:
+        raise ValueError('invalid transfer section length')
+    entries = [section[64 + 120*i:64 + 120*i + 40] for i in range(n)]
+    old = group[:260] + struct.pack('<I', n) + b''.join(entries)
+    if hashlib.sha256(old).digest() != section[32:64]:
+        raise ValueError('the upgrade registry has another custody, bridge keys or home than the running one')
+    group_upgrade(old, group)
+    total = struct.unpack_from('<I', group, 260)[0]
+    out = bytearray(b'AMXFER01' + struct.pack('<3Q', base, total, k) + hashlib.sha256(group).digest())
+    for i in range(total):
+        out += group[264 + 40*i:304 + 40*i]
+        out += section[104 + 120*i:184 + 120*i] if i < n else bytes(80)
+    out += section[64 + 120*n:64 + 120*n + 16*k]
+    out += struct.pack('<Q', len(out) + 16) + b'AMXEND01'
+    return bytes(out)
+
+
+def upgrade_transfer(transfer, group):
+    """An opening's or end's `marketTransfer` (decode_transfer's dict) under the approved registry G' (`group`): every
+    lane of the running registry as it is, a zero lane for each peer G' adds, the par rows unchanged
+    (upgrade_section's section, as a manifest)."""
+    from bridge_validators import group_upgrade
+    added = group_upgrade(bytes.fromhex(transfer['group']), group)
+    zero = dict(outSeq='0', inSeq='0', outTo='0', inFrom='0', outTip='00'*32)
+    return dict(transfer, group=group.hex(), lanes=[dict(lane) for lane in transfer['lanes']] +
+                [dict(marketId=m, **zero) for m, _, _ in added])
 
 
 def initial_transfer(group, base):

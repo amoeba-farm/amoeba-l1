@@ -36,7 +36,13 @@ template<typename A, bool Frozen = false> __device__ __noinline__ void run_exec_
 #endif
 #endif
     x.t0 = mark = exec_now(); x.out = {}; x.out.refused_first = UINT32_MAX; x.stop = 0; x.refused = x.reruns = x.applied = 0; x.live = n0;
+#if TC_CB_CHECKED_BOOK_CACHE
+    s->root_book_checked_ok = 0;
+#endif
     s->authority.sealed = 0;
+#if TC_AUTH_MERKLE_AUTHORITY
+    s->authority.dirty_exact = 0;
+#endif
 #if TC_CB_ARCHIVE_BODY
     x.archive_length = 0;
 #endif
@@ -157,10 +163,11 @@ template<typename A, bool Frozen = false> __device__ __noinline__ void run_exec_
       else { ++stats.fallback_jobs; stats.fallback_rows += n0; }
     }
 #endif
-    const auto r = exec_walk(a, given, n0, w, s, g, mark, false, 0, Frozen);
+    const bool frozen_falcon = Frozen || (TC_CB_FRAME_FACTS && !exec_speculative(x));
+    const auto r = exec_walk(a, given, n0, w, s, g, mark, false, 0, frozen_falcon);
 #if TC_CB_FROZEN_TRADE_FACTS
     if constexpr (Frozen || TC_CB_FRAME_FACTS) {
-      g.sync();  // every admission reader has returned before its bank reference is retired
+      if (r != auth::APPLIED) g.sync();  // successful walks already joined their readers
       for (uint32_t i = R0; i < n0; i += G) w->facts[i].release_wire();
     }
 #endif
@@ -204,6 +211,10 @@ template<typename A, bool Frozen = false> __device__ __noinline__ void run_exec_
         tc_receipt_rolling_prefilled += prefilled || rolling_prefix;
       }
     } else
+#endif
+#if TC_PACKED_PENDING_REPLACE
+    if (blockDim.x >= 64 && m >= 2) window_tree_tiled(s->leaves, s->nodes, m, g);
+    else
 #endif
     for (uint32_t level = 1; (m >> level) != 0; ++level) {
       window_level(s->leaves, s->nodes, m, level, R0, G);
@@ -282,6 +293,11 @@ template<typename A, bool Frozen = false> __device__ __noinline__ void run_exec_
 #endif
         live_state_bank = live_bank_next(live_state_bank);
         ++live_state_bank_publications;
+#if TC_CB_CHECKED_BOOK_CACHE
+        if (live_state_bank_mode == 1 && !exec_promoted(x) && s->root_book_checked_ok)
+          checked_book_cache.publish(&a, c.market, live_state_bank, live_state_bank_publications);
+        else invalidate_checked_book();
+#endif
 #if TC_WORM_VIEW
         worm_seq_bump();  // even
 #endif

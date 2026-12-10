@@ -26,7 +26,7 @@
 
 namespace warp {
 constexpr int N = 32;
-enum Kind { K_NONE, K_SHUP, K_SHXOR, K_SHFL, K_BALLOT, K_ANY, K_SYNCWARP, K_SYNCTHREADS, K_DONE };
+enum Kind { K_NONE, K_SHUP, K_SHXOR, K_SHFL, K_BALLOT, K_ANY, K_SYNCWARP, K_SYNCTHREADS, K_MAX, K_OR, K_DONE };
 struct State {
   void* main_sp = nullptr; void* sp[N];
   char* stacks[N] = {};
@@ -113,6 +113,19 @@ template <typename T> inline T __shfl_sync(unsigned, T v, unsigned src) {
 inline unsigned __ballot_sync(unsigned, bool p) {
   warp::meet(warp::K_BALLOT, p ? 1 : 0);
   unsigned r = 0; for (int i = 0; i < 32; ++i) if (warp::S().snap[i]) r |= 1u << i; return r;
+}
+inline unsigned __reduce_max_sync(unsigned mask, unsigned value) {
+  warp::meet(warp::K_MAX, value);
+  unsigned result = 0;
+  for (int i = 0; i < 32; ++i)
+    if ((mask & (1u << i)) && result < warp::S().snap[i]) result = warp::S().snap[i];
+  return result;
+}
+inline unsigned __reduce_or_sync(unsigned mask, unsigned value) {
+  warp::meet(warp::K_OR, value);
+  unsigned result = 0;
+  for (int i = 0; i < 32; ++i) if (mask & (1u << i)) result |= warp::S().snap[i];
+  return result;
 }
 inline bool __any_sync(unsigned, bool p) {
   warp::meet(warp::K_ANY, p ? 1 : 0);

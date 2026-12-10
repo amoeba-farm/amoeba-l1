@@ -34,7 +34,14 @@ static __device__ __noinline__ bool book_structure(const MarketState* m) { retur
 static __device__ __noinline__ void rows_leaf(const MarketState& m, bool settled, uint32_t g, uint8_t* out) {
   Sha256 h;
   sha_init(&h);
-#if TC_COLLATERAL
+#if TC_SPOT
+  // The spot market: its 48-byte rows open (accounts-leaf/s1, commitment/market.cuh); it never settles (the settled
+  // label is s1's own and never reached).
+  if (settled) domain_hash(h, "amoeba/tensor/settled-leaf/s1");
+  else domain_hash(h, "amoeba/tensor/accounts-leaf/s1");
+  hash_le(h, g, 4);
+  sha_bytes(&h, &m.accounts[g * GROUP], sizeof(Balance) * GROUP);
+#elif TC_COLLATERAL
   // Collateral: 32-byte rows, open (accounts-leaf/c1, commitment/market.cuh) or
   // settled (settled-leaf/c1: the same row form after the payout).
   if (settled) domain_hash(h, "amoeba/tensor/settled-leaf/c1");
@@ -144,7 +151,14 @@ static __device__ __noinline__ void final_hash_b(const MarketState& m, const Rec
                                                  const uint8_t* tree, uint8_t* out) {
   Sha256 h;
   sha_init(&h);
-#if TC_COLLATERAL
+#if TC_SPOT
+  // A spot market never settles (never reached): b1's fields and both totals under s1's own label.
+  domain_hash(h, "amoeba/tensor/market-settled/s1");
+  hash_le(h, m.market, 4); hash_le(h, m.executed, 8); sha_bytes(&h, events, 32);
+  hash_le(h, TICKS, 4); hash_le(h, ORDERS, 4); hash_le(h, ACCOUNTS, 4); hash_le(h, GROUP, 4);
+  hash_le(h, r.n, 8); hash_le(h, r.source, 1); hash_le(h, r.value, 8); hash_le(h, r.k, 8); hash_le(h, r.s, 8);
+  hash_le(h, m.total_base, 8); hash_le(h, m.total_quote, 8);
+#elif TC_COLLATERAL
   // Collateral: market-settled/c1, b1's fields and the market's total collateral.
   domain_hash(h, "amoeba/tensor/market-settled/c1");
   hash_le(h, m.market, 4); hash_le(h, m.executed, 8); sha_bytes(&h, events, 32);
@@ -194,7 +208,17 @@ static __device__ __noinline__ void final_root(const MarketState& m, const Recor
 static __device__ __noinline__ void state_hash(const MarketState& m, const Shared& sh, uint8_t* out) {
   Sha256 h;
   sha_init(&h);
-#if TC_COLLATERAL && (TC_CHUNKED_LEVELS || TC_MARKET_TRANSFER)
+#if TC_SPOT
+  // The spot market's header (commitment/market.cuh spot_header): s2 over chunked levels, s1 over v2's.
+#if TC_CHUNKED_LEVELS
+  domain_hash(h, "amoeba/tensor/market-state/s2");
+#else
+  domain_hash(h, "amoeba/tensor/market-state/s1");
+#endif
+  hash_le(h, m.market, 4); hash_le(h, m.executed, 8); hash_le(h, m.total_base, 8); hash_le(h, m.total_quote, 8);
+  hash_le(h, m.grid_lo, 8); hash_le(h, m.grid_step, 8); hash_le(h, m.grid_lot, 8);
+  hash_le(h, m.roll_lots[0], 8); hash_le(h, m.roll_lots[1], 8); hash_le(h, m.roll_ticks[0], 8); hash_le(h, m.roll_ticks[1], 8);
+#elif TC_COLLATERAL && (TC_CHUNKED_LEVELS || TC_MARKET_TRANSFER)
 #if TC_CHUNKED_LEVELS
   domain_hash(h, "amoeba/tensor/market-state/c2");
 #else

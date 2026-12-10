@@ -104,7 +104,12 @@ static __device__ __noinline__ uint8_t walk_limit(MarketState* m,const TxVector*
     f->qty=take;
     f->pad=0;
     int64_t lots=side==BID?(int64_t)take:-(int64_t)take;
-#if TC_COLLATERAL
+#if TC_SPOT
+    // The spot market (tc::do_limit's spot form): LOT base a lot to the buyer, the maker's cost a lot back.
+    int64_t base=(int64_t)((__int128)lots*m->grid_lot);
+    int64_t cash=(int64_t)spot_cost(m,lots,best);
+    co_agg_add(m->agg[maker_order->account],opp,-(int64_t)take,best);
+#elif TC_COLLATERAL
     // k * q * p of collateral from buyer to seller; the maker's resting lots leave its sums.
     int64_t cash=lots*(int64_t)best*CO_K;
 #ifndef TC_BREAK_CO_FILL_KEEPS_RESERVE
@@ -115,7 +120,10 @@ static __device__ __noinline__ uint8_t walk_limit(MarketState* m,const TxVector*
 #endif
     Balance* maker=&m->accounts[maker_order->account];
     if(maker!=taker) {
-#if TC_COLLATERAL
+#if TC_SPOT
+      taker->base+=base; taker->quote-=cash; maker->base-=base; maker->quote+=cash;
+      spot_roll_add(m,take,best);   // the term's roll input: fills between two accounts (tc::do_limit)
+#elif TC_COLLATERAL
       taker->net_lots+=lots;
       taker->collateral-=cash;
       maker->net_lots-=lots;
@@ -196,24 +204,43 @@ static __device__ __noinline__ void walk_event(MarketState* m,const TxVector* tx
   *out=o;
 }
 // The event's leaf, as apply_event hashes it: domain, request hash, fills, outcome head.
-static __device__ __noinline__ void walk_leaf(const uint8_t* request,const FillRecord* fills,Outcome* o) {
+template<unsigned Records>
+static __device__ __noinline__ void walk_leaf_fixed(const uint8_t* request, const FillRecord* fills, Outcome* o) {
+  static_assert(sizeof(FillRecord) == 24 && offsetof(Outcome, digest) == 32);
+  const auto* fill = reinterpret_cast<const uint8_t*>(fills);
+  const auto* head = reinterpret_cast<const uint8_t*>(o);
+  sha_fixed_words<16 + 6 * Records>(EVENT_LEAF_B1, [&](unsigned i) {
+    if (i < 8) return request ? sha_load_be(request + i * 4) : 0u;
+    if (i < 8 + 6 * Records) return sha_load_be_aligned(fill + (i - 8) * 4);
+    return sha_load_be_aligned(head + (i - 8 - 6 * Records) * 4);
+  }, o->digest);
+}
+
+static __device__ __noinline__ void walk_leaf_stream(const uint8_t* request, const FillRecord* fills,
+                                                      Outcome* o, uint32_t records) {
   Sha256 h;
-  leaf_begin(&h,request);
-  for(uint32_t j=0;j<o->fills;++j)sha_update(&h,&fills[j],sizeof(FillRecord));
-  sha_update(&h,o,32);
-  sha_final(&h,o->digest);
+  leaf_begin(&h, request);
+  for (uint32_t j = 0; j < records; ++j) sha_update(&h, &fills[j], sizeof(FillRecord));
+  sha_update(&h, o, 32);
+  sha_final(&h, o->digest);
+}
+
+TC_FN void walk_leaf_records(const uint8_t* request, const FillRecord* fills, Outcome* o, uint32_t records) {
+  switch (records) {
+    case 0: return walk_leaf_fixed<0>(request, fills, o);
+    case 1: return walk_leaf_fixed<1>(request, fills, o);
+    case 2: return walk_leaf_fixed<2>(request, fills, o);
+    default: return walk_leaf_stream(request, fills, o, records);
+  }
+}
+
+static __device__ __noinline__ void walk_leaf(const uint8_t* request, const FillRecord* fills, Outcome* o) {
+  walk_leaf_records(request, fills, o, o->fills);
 }
 #if TC_CREDIT
-// The same leaf with the fill records counted by the event, not by the outcome: only a limit order has fill records.
-// A withdraw's fills and filled carry its recovery x after a short settlement (tc.cuh do_cash, engine/lanes.cuh;
-// docs/markets.md), and its leaf hashes the head only, as apply_event's.
-static __device__ __noinline__ void walk_leaf_of(const TxVector& tx,const uint8_t* request,const FillRecord* fills,Outcome* o) {
-  Sha256 h;
-  leaf_begin(&h,request);
-  const uint32_t records=tx.op==OP_LIMIT?o->fills:0;
-  for(uint32_t j=0;j<records;++j)sha_update(&h,&fills[j],sizeof(FillRecord));
-  sha_update(&h,o,32);
-  sha_final(&h,o->digest);
+// A withdraw carries its recovery in the outcome head and has no fill records.
+static __device__ __noinline__ void walk_leaf_of(const TxVector& tx, const uint8_t* request, const FillRecord* fills, Outcome* o) {
+  walk_leaf_records(request, fills, o, tx.op == OP_LIMIT ? o->fills : 0);
 }
 #endif
 #if TC_CB_INERT_FULL_MARKET && TC_COLLATERAL && !TC_MAKER_SLOTS && TC_ENGINE

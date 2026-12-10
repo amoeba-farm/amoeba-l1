@@ -8,7 +8,7 @@
 // ordered walk changes the candidate market and its own matching buffers.
 template<typename State, typename W, typename Sc, bool DeferredGrant> struct MatchAuthentication {
   const State& parent;
-  const State* authority_state;
+  State* authority_state;
   W* work;
   Sc* scratch;
   typename Sc::AuthorityCheckpoint& authority_prefix;
@@ -42,6 +42,26 @@ template<typename State, typename W, typename Sc, bool DeferredGrant> struct Mat
       prepare_authority_digest<false,true>(*authority_state, nullptr, scratch->authority, authority_prefix,
                                            executed, parallel::BlockGroup{});
       return;
+    }
+#endif
+#if TC_AUTH_MERKLE_AUTHORITY
+    // An empty queue was sealed by admission. Its immutable length also lets
+    // late CTAs avoid racing the last writer of sealed.
+    if (authority_state && scratch->authority.dirty_exact && scratch->authority.subgrid_total &&
+        blockDim.x >= 64 && !(blockDim.x % 32)) {
+      __shared__ unsigned claim;
+      finish_idle_authority(*authority_state, scratch->authority, claim);
+    }
+#endif
+#if TC_CB_ROLLING_FRAME_PREHASH
+    if (authority_state && !keep_root_wave && (!count || count == job.in.count) &&
+        job.in.count >= 1024 && !exec_speculative(job)) {
+      const unsigned first = fold ? rank - blockDim.x : rank;
+      const unsigned stride = fold ? lanes - blockDim.x : lanes;
+      for (unsigned i = first; i < job.in.count; i += stride)
+        rolling_frame_digest(job.in.events[i], scratch->rolling_frames[i], true);
+      // Both idle callers join the grid before any consumer reads this flag.
+      if (!first) scratch->rolling_frames_ready = 1;
     }
 #endif
     if (!count) {
@@ -100,35 +120,33 @@ template<typename State, typename W, typename Sc, bool DeferredGrant> struct Mat
       }
     }
 #endif
-#if TC_CB_ROLLING_FRAME_PREHASH
-    if (authority_state && !keep_root_wave && job.in.count == count && count >= 1024 && !exec_speculative(job)) {
-      // The signed frame is immutable while the ordered lane builds outcomes.
-      // The matching grid joins before any rolling leaf consumes these rows.
-      for (uint32_t i = rank; i < count; i += lanes)
-        rolling_frame_digest(job.in.events[i], scratch->rolling_frames[i], true);
-      if (!rank) scratch->rolling_frames_ready = 1;
-    }
-#endif
+
     if (!rank) scratch->auth_checked_prefix = n;
   }
 };
 #endif
 template<uint32_t H>
 TC_FN void exec_queue_falcon(parallel::VerificationFact& f, auth::Scratch& row, uint32_t i,
-                             parallel::FalconQueue<H>& queue) {
+                             parallel::FalconQueue<H>& queue, bool already_parsed = false) {
   if (f.profile != 1 && f.profile != parallel::FALCON_SESSION_PROFILE) return;
-  const auto start = parallel::start_falcon(f.key, f.wire(), row, exec_memo_may_hit);
+  const auto start = parallel::start_falcon(f.falcon_key(), f.wire(), row, exec_memo_may_hit, already_parsed);
   if (start == parallel::FalconStart::decoded) {
     queue.append(i);
   } else {
     f.valid = start == parallel::FalconStart::remembered;
     if (f.profile == parallel::FALCON_SESSION_PROFILE) f.session_pad |= parallel::FALCON_VERIFIED;
-    if (f.valid) CBX_N(0, 1);
-    else CBX_N(2, 1);
+#if TC_CB_EXEC_DIAG
+    const unsigned mask = __activemask();
+    const unsigned hits = __ballot_sync(mask, f.valid);
+    if ((threadIdx.x & 31) == unsigned(__ffs(mask) - 1)) {
+      if (hits) CBX_N(0, __popc(hits));
+      if (mask != hits) CBX_N(2, __popc(mask ^ hits));
+    }
+#endif
   }
 }
 TC_FN void exec_finish_falcon(parallel::VerificationFact& f, auth::Scratch& row) {
-  const bool valid = parallel::finish_falcon(f.key, row, exec_memo_may_hit);
+  const bool valid = parallel::finish_falcon(f.falcon_key(), row, exec_memo_may_hit);
   if (!(threadIdx.x & 31)) {
     f.valid = valid;
     if (f.profile == parallel::FALCON_SESSION_PROFILE) f.session_pad |= parallel::FALCON_VERIFIED;

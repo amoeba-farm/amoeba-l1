@@ -471,6 +471,10 @@ TC_FN void exec_grid_done(ExecJob& x) {
 // The first version (settle_walk; a refused event: the node walked again from D without it). TEST comparison only
 // (-DTC_CB_EXEC_LEGACY=1); its stages are not split.
 #if TC_CB_EXEC_LEGACY
+#if TC_WORM_VM
+// Its receipt leaves map one position to one row; a v2 tick takes positions past its row (its placements).
+#error "TC_CB_EXEC_LEGACY counts one position a row: not with Worm VM v2 ticks (TC_WORM_VM)"
+#endif
 template<typename A> __device__ __noinline__ void run_exec_legacy(parallel::GridGroup g) {
   using T = ExecTypes<A>;
   constexpr uint32_t H = T::H;
@@ -532,6 +536,7 @@ template<typename A> __device__ __noinline__ void run_exec_legacy(parallel::Grid
   if (!*reinterpret_cast<volatile uint32_t*>(&x.stop)) {
 #if TC_BOOK_ROOT_GRID
     // The candidate's book structure by the whole grid (validate's step), bound to this state for its root.
+    if (!R0) invalidate_checked_book();
     parallel::book::check(&c.market, &parallel::tc_root_book_work, &merkle::tc_book_checked_ok, g);
     if (!R0) merkle::tc_book_checked = &c.market;
     g.sync(); CBX_T(S_BOOK);

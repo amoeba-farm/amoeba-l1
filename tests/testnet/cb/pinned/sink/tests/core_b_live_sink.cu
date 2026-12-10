@@ -193,6 +193,7 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
       unsigned hot=choose_hot();
       if(hot==NIL) return;
       hot_slots[hot].owner=0; m.resident_hot=hot;
+      invalidate_checked_book();
       validator.stream_candidate_ptr=m.committed_state=hot_slots[hot].state;
       MARKET=id;
     }
@@ -223,9 +224,17 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
 // anchor), the root keys it was given equal the signed digest, this genesis's committee is the signed next set,
 // and the signatures verify under the previous term's hot keys, whose grants it checks against the previous
 // committee's keys (carried in the proof) and the previous genesis id, with the previous weights' quorum.
-#if TC_COLLATERAL && TC_FORMAT_B && !TC_TEST_FAUCET && !TC_MARKET_TRANSFER
+// A base-format build signs a transfer activation at a term end (activation::append); a transfer build signs a
+// registry upgrade there (activation::upgrade). Both take the registry through the same `activate` input.
+#if TC_COLLATERAL && TC_FORMAT_B && !TC_TEST_FAUCET && !TC_SPOT
 #include "core_b_transfer_activation.cuh"
 #define TC_CAN_ACTIVATE_TRANSFER 1
+#endif
+#if TC_SPOT
+// The spot market's term end (the export's market words, the grid's roll, the rolled opening's digest): one source,
+// checked on the host against spot_state.py (tests/spot_engine.cu, traffic/spot_fuzz.py). No shared USDC registry to
+// activate on a spot chain.
+#include "core_b_spot.cuh"
 #endif
 #include "core_b_live_sink/term_end.cuh"
 #endif
@@ -266,4 +275,7 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
 #endif
 #if TC_WORM_GUARD
 #include "core_b_worm_guard.cuh"
+#endif
+#if TC_WORM_VM
+#include "core_b_worm_vm.cuh"
 #endif

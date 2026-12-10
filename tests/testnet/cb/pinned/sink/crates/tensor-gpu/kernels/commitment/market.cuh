@@ -25,11 +25,60 @@ struct MarketTrees {
   Tree<LEVEL_GROUPS> levels[2];
 };
 
-#if TC_COLLATERAL
+#if TC_SPOT
+// The spot market (docs/markets.md): the 48-byte rows {base, quote,
+// base_received, base_sent, quote_received, quote_sent} under their own label (accounts-leaf/s1); the bytes are the row
+// memory, little-endian.
+static __device__ __noinline__ void accounts_leaf_words(const MarketState& m, uint32_t group, uint8_t* out) {
+  static_assert(sizeof(Balance) == 48 && offsetof(Balance, base) == 0 && offsetof(Balance, quote) == 8 &&
+                offsetof(Balance, base_received) == 16 && offsetof(Balance, base_sent) == 24 &&
+                offsetof(Balance, quote_received) == 32 && offsetof(Balance, quote_sent) == 40);
+  constexpr char domain[32] = "amoeba/tensor/accounts-leaf/s1";
+  const auto* rows = reinterpret_cast<const uint8_t*>(m.accounts + group * GROUP);
+  sha_fixed_words<1 + GROUP * 12>(domain, [&](unsigned i) {
+    return i ? sha_load_be_aligned(rows + 4 * (i - 1)) : sha_bswap32(group);
+  }, out);
+}
+TC_FN void accounts_leaf(const MarketState& m, uint32_t group, uint8_t* out) {
+#if TC_SHA_FAST
+  accounts_leaf_words(m, group, out);
+#else
+  const char domain[32] = "amoeba/tensor/accounts-leaf/s1";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); hash_u32(h, group);
+  for (uint32_t a = group * GROUP; a < (group + 1) * GROUP; ++a) {
+    const Balance& r = m.accounts[a];
+    hash_u64(h, uint64_t(r.base)); hash_u64(h, uint64_t(r.quote));
+    hash_u64(h, r.base_received); hash_u64(h, r.base_sent); hash_u64(h, r.quote_received); hash_u64(h, r.quote_sent);
+  }
+  sha_final(&h, out);
+#endif
+}
+// The spot header's fields after its label (market-state/s1, or s2 over chunked levels): market u32, executed u64,
+// total_base, total_quote u64, the grid lo, step, LOT u64 (a root names its prices, which move between terms).
+TC_FN void spot_header(Sha256& h, const MarketState& m) {
+  hash_u32(h, m.market); hash_u64(h, m.executed);
+  hash_u64(h, m.total_base); hash_u64(h, m.total_quote);
+  hash_u64(h, m.grid_lo); hash_u64(h, m.grid_step); hash_u64(h, m.grid_lot);
+  hash_u64(h, m.roll_lots[0]); hash_u64(h, m.roll_lots[1]); hash_u64(h, m.roll_ticks[0]); hash_u64(h, m.roll_ticks[1]);
+}
+#elif TC_COLLATERAL
 // Collateral (docs/markets.md): the 32-byte rows
 // {net_lots, collateral, sent, received} under their own label; the bytes are
 // the row memory, little-endian.
+static __device__ __noinline__ void accounts_leaf_words(const MarketState& m, uint32_t group, uint8_t* out) {
+  static_assert(sizeof(Balance) == 32 && offsetof(Balance, net_lots) == 0 &&
+                offsetof(Balance, collateral) == 8 && offsetof(Balance, sent) == 16 &&
+                offsetof(Balance, received) == 24);
+  constexpr char domain[32] = "amoeba/tensor/accounts-leaf/c1";
+  const auto* rows = reinterpret_cast<const uint8_t*>(m.accounts + group * GROUP);
+  sha_fixed_words<1 + GROUP * 8>(domain, [&](unsigned i) {
+    return i ? sha_load_be_aligned(rows + 4 * (i - 1)) : sha_bswap32(group);
+  }, out);
+}
 TC_FN void accounts_leaf(const MarketState& m, uint32_t group, uint8_t* out) {
+#if TC_SHA_FAST
+  accounts_leaf_words(m, group, out);
+#else
   const char domain[32] = "amoeba/tensor/accounts-leaf/c1";
   Sha256 h; sha_init(&h); sha_update(&h, domain, 32); hash_u32(h, group);
   for (uint32_t a = group * GROUP; a < (group + 1) * GROUP; ++a) {
@@ -39,6 +88,7 @@ TC_FN void accounts_leaf(const MarketState& m, uint32_t group, uint8_t* out) {
     hash_u64(h, m.accounts[a].received);
   }
   sha_final(&h, out);
+#endif
 }
 #else
 TC_FN void accounts_leaf(const MarketState& m, uint32_t group, uint8_t* out) {
@@ -134,9 +184,9 @@ static __device__ __noinline__ uint32_t pack_level_message(const MarketState& m,
 // so no inline helper with a scratch buffer runs while a caller's array is live
 // (the CUDA 12.8/12.9 hazard). The one local array, queue_root_v3's peaks, lives
 // in that out-of-line function's own frame and is passed only to out-of-line hashers.
-TC_CONST char CHUNK_DOMAIN_V3[32] = "amoeba/tensor/level-chunk/v3";
+alignas(4) TC_CONST char CHUNK_DOMAIN_V3[32] = "amoeba/tensor/level-chunk/v3";
 TC_CONST char QUEUE_NODE_DOMAIN_V3[32] = "amoeba/tensor/queue-node/v3";
-TC_CONST char LEVELS_LEAF_DOMAIN_V3[32] = "amoeba/tensor/levels-leaf/v3";
+alignas(4) TC_CONST char LEVELS_LEAF_DOMAIN_V3[32] = "amoeba/tensor/levels-leaf/v3";
 #ifdef TC_BREAK_CHUNKED_OLD_LABEL
 // Broken build (tests/chunked_levels_mutations.py old-label): the v3 leaves under b1's label.
 TC_CONST char MARKET_DOMAIN_B2[32] = "amoeba/tensor/market-state/b1";
@@ -335,7 +385,16 @@ static __device__ __noinline__ bool market_root(const MarketState& m, MarketTree
 #if TC_FORMAT_B
   // Format B (plan I4): the header without the market digest, under its own
   // domain. A pure function of the state; a consumer pairs it with the node id (D7).
-#if TC_CHUNKED_LEVELS && TC_COLLATERAL
+#if TC_SPOT && TC_CHUNKED_LEVELS
+  // The spot market over chunked levels: market-state/s2, s1's header over the s1 account leaves and b2's v3 levels.
+  const char domain[32] = "amoeba/tensor/market-state/s2";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_SPOT
+  // The spot market (amba-spot design section 4 item 3): market-state/s1, format B's header with both assets'
+  // totals and the grid, over the s1 account leaves and the v2 level leaves.
+  const char domain[32] = "amoeba/tensor/market-state/s1";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_CHUNKED_LEVELS && TC_COLLATERAL
   // Chunked levels with collateral (docs/state-commitments.md): market-state/c2,
   // c1's header (with the total) over c1's account leaves and b2's v3 level leaves.
   const char domain[32] = "amoeba/tensor/market-state/c2";
@@ -403,7 +462,15 @@ static __device__ __noinline__ bool market_root_stream(const MarketState& m, uin
 #if TC_FORMAT_B
   // Format B (plan I4): the header without the market digest, under its own
   // domain. A pure function of the state; a consumer pairs it with the node id (D7).
-#if TC_CHUNKED_LEVELS && TC_COLLATERAL
+#if TC_SPOT && TC_CHUNKED_LEVELS
+  // The spot market over chunked levels: market-state/s2 (as market_root above).
+  const char domain[32] = "amoeba/tensor/market-state/s2";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_SPOT
+  // The spot market: market-state/s1 (as market_root above).
+  const char domain[32] = "amoeba/tensor/market-state/s1";
+  Sha256 h; sha_init(&h); sha_update(&h, domain, 32); spot_header(h, m);
+#elif TC_CHUNKED_LEVELS && TC_COLLATERAL
   // Chunked levels with collateral (docs/state-commitments.md): market-state/c2,
   // c1's header (with the total) over c1's account leaves and b2's v3 level leaves.
   const char domain[32] = "amoeba/tensor/market-state/c2";
@@ -649,14 +716,21 @@ static __device__ __noinline__ void refresh_market_forest(const MarketState& m, 
 // orders sit in memory does not matter, as in the leaf itself. The walk is
 // bounded, so a broken list ends as "different" and the root's own structure
 // check then refuses the state.
+TC_FN bool same_account(const MarketState& a, const MarketState& b, uint32_t i) {
+  const auto& x = a.accounts[i];
+  const auto& y = b.accounts[i];
+#if TC_SPOT
+  return x.base == y.base && x.quote == y.quote && x.base_received == y.base_received && x.base_sent == y.base_sent &&
+         x.quote_received == y.quote_received && x.quote_sent == y.quote_sent;
+#elif TC_COLLATERAL
+  return x.net_lots == y.net_lots && x.collateral == y.collateral && x.sent == y.sent && x.received == y.received;
+#else
+  return x.net_lots == y.net_lots && x.cash_ticks == y.cash_ticks;
+#endif
+}
 TC_FN bool same_accounts(const MarketState& a, const MarketState& b, uint32_t group) {
   for (uint32_t i = group * GROUP; i < (group + 1) * GROUP; ++i)
-#if TC_COLLATERAL
-    if (a.accounts[i].net_lots != b.accounts[i].net_lots || a.accounts[i].collateral != b.accounts[i].collateral ||
-        a.accounts[i].sent != b.accounts[i].sent || a.accounts[i].received != b.accounts[i].received) return false;
-#else
-    if (a.accounts[i].net_lots != b.accounts[i].net_lots || a.accounts[i].cash_ticks != b.accounts[i].cash_ticks) return false;
-#endif
+    if (!same_account(a, b, i)) return false;
   return true;
 }
 TC_FN bool same_levels(const MarketState& a, const MarketState& b, uint32_t side, uint32_t group) {
@@ -704,12 +778,25 @@ TC_FN void kept_copy(const Kept& from, Kept& to, Group group) {
 template<typename Group>
 TC_FN void kept_derive(const MarketState& parent, const Kept& from, const MarketState& child, Kept& to,
                        Group group, bool market_leaves_unchanged = false,
-                       const BookJump* opening_ends = nullptr, const uint32_t* opening_owners = nullptr) {
+                       const BookJump* opening_ends = nullptr, const uint32_t* opening_owners = nullptr,
+                       bool child_has_parent_kept = false, const uint32_t* active_accounts = nullptr,
+                       uint32_t active_count = 0) {
   const uint32_t rank = group.rank(), size = group.size();
-  kept_copy(from, to, group);
-  group.sync(); // `to` is a copy of `from`: it describes the parent, or nothing
-  uint32_t leaves = market_leaves_unchanged ? 0 : ACCOUNT_GROUPS + 2 * LEVEL_GROUPS;
+  if (!child_has_parent_kept) {
+    kept_copy(from, to, group);
+    group.sync();
+  }
+  const uint32_t accounts = market_leaves_unchanged ? 0 : active_accounts ? active_count : ACCOUNTS;
+  for (uint32_t i = rank; i < accounts; i += size) {
+    const uint32_t account = active_accounts ? active_accounts[i] : i;
+    if (!same_account(parent, child, account)) {
+      const uint32_t leaf = account / GROUP;
+      atomicOr(reinterpret_cast<unsigned long long*>(&to.trees.accounts.dirty[leaf / 64]), 1ull << (leaf % 64));
+    }
+  }
+  uint32_t leaves = market_leaves_unchanged ? 0 : 2 * LEVEL_GROUPS;
 #if TC_CB_PARALLEL_KEPT_SLOTS
+  static_assert((ORDERS & (ORDERS - 1u)) == 0);
   if (opening_ends && !market_leaves_unchanged) {
     // A list with the same head, unchanged next links on its opening path,
     // and identical payload at every such slot has the same FIFO hash input.
@@ -728,21 +815,16 @@ TC_FN void kept_derive(const MarketState& parent, const Kept& from, const Market
       const auto& a = parent.orders[slot];
       const auto& b = child.orders[slot];
       if (a.next == b.next && a.position == b.position && a.account == b.account && a.remaining == b.remaining) continue;
-      const uint32_t level = opening_owners[opening_ends[slot] & 0x7fffffffu];
+      const uint32_t level = opening_owners[opening_ends[slot] & (ORDERS - 1u)];
       if (level < 2 * TICKS) dirty_level(level);
     }
-    leaves = ACCOUNT_GROUPS; // Account balances still take the ordinary comparison.
+    leaves = 0;
   }
 #endif
   for (uint32_t leaf = rank; leaf < leaves; leaf += size) {
-    if (leaf < ACCOUNT_GROUPS) {
-      if (!same_accounts(parent, child, leaf))
-        atomicOr((unsigned long long*)&to.trees.accounts.dirty[leaf / 64], 1ull << (leaf % 64));
-    } else {
-      uint32_t side = (leaf - ACCOUNT_GROUPS) / LEVEL_GROUPS, g = (leaf - ACCOUNT_GROUPS) % LEVEL_GROUPS;
-      if (!same_levels(parent, child, side, g))
-        atomicOr((unsigned long long*)&to.trees.levels[side].dirty[g / 64], 1ull << (g % 64));
-    }
+    const uint32_t side = leaf / LEVEL_GROUPS, g = leaf % LEVEL_GROUPS;
+    if (!same_levels(parent, child, side, g))
+      atomicOr(reinterpret_cast<unsigned long long*>(&to.trees.levels[side].dirty[g / 64]), 1ull << (g % 64));
   }
   group.sync(); // still describes the parent, with every leaf the child changed marked
   if (!rank) {

@@ -22,24 +22,37 @@ struct Sha256 {
 
 TC_FN uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
-#if defined(TC_SHA_FAST) && TC_SHA_FAST
-// TC_SHA_FAST: the same SHA-256 (same struct, same bytes out) with full
-// 64-byte blocks compressed straight from the input (no byte-by-byte copy into the buffer), the
-// message schedule in 16 registers and the rounds unrolled; out of line, one copy of the code. The
-// dispatching lane hashes on one thread (message ids, leaves, records), where the byte loop of
-// sha_update, not the compression, was most of the cost (engine record P4.3: 25.9 -> ~2-3 us a request).
-static __device__ __noinline__ void sha_compress(uint32_t* hs, const uint8_t* p) {
-  const bool aligned = !(reinterpret_cast<uintptr_t>(p) & 3);
+TC_FN uint32_t sha_bswap32(uint32_t x) {
+#ifdef __CUDA_ARCH__
+  return __byte_perm(x, 0, 0x0123);
+#else
+  return __builtin_bswap32(x);
+#endif
+}
+
+// Input points at four aligned bytes of object representation. The alias
+// type keeps the load a single word even when the original object is bytes.
+TC_FN uint32_t sha_load_be_aligned(const void* ptr) {
+#ifdef __CUDA_ARCH__
+  using AliasWord = uint32_t __attribute__((may_alias));
+  return sha_bswap32(*static_cast<const AliasWord*>(ptr));
+#else
+  uint32_t word;
+  memcpy(&word, ptr, sizeof(word));
+  return sha_bswap32(word);
+#endif
+}
+
+TC_FN uint32_t sha_load_be(const void* ptr) {
+  const auto* p = static_cast<const uint8_t*>(ptr);
+  if (!(reinterpret_cast<uintptr_t>(p) & 3)) return sha_load_be_aligned(p);
+  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+
+static __device__ __forceinline__ void sha_compress_words(uint32_t hs[8], const uint32_t w_in[16]) {
   uint32_t w[16];
 #pragma unroll
-  for (int i = 0; i < 16; ++i) {
-    if (aligned) {
-      const uint32_t x = *reinterpret_cast<const uint32_t*>(p + 4 * i);
-      w[i] = x << 24 | (x & 0xff00) << 8 | (x >> 8 & 0xff00) | x >> 24;
-    } else {
-      w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | (uint32_t)p[4 * i + 3];
-    }
-  }
+  for (int i = 0; i < 16; ++i) w[i] = w_in[i];
   uint32_t a = hs[0], b = hs[1], c = hs[2], d = hs[3], e = hs[4], f = hs[5], g = hs[6], h = hs[7];
 #pragma unroll
   for (int i = 0; i < 64; ++i) {
@@ -55,6 +68,58 @@ static __device__ __noinline__ void sha_compress(uint32_t* hs, const uint8_t* p)
     h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
   }
   hs[0] += a; hs[1] += b; hs[2] += c; hs[3] += d; hs[4] += e; hs[5] += f; hs[6] += g; hs[7] += h;
+}
+
+// Fixed whole-word messages. The first eight words are the zero-padded domain.
+// Payload supplies SHA-order words. All schedule indices become constants.
+template<unsigned Words, class Domain, class Payload>
+static __device__ __forceinline__ void sha_fixed_words(const Domain (&domain)[32], Payload payload, uint8_t* out) {
+  constexpr unsigned end = 8 + Words, blocks = (end + 3 + 15) / 16;
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  auto compress = [&](unsigned block) {
+    uint32_t w[16];
+#pragma unroll
+    for (unsigned j = 0; j < 16; ++j) {
+      const unsigned at = 16 * block + j;
+      if (at < 8) {
+        const auto* d = domain + 4 * (j % 8);
+        w[j] = uint32_t(d[0]) << 24 | uint32_t(d[1]) << 16 | uint32_t(d[2]) << 8 | uint32_t(d[3]);
+      } else if (at < end) w[j] = payload(at - 8);
+      else if (at == end) w[j] = 0x80000000u;
+      else w[j] = at == blocks * 16 - 1 ? end * 32 : 0;
+    }
+    sha_compress_words(h, w);
+  };
+  if constexpr (blocks == 2) {
+    compress(0);
+    compress(1);
+  } else if constexpr (blocks == 3) {
+    compress(0);
+    compress(1);
+    compress(2);
+  } else {
+#pragma unroll 1
+    for (unsigned block = 0; block < blocks; ++block) compress(block);
+  }
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const uint32_t word = sha_bswap32(h[i]);
+    memcpy(out + 4 * i, &word, sizeof(word));
+  }
+}
+
+#if defined(TC_SHA_FAST) && TC_SHA_FAST
+// TC_SHA_FAST: the same SHA-256 (same struct, same bytes out) with full
+// 64-byte blocks compressed straight from the input (no byte-by-byte copy into the buffer), the
+// message schedule in 16 registers and the rounds unrolled; out of line, one copy of the code. The
+// dispatching lane hashes on one thread (message ids, leaves, records), where the byte loop of
+// sha_update, not the compression, was most of the cost (engine record P4.3: 25.9 -> ~2-3 us a request).
+static __device__ __noinline__ void sha_compress(uint32_t* hs, const uint8_t* p) {
+  uint32_t w[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) w[i] = sha_load_be(p + 4 * i);
+  sha_compress_words(hs, w);
 }
 
 TC_FN void sha_block(Sha256* s, const uint8_t* p) { sha_compress(s->h, p); }
@@ -173,52 +238,77 @@ TC_FN void sha_final(Sha256* s, uint8_t* out) {
 // with each message word read 4 bytes at a time where b is 4-aligned and the schedule in registers
 // (sha_update copies byte by byte into a buffer in local memory). Out of line: one copy of the code.
 static __device__ __noinline__ void sha_domain_words(const uint8_t* domain, const uint8_t* b, uint32_t n, uint8_t* out) {
-  const uint64_t L = 32ull + n;
-  const uint64_t blocks = (L + 9 + 63) / 64;
-  const bool aligned = !(reinterpret_cast<uintptr_t>(b) & 3);
-  uint32_t d[8];
-  for (int i = 0; i < 8; ++i)
-    d[i] = uint32_t(domain[4 * i]) << 24 | uint32_t(domain[4 * i + 1]) << 16 | uint32_t(domain[4 * i + 2]) << 8 | domain[4 * i + 3];
+  // Index words so even the padded end of a UINT32_MAX-byte payload fits.
+  const uint32_t blocks = n / 64 + (n % 64 + 32 + 9 + 63) / 64;
+  const uint64_t bits = (uint64_t(n) + 32) * 8;
   uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-  for (uint64_t blk = 0; blk < blocks; ++blk) {
+  for (uint32_t blk = 0; blk < blocks; ++blk) {
     uint32_t w[16];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      const uint64_t k = blk * 64 + 4 * i;
-      uint32_t v;
-      if (k < 32) v = d[k / 4];
-      else if (k + 4 <= L && aligned) {
-        const uint32_t x = *reinterpret_cast<const uint32_t*>(b + (k - 32));
-        v = x << 24 | (x & 0xff00) << 8 | (x >> 8 & 0xff00) | x >> 24;
-      } else {
-        v = 0;
-        for (uint32_t t = 0; t < 4; ++t) {
-          const uint64_t q = k + t;
-          const uint32_t byte = q < L ? b[q - 32] : q == L ? 0x80u : 0u;
-          v = v << 8 | byte;
-        }
-      }
-      w[i] = v;
+    for (unsigned i = 0; i < 16; ++i) {
+      const uint32_t at = blk * 16 + i;
+      if (at < 8) w[i] = sha_load_be(domain + at * 4);
+      else if (at - 8 < n / 4) w[i] = sha_load_be(b + (at - 8) * 4);
+      else if (at - 8 == n / 4) {
+        uint32_t v = 0x80000000u >> ((n % 4) * 8);
+        for (uint32_t t = 0; t < n % 4; ++t)
+          v |= uint32_t(b[(n & ~3u) + t]) << (24 - t * 8);
+        w[i] = v;
+      } else w[i] = 0;
     }
-    if (blk + 1 == blocks) { w[14] = uint32_t(L * 8 >> 32); w[15] = uint32_t(L * 8); }
-    uint32_t a = h[0], bb = h[1], c = h[2], dd = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-#pragma unroll
-    for (int i = 0; i < 64; ++i) {
-      uint32_t wi;
-      if (i < 16) wi = w[i];
-      else {
-        const uint32_t x = w[(i - 15) & 15], y = w[(i - 2) & 15];
-        const uint32_t s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3), s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
-        wi = w[i & 15] = w[i & 15] + s0 + w[(i - 7) & 15] + s1;
-      }
-      const uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + wi;
-      const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c));
-      hh = g; g = f; f = e; e = dd + t1; dd = c; c = bb; bb = a; a = t1 + t2;
-    }
-    h[0] += a; h[1] += bb; h[2] += c; h[3] += dd; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    if (blk + 1 == blocks) { w[14] = uint32_t(bits >> 32); w[15] = uint32_t(bits); }
+    sha_compress_words(h, w);
   }
-  for (int i = 0; i < 8; ++i) {
-    out[4 * i] = uint8_t(h[i] >> 24); out[4 * i + 1] = uint8_t(h[i] >> 16); out[4 * i + 2] = uint8_t(h[i] >> 8); out[4 * i + 3] = uint8_t(h[i]);
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const uint32_t word = sha_bswap32(h[i]);
+    memcpy(out + 4 * i, &word, sizeof(word));
+  }
+}
+
+// Both inputs store the original message bytes in aligned little-endian words.
+// Complete payload blocks feed the compressor directly, with no per-word tests.
+static __device__ __noinline__ void sha_domain_words_aligned(const uint32_t domain_w[8], const uint32_t* words,
+                                                              uint32_t word_count, uint8_t* out) {
+  const uint64_t bits = (uint64_t(word_count) + 8) * 32;
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  const uint32_t pad_block = word_count / 16 + (word_count % 16 + 8) / 16;
+  const uint32_t pad_word = (word_count + 8) % 16;
+  const uint32_t last = pad_block + (pad_word >= 14);
+  for (uint32_t block = 0; block <= last; ++block) {
+    uint32_t w[16];
+    if (block < pad_block) {
+      // On the first full block the low half comes from the domain.
+      const uint32_t* lo = block ? words + (block * 16 - 8) : domain_w;
+#pragma unroll
+      for (unsigned j = 0; j < 8; ++j) {
+        w[j] = sha_load_be_aligned(lo + j);
+        w[j + 8] = sha_bswap32(words[block * 16 + j]);
+      }
+    } else if (block == pad_block) {
+      // Clamp padding lanes to a readable word; masks select their canonical
+      // values without a branch per word. An empty payload needs no readable bytes.
+      const auto* input = word_count ? words : domain_w;
+      const uint32_t limit = word_count ? word_count - 1 : 0;
+      const auto* lo = block ? input : domain_w;
+      const uint32_t base = block ? block * 16 - 8 : 0, lo_limit = block ? limit : 7;
+#pragma unroll
+      for (unsigned j = 0; j < 16; ++j) {
+        const auto* p = j < 8 ? lo + min(base + j, lo_limit) : input + min(block * 16 + j - 8, limit);
+        const uint32_t v = sha_load_be_aligned(p);
+        w[j] = (v & (0u - uint32_t(j < pad_word))) | (uint32_t(j == pad_word) << 31);
+      }
+    } else {
+#pragma unroll
+      for (unsigned j = 0; j < 16; ++j) w[j] = 0;
+    }
+    if (block == last) { w[14] = uint32_t(bits >> 32); w[15] = uint32_t(bits); }
+    sha_compress_words(h, w);
+  }
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const uint32_t word = sha_bswap32(h[i]);
+    memcpy(out + 4 * i, &word, sizeof(word));
   }
 }
 #endif

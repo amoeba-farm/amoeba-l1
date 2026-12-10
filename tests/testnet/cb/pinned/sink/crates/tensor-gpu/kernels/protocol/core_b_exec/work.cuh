@@ -17,12 +17,7 @@ template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN const uint32_t* order_grants(const auth::State<R,S,H>&, GrantOrder<S>&, parallel::GridGroup) {
   return nullptr;
 }
-template<uint32_t R, uint32_t S> struct AuthorityMessage {
-  static constexpr uint32_t ROOT_WORDS = 0;
-  uint8_t digest[32];
-  uint32_t invalid, sealed;
-  auth::AuthForestChanged<R,S> changed;
-};
+#include "authority_tiles.cuh"
 #else
 __host__ __device__ constexpr uint32_t grant_sort_width(uint32_t count) {
   uint32_t width = 1;
@@ -82,6 +77,13 @@ template<uint32_t R, uint32_t S> struct AuthorityMessage {
   uint32_t invalid, sealed;
 };
 #endif
+
+// Prepared short waves leave their seal to the ordinary commitment lane.
+template<class Packet>
+TC_FN bool exec_short_seal(uint32_t prepared_slots, uint32_t sessions, uint32_t lanes) {
+  const uint32_t words = 2 + Packet::ROOT_WORDS + sessions * auth::AUTHORITY_SESSION_WORDS;
+  return prepared_slots && sha_domain_blocks(words) <= 32 && merkle::ACCOUNT_GROUPS <= lanes / 32;
+}
 
 #if !TC_AUTH_MERKLE_AUTHORITY
 // Serialize independent records into the canonical little-endian stream.
@@ -316,6 +318,9 @@ template<uint32_t H, uint32_t R, uint32_t S> struct alignas(16) ExecScratch {
   uint32_t rolling_frames_ready;
 #endif
   parallel::FalconQueue<H> falcon_queue;
+#if TC_CB_CHECKED_BOOK_CACHE
+  uint32_t root_book_checked_ok;
+#endif
 };
 template<typename A> struct ExecTypes {
 #if TC_CB_100K_SCALE
@@ -343,7 +348,11 @@ template<typename A> TC_FN const auto& actor_genesis(const A& a) {
 }
 __device__ void* tc_cb_replay;   // ExecTypes<Validator>::Work
 __device__ void* tc_cb_scratch;  // ExecTypes<Validator>::Scratch
-TC_FN void exec_attach(void* replay, void* scratch) { tc_cb_replay = replay; tc_cb_scratch = scratch; }
+TC_FN void exec_attach(void* replay, void* scratch) {
+  invalidate_checked_book();
+  tc_cb_replay = replay;
+  tc_cb_scratch = scratch;
+}
 #if TC_WORM_VIEW
 // The worm view (tensor/worm/README.md): a sequence word, odd while the committed state a model reads
 // (live_committed) is being replaced and even otherwise. The model runtime reads it before and after
@@ -442,6 +451,26 @@ struct CopyAheadWorkers {
   TC_FN uint32_t size() const { return (gridDim.x - 1) * blockDim.x; }
 };
 #endif
+// Banks and member offsets can be eight-aligned. Peel a shared half-vector
+// at either end, and retain the word copy when the addresses differ mod 16.
+TC_FN void copy_bank_span(const void* from, void* to, size_t bytes, unsigned rank, unsigned lanes) {
+  auto* dst = static_cast<uint64_t*>(to);
+  const auto* src = static_cast<const uint64_t*>(from);
+  if ((reinterpret_cast<uintptr_t>(src) ^ reinterpret_cast<uintptr_t>(dst)) & 15) {
+    for (size_t i = rank; i < bytes / 8; i += lanes) dst[i] = src[i];
+    return;
+  }
+  if (bytes && (reinterpret_cast<uintptr_t>(src) & 8)) {
+    if (!rank) *dst = *src;
+    ++src;
+    ++dst;
+    bytes -= 8;
+  }
+  const auto* vectors = reinterpret_cast<const uint4*>(src);
+  auto* out = reinterpret_cast<uint4*>(dst);
+  for (size_t i = rank; i < bytes / 16; i += lanes) out[i] = vectors[i];
+  if (!rank && (bytes & 8)) dst[bytes / 8 - 1] = src[bytes / 8 - 1];
+}
 // Both banks already hold device-owned state. A point table is a canonical,
 // immutable function of the full key, so a target bank can keep its table
 // when it already has that key. Everything admission mutates is copied.
@@ -460,17 +489,12 @@ __device__ __noinline__ void copy_live_bank(const auth::State<R,S,H>& from, auth
                 sizeof(auth::Session) % 8 == 0);
   const uint32_t count = from.session_count, rank = g.rank(), lanes = g.size();
   if (count > S || blockDim.x % 32) { auth::copy_state(from, to, g); return; }
-  const auto* input = reinterpret_cast<const uint64_t*>(&from);
-  auto* output = reinterpret_cast<uint64_t*>(&to);
-  for (uint32_t i = rank; i < before / 8; i += lanes) output[i] = input[i];
-  for (uint32_t i = after / 8 + rank; i < sizeof(State) / 8; i += lanes) output[i] = input[i];
+  copy_bank_span(&from, &to, before, rank, lanes);
+  copy_bank_span(reinterpret_cast<const uint8_t*>(&from) + after,
+                 reinterpret_cast<uint8_t*>(&to) + after, sizeof(State) - after, rank, lanes);
 
 #if TC_CB_LAZY_KEY_TABLES
-  static_assert(sizeof(auth::Session) % 8 == 0);
-  const uint32_t session_words = count * (sizeof(auth::Session) / 8);
-  const auto* s_in = reinterpret_cast<const uint64_t*>(from.sessions);
-  auto* s_out = reinterpret_cast<uint64_t*>(to.sessions);
-  for (uint32_t i = rank; i < session_words; i += lanes) s_out[i] = s_in[i];
+  copy_bank_span(from.sessions, to.sessions, size_t(count) * sizeof(auth::Session), rank, lanes);
 #else
   const uint32_t lane = rank % 32;
   for (uint32_t slot = rank / 32; slot < count; slot += lanes / 32) {
@@ -483,9 +507,7 @@ __device__ __noinline__ void copy_live_bank(const auth::State<R,S,H>& from, auth
               crypto::ed25519::fast::matches(opening.key, 32, candidate.table);
     }
     const uint32_t bytes = __shfl_sync(0xffffffffu, reuse ? header : session_bytes, 0);
-    const auto* src = reinterpret_cast<const uint64_t*>(&opening);
-    auto* dst = reinterpret_cast<uint64_t*>(&candidate);
-    for (uint32_t i = lane; i < bytes / 8; i += 32) dst[i] = src[i];
+    copy_bank_span(&opening, &candidate, bytes, lane, 32);
   }
 #endif
   // Slots outside session_count have no semantic contents. A later grant

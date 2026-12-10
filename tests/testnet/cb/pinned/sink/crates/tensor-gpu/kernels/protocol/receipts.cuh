@@ -414,6 +414,9 @@ TC_FN bool receipt_kind_known(uint32_t kind) {
 #if TC_MARKET_TRANSFER
   if (kind == 13u) return true;
 #endif
+#if TC_SPOT
+  if (kind == 23u) return true;   // a spot market's observed AMBA (bridge_chain.cuh, kind 12's form)
+#endif
   if (kind == 12u) return true;
   // A grant naming its scheme (auth_wire.cuh GRANT_KEYED; docs/keys-and-identity.md).
   if (kind == auth::GRANT_KEYED) return true;
@@ -421,6 +424,13 @@ TC_FN bool receipt_kind_known(uint32_t kind) {
   if (kind == auth::SLH_PART || kind == auth::ROOT_CHANGE || kind == auth::OPEN_PAIR) return true;
 #if TC_WORM_GUARD
   if (kind == worm::WORM_KIND || kind == worm::PLACE_KIND) return true;
+#endif
+#if TC_WORM_VM
+  // Worm VM v2 (auth_wire.cuh 19-22): parts, registrations, controls and the leader's TICK rows (with their
+  // placements' positions).
+  if (auth::worm_vm_kind(kind)) return true;
+  // WORM_FUND (23): bridged AMBA into an owner's worm-stake funds (docs/worm.md).
+  if (kind == auth::WORM_FUND) return true;
 #endif
   return kind == auth::CASH;
 }

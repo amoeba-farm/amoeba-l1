@@ -93,6 +93,10 @@ Rules: [markets.md](markets.md).
 | Parallel admission and replay | `sink/K/parallel/admit.cuh`, `sink/K/parallel/history.cuh` | `settle_walk` |
 | Close and settlement on the card | `sink/crates/tensor-gpu/settle/settle.cuh`, `sink/crates/tensor-gpu/settle/chain.cuh` | `settle_pass`, `co_payout`, `settle_scalar`, `credit_settle` |
 | The house maker's credit line | `sink/K/tc.cuh`, `sink/crates/tensor-gpu/settle/chain.cuh`; pool service `model/src/credit.rs` | `credit_withdraw`, `credit_settle`, `Pool` |
+| The AMBA/USDC spot market ([markets.md](markets.md)) | `sink/K/tc/market.cuh`, `sink/tests/core_b_spot.cuh`; replay `tests/testnet/cb/traffic/oracle.py`; service `tests/testnet/cb/service/service_spot.py`; driver `tests/testnet/cb/pinned/bundle/driver/spot_state.py` | `TC_SPOT`, `spot_free_quote`, `spot_roll_tick`, `roll`, `export_market`, `opening_market`, `SpotBook`, `SpotMarket` |
+| USDC between markets (shared USDC) | `sink/K/transfer.cuh`, `sink/K/protocol/bridge_chain.cuh`, `sink/tests/core_b_transfer_activation.cuh`; service `tests/testnet/cb/service/shared_usdc.py` | `TC_MARKET_TRANSFER`, `advance_out`, `transfer_refusal`, `apply_transfer_credit`, `upgrade` |
+| Quarter markets: names, listing ahead, the credit pool's split | `tests/testnet/cb/service/service.py`, `oracle_gateway.py`, `service_api.py`, `credit_gateway.py`; `model/src/credit.rs` | `market_name`, `trading_opens`, `not_trading`, `lister`, `open` |
+| Tiled Merkle trees and the book check carried between ranges (consensus-identical execution speed work) | `sink/K/protocol/core_b_window_tree_tiled.cuh`, `sink/K/protocol/core_b_checked_book.cuh`, `sink/K/protocol/core_b_exec/authority_tiles.cuh` | `CheckedBookCache`, each file's header comment |
 
 ## State roots, receipts, row proofs, checkpoints
 
@@ -135,8 +139,10 @@ Rules: [oracle.md](oracle.md); the channel brief is `heads/docs/lta-spec.md`.
 | The gateway's oracle side | `tests/testnet/cb/service/oracle_gateway.py` | `ChainOracle`, `apply_import`, `apply_mark` |
 | Handing checked values to the card | `tests/testnet/cb/pinned/bundle/driver/oracle_ring.py` | `Ring`, `RingFile` |
 | Imports checked on the card | `sink/crates/tensor-gpu/settle/chain.cuh`, `sink/crates/tensor-gpu/settle/chain_auth.cuh` | `ring_check`, `import_request`, `apply_import` |
+| Board definitions: what a board measures, as data | `model/src/board.rs`, `model/boards/`; `tests/testnet/cb/service/oracle_gateway.py`, `index_feed.py` | `BoardDef`, `setup`, `board_for`, `adopt_board`, `FETCHERS`, `BoardSource` |
+| The house's revenue into its market's board | `sink/crates/tensor-gpu/settle/chain.cuh`; `tests/testnet/cb/service/house_revenue.py`; `model/src/oracle/rewards.rs`, `model/src/user.rs` | `house_revenue`, `house_revenue_reason`, `Sweeper`, `revenue_submission` |
 
-## The house worm (maker slot 0)
+## Worms: the house worm (maker slot 0) and the Worm VM v2
 
 Rules: [worm.md](worm.md).
 
@@ -147,7 +153,10 @@ Rules: [worm.md](worm.md).
 | The model runtime | `worm/worm.cu` | `worm_init`, `worm_tick`, `Mailbox` |
 | Loading it into a validator process | `tests/testnet/cb/pinned/bundle/driver/worm_host.py` | `Worm`, `Mailbox` |
 | Installing the house worm from the service | `tests/testnet/cb/service/house_worm.py` | `HouseWorm`, `Guard`, `install` |
-| Worm VM v2 (reference only, not in production) | `crates/tensor-worm-vm/src/vm.rs`, `crates/tensor-gpu/kernels/worm_vm/worm_vm.cuh`, `worm_vm_sdk/worm_sdk.py` | Each file's header comment |
+| Worm VM v2: the machine (reference and CUDA) | `crates/tensor-worm-vm/src/vm.rs`, `crates/tensor-gpu/kernels/worm_vm/worm_vm.cuh`, `worm_vm_sdk/worm_sdk.py` | Each file's header comment |
+| Worm VM v2 on the chain: the bank, the tick, the wire | `sink/crates/tensor-gpu/worm_vm/coreb/` (`bank.cuh`, `tick.cuh`, `wire.cuh`, `carry.cuh`), Rust reference `crates/tensor-worm-vm/src/coreb/`, `crates/tensor-gpu/kernels/worm_vm/coreb/API.md` | `fund`, `owner_ops`, `registry`, `control` |
+| Worm VM v2 requests and proofs in the execution module | `sink/crates/tensor-gpu/worm/worm_vm_auth.cuh`, `worm_vm_fund.cuh`, `worm_vm_proof.cuh`, `sink/tests/core_b_worm_vm.cuh` | `apply_worm_vm_fund`, `fund_refusal` |
+| Worm VM v2 in the driver and the service | `tests/testnet/cb/pinned/bundle/driver/worm_vm_host.py`, `worm_vm_section.py`; `tests/testnet/cb/service/service_market.py` | `WormVm` |
 
 ## Host side: network, driver, key holders
 
@@ -294,7 +303,7 @@ definitions, so either one can be imported first. `Checkpointer` stays in `cb_li
 ## The service's modules
 
 `tests/testnet/cb/service/service.py` is the service's entry point (`python3 service.py ...`, run by `start.sh`).
-Its code is split across six modules beside it; `service.py` imports each one and re-exports every name, so
+Its code is split across six modules beside it (the spot market's and the revenue sender's are two more); `service.py` imports each one and re-exports every name, so
 `import service` gives the whole service as one namespace. Class `Chain` is defined in `service.py` from two halves
 (`ChainLink`, `ChainTerms`) that hold its methods.
 
@@ -307,6 +316,9 @@ Its code is split across six modules beside it; `service.py` imports each one an
 | `service_terms.py` | ~1.2k lines | `Chain`'s genesis, term start and end, the next term's opening state, halts, restart recovery (class `ChainTerms`) | `start_term`, `end_term`, `chain_state`, `resume_point`, `replay_market` |
 | `service_api.py` | ~1k lines | The HTTP API's logic (class `Api`) | `market_view`, `account`, `relay`, `withdraw`, `faucet` |
 | `service_http.py` | ~0.4k lines | The HTTP handlers and the server | `Handler`, `route`, `do_POST`, `stream` |
+| `service_spot.py` | ~0.5k lines | The AMBA/USDC spot market's replay and API shapes | `SpotMarket` |
+| `service_guard.py` | ~0.4k lines | Gateway admission limits: per-term budgets kept below the chain's per-term pools, per-account caps on shared tables | `Guard`, `guard_of` |
+| `house_revenue.py` | ~0.1k lines | The house's revenue sender (`OP_HOUSE_REVENUE`) | `Sweeper` |
 ### The actor's pieces (`protocol/actor/`)
 
 `actor.cuh` (about 8.8k lines, in `ordering/K/protocol/` and `sink/K/protocol/`) is now a short list of includes. Its

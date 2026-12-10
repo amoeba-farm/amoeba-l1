@@ -58,6 +58,9 @@ static __shared__ union RangeWorkspace {
     RangeBuffers market;
   } walk;
   uint16_t falcon_tile[8][1024];
+  struct {
+    uint8_t cur[64][32], nxt[32][32];
+  } tree;
 } range_workspace;
 #endif
 static_assert(HSIZE >= 2 * ORDERS, "load at most one half");
@@ -182,12 +185,13 @@ TC_FN void index_insert_position(IndexScratch* ws, uint32_t slot, uint64_t posit
   }
 }
 #endif
+template<bool Insert = true>
 TC_FN void index_insert_levels(const MarketState* m, IndexScratch* ws, uint32_t t, uint32_t step) {
   for (uint32_t l = t; l < 2 * TICKS; l += step) {
     const uint32_t side = l / TICKS, price = l % TICKS;
     for (uint32_t s = m->levels[side][price].head; s != NIL; s = m->orders[s].next) {
       ws->where[s] = uint16_t(side << 10 | price);
-      index_insert_position(ws, s, m->orders[s].position);
+      if constexpr (Insert) index_insert_position(ws, s, m->orders[s].position);
     }
   }
 }
@@ -200,17 +204,22 @@ TC_FN void index_insert_levels(const MarketState* m, IndexScratch* ws, uint32_t 
 // slot as index_insert_levels; only the probe order of the table may differ, and no lookup or
 // backward-shift removal depends on it. Valid only for the book the map was made of, unchanged.
 static_assert(TICKS == 1024, "a level number side * TICKS + price is where's side << 10 | price");
+template<bool Insert = true>
 TC_FN void index_insert_slots(const MarketState* m, IndexScratch* ws, const BookJump* map_end, const uint32_t* map_owner,
                               uint32_t t, uint32_t step) {
+  static_assert((ORDERS & (ORDERS - 1u)) == 0);
   for (uint32_t s = t; s < ORDERS; s += step) {
-    const uint32_t L = map_owner[map_end[s] & 0x7fffffffu];
-    if (L >= 2 * TICKS) continue;
+    const uint32_t L = map_owner[map_end[s] & (ORDERS - 1u)];
+    if (L >= 2 * TICKS) {
+      if constexpr (!Insert) ws->where[s] = UINT16_MAX;
+      continue;
+    }
 #ifdef TC_INDEX_PAR_BREAK_WHERE
     ws->where[s] = uint16_t(L ^ 1);  // Broken build (K5): every opening order's level one price off
 #else
     ws->where[s] = uint16_t(L);
 #endif
-    index_insert_position(ws, s, m->orders[s].position);
+    if constexpr (Insert) index_insert_position(ws, s, m->orders[s].position);
   }
 }
 #endif

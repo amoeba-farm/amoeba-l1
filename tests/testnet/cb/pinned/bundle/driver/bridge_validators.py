@@ -28,6 +28,20 @@ card) by their recipients; a ledger of such a recipient is posted with the key's
 pair against its committed state and the hot key signs the 112-byte opening observation (deposit_message with
 `key_hash`); the relayer's kind-12 body then names the key (deposit_request `key_hash`). A key a keyed slot holds
 never names a keyless one, and of several keyless slots waiting with one key the earliest pair names it.
+
+Worm stake from bridged AMBA (a VM-on market whose config names `ambaMint`; docs/worm.md):
+- the observer also reads each keyed account's AMBA Ledger (98 bytes: ... released, staked, unbond_ts) and posts it as
+  an OBSERVE_AMBA job; the sink checks it (core_b_bridge_sink.cuh observe_amba: the figure deposited - staked above the
+  bank's amba[account].received) and the hot key signs deposit_amba_message (80 bytes). Files
+  `signed-amba-obs-<account>-<figure>.json` (kind "observe-amba"); the relayer joins three into a kind-23 WORM_FUND
+  (fund_request, total = the least figure);
+- an owner's applied FUNDS_OUT (a kind-21 CONTROL, op 7: amount, after, destination) is released from the AMBA vault:
+  the relayer writes `amba-release-<name>.json` {"request": hex (its 168 signed bytes), "piece": hex (a paired root's
+  last SLH_PART, where it applied; optional), "position", "destination": hex32, "setVersion", "releasedFloor"
+  (optional)}, the sink checks the receipt at that position (release_amba) and the bridge key signs the release message
+  with the AMBA mint; reply `signed-amba-rel-<name>.json` (kind "release-amba").
+An offer the card refused (other than nothing-new) is offered again by a later poll, after a back-off
+(Observer.settled), for both assets.
 """
 import base64
 import hashlib
@@ -52,6 +66,13 @@ DEPOSIT_KEY_DOMAIN = b'amoeba/bridge/deposit-key/v1'.ljust(32, b'\0')   # an ope
 ACCOUNT_TAKEN = 17                  # auth.cuh: an opening deposit for a slot with a key or bound to another key
 RECIPIENT_V2 = b'amoeba/bridge/recipient/v2'
 RELEASE_DOMAIN = b'amoeba/bridge/release/v1'
+# A release job's optional floor, after the request (and its fact): Solana's released total for the account. The card
+# signs the release from the floor up to the withdraw's committed total (tests/core_b_bridge_sink.cuh release()).
+RELEASE_FLOOR_DOMAIN = b'amoeba/bridge/release-floor/v1'.ljust(32, b'\0')
+
+
+def release_floor(floor):
+    return RELEASE_FLOOR_DOMAIN + struct.pack('<Q', floor)
 DESTINATION_DOMAIN = b'amoeba/withdraw-destination/v1'
 REQUEST_DOMAIN = b'amoeba/tensor/request/v1'.ljust(32, b'\0')
 ATTESTER_KEY_DOMAIN = b'amoeba/bridge/attester-key/v1'.ljust(32, b'\0')
@@ -60,6 +81,16 @@ STATUS = ('ok', 'not-configured', 'bad-job', 'not-a-ledger', 'wrong-mint', 'wron
           'not-a-withdraw', 'not-committed', 'wrong-destination', 'too-old', 'faucet-build', 'no-key',
           'bad-message', 'no-state', 'bad-fact', 'not-checked', 'sequence-gap')
 FACT_DOMAIN = b'amoeba/bridge/withdraw-fact/v1'.ljust(32, b'\0')
+# Worm stake from bridged AMBA (the module's docstring): the AMBA Ledger (carryover v2's 98 bytes), the observation's
+# domain (bridge_chain.cuh deposit_amba_message), kind 23 WORM_FUND, and the owner-level CONTROL that sends it back out.
+AMBA_LEDGER_BYTES = 98
+DEPOSIT_AMBA_DOMAIN = b'amoeba/bridge/deposit-amba/v1'.ljust(32, b'\0')
+# A spot market's AMBA opening deposit (docs/markets.md): AMBA into a keyless slot's
+# base side funds it for the key waiting there, as a USDC opening deposit does (kind 12 with DEPOSIT_KEY_DOMAIN); the
+# 112-byte observation names the key (open_amba_message), the kind-23 body carries its hash in bytes 8..40.
+OPEN_AMBA_DOMAIN = b'amoeba/bridge/open-amba/v1'.ljust(32, b'\0')
+FUND_KIND, WORM_CONTROL, OP_FUNDS_OUT, SLH_PART, SLH_PIECES = 23, 21, 7, 16, 12
+ASSETS = ('USDC', 'AMBA')     # the collateral mint (config "mint") and, with the worm VM, config "ambaMint"
 
 
 def request_id(request):
@@ -182,6 +213,179 @@ def check_deposit(request, genesis_id, market, hot_publics, received, keyed=None
     return 0, total
 
 
+# ---- worm stake from bridged AMBA (the module's docstring) ----------------------------------------------------------
+def deposit_amba_message(genesis_field, market, account, figure, key_hash=None):
+    """What a validator's hot key signs for an AMBA ledger's worm-stake figure (bridge_chain.cuh deposit_amba_message,
+    80 bytes); with `key_hash` a spot market's AMBA opening deposit for a keyless slot (112 bytes under
+    OPEN_AMBA_DOMAIN, the hash last)."""
+    if key_hash is not None and any(key_hash):
+        return OPEN_AMBA_DOMAIN + genesis_field + struct.pack('<IIQ', market, account, figure) + key_hash
+    return DEPOSIT_AMBA_DOMAIN + genesis_field + struct.pack('<IIQ', market, account, figure)
+
+
+def fund_request(genesis_field, market, account, total, entries, key_hash=None):
+    """A WORM_FUND (kind 23; worm/worm_vm_fund.cuh): kind 12's form under kind 23, the body `total` then 56 zero bytes.
+    entries: [(signer, figure, signature)] over deposit_amba_message, any order (sorted here). `key_hash`: a spot
+    market's AMBA opening deposit (the body's bytes 8..40, as kind 12's; the signatures over the 112-byte message)."""
+    header = (AUTH_DOMAIN + genesis_field + struct.pack('<IIII', FUND_KIND, market, account, 0) +
+              struct.pack('<QQII', 0, 0, BODY_BYTES, 0))
+    body = struct.pack('<Q', total) + (key_hash or bytes(32)) + bytes(BODY_BYTES - 40)
+    proof = b''.join(bytes([s]) + struct.pack('<Q', o) + sig for s, o, sig in sorted(entries))
+    return header + body + struct.pack('<H', len(proof)) + proof
+
+
+def parse_fund(request, opening=False):
+    """(genesis field, market, account, total, [(signer, figure, signature)]) or None (worm_vm_fund.cuh's form).
+    `opening`: a spot market's, whose body may name a key in bytes 8..40 (fund_key_hash); a VM-on bank's never does."""
+    signed = HEADER_BYTES + BODY_BYTES
+    if len(request) < signed + 2 or request[:32] != AUTH_DOMAIN:
+        return None
+    kind, market, account, zero = struct.unpack_from('<IIII', request, 64)
+    nonce, session, body_len, zero2 = struct.unpack_from('<QQII', request, 80)
+    if kind != FUND_KIND or zero or nonce or session or body_len != BODY_BYTES or zero2 or \
+            any(request[HEADER_BYTES + (40 if opening else 8):signed]):
+        return None
+    length = struct.unpack_from('<H', request, signed)[0]
+    if len(request) != signed + 2 + length or length % ENTRY_BYTES:
+        return None
+    entries = [(request[at], struct.unpack_from('<Q', request, at + 1)[0], request[at + 9:at + 73])
+               for at in range(signed + 2, len(request), ENTRY_BYTES)]
+    return request[32:64], market, account, struct.unpack_from('<Q', request, HEADER_BYTES)[0], entries
+
+
+def fund_key_hash(request):
+    """The key a spot market's AMBA opening deposit names (its body's bytes 8..40), or None (all zero)."""
+    named = request[HEADER_BYTES + 8:HEADER_BYTES + 40]
+    return named if any(named) else None
+
+
+def check_fund(request, genesis_id, market, hot_publics, roots, received=None, keyed=None, bound=None, opening=False):
+    """The chain's admission of a kind-23 request (worm_vm_fund.cuh fund_refusal), for TEST stand-ins and checks: 0
+    APPLIED, 2 MALFORMED, 3 WRONG_GENESIS, 4 WRONG_MARKET, 5 UNKNOWN_ACCOUNT (out of `roots`, or not `keyed(account)`),
+    6 BAD_SIGNATURE, 14 ALREADY_EXECUTED (the total not above `received` {account: amba received}). (admission, total).
+    `opening` (a spot market's: its base side): a body naming a key is an AMBA opening deposit of a keyless slot,
+    checked as kind 12's (signatures over the 112-byte open-amba message; 17 ACCOUNT_TAKEN for a slot with a key,
+    `keyed(account)`, or bound to another key, `bound(account)`: its funding tag, 0 for none)."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    parsed = parse_fund(request, opening)
+    if parsed is None:
+        return 2, 0
+    field, m, account, total, entries = parsed
+    key_hash = fund_key_hash(request) if opening else None
+    if len(entries) < QUORUM or len(entries) > len(hot_publics):
+        return 2, 0
+    if field != genesis_id:
+        return 3, 0
+    if m != market:
+        return 4, 0
+    if account >= roots or (key_hash is None and keyed is not None and not keyed(account)):
+        return 5, 0
+    last = -1
+    for signer, figure, signature in entries:
+        if signer <= last or signer >= len(hot_publics) or hot_publics[signer] is None or figure < total:
+            return 6, 0
+        last = signer
+        try:
+            Ed25519PublicKey.from_public_bytes(hot_publics[signer]).verify(
+                signature, deposit_amba_message(field, m, account, figure, key_hash))
+        except InvalidSignature:
+            return 6, 0
+    if key_hash is not None and ((keyed is not None and keyed(account)) or
+                                 (bound is not None and bound(account) not in (0, funding_tag(key_hash)))):
+        return ACCOUNT_TAKEN, 0
+    if total <= (received or {}).get(account, 0):
+        return 14, 0
+    return 0, total
+
+
+def amba_ledger_bytes(mint, who, deposited, released, staked=0, unbond_ts=0, bump=0):
+    """An AMBA Ledger account's data (carryover v2 state.rs Ledger: 98 bytes, staked and unbond_ts after released)."""
+    return ledger_bytes(mint, who, deposited, released, bump) + struct.pack('<Qq', staked, unbond_ts)
+
+
+def amba_figure(data):
+    """An AMBA Ledger's worm-stake figure, deposited - staked (a carryover Claim's staked part counts in the credit
+    pool, never here); None for bytes that are no 98-byte ledger or whose staked is above deposited (the card refuses
+    both NOT_A_LEDGER)."""
+    if len(data) != AMBA_LEDGER_BYTES or data[0] != KIND_LEDGER:
+        return None
+    deposited, staked = struct.unpack_from('<Q', data, 66)[0], struct.unpack_from('<Q', data, 82)[0]
+    return None if staked > deposited else deposited - staked
+
+
+def observe_amba(data, amba_mint, who, received):
+    """The card's OBSERVE_AMBA (core_b_bridge_sink.cuh observe_amba), in its order, for TEST stand-ins: (status name,
+    figure). `who`: the account's immutable bridge recipient (None: a keyless slot); `received`: the bank's
+    amba[account].received."""
+    if not any(amba_mint):
+        return 'not-configured', 0
+    figure = amba_figure(data)
+    if figure is None:
+        return 'not-a-ledger', 0
+    if data[2:34] != amba_mint:
+        return 'wrong-mint', 0
+    if who is None or data[34:66] != who:
+        return 'wrong-recipient', 0
+    if figure <= received:
+        return 'nothing-new', 0
+    return 'ok', figure
+
+
+def parse_funds_out(request):
+    """An owner's FUNDS_OUT (a kind-21 CONTROL, op 7, root, worm id 0; coreb wire.cuh parse_control): dict(chain, market,
+    account, nonce, amount, after, destination, signed: its 168 signed bytes). ValueError for anything else."""
+    signed = HEADER_BYTES + BODY_BYTES
+    if len(request) < signed or request[:32] != AUTH_DOMAIN:
+        raise ValueError('not a FUNDS_OUT request')
+    kind, market, account = struct.unpack_from('<III', request, 64)
+    nonce, session, body_len = struct.unpack_from('<QQI', request, 80)
+    body = request[HEADER_BYTES:signed]
+    worm_id, amount, after = struct.unpack_from('<QQQ', body, 8)
+    if kind != WORM_CONTROL or session or body_len != BODY_BYTES or body[0] != OP_FUNDS_OUT or body[1] != 1 or \
+            any(body[2:8]) or worm_id or not amount or after < amount:
+        raise ValueError('not a FUNDS_OUT request (kind 21, op 7, root, worm id 0, amount > 0, after >= amount)')
+    return dict(chain=request[32:64], market=market, account=account, nonce=nonce, amount=amount, after=after,
+                destination=body[32:64], signed=request[:signed])
+
+
+def amba_release_job(request, piece=None, floor=None):
+    """A RELEASE_AMBA job's data: the FUNDS_OUT's signed bytes, a paired root's last SLH_PART (its signed bytes), then
+    the optional release floor (core_b_bridge_sink.cuh release_amba)."""
+    data = parse_funds_out(request)['signed']
+    if piece:
+        piece_len = HEADER_BYTES + struct.unpack_from('<I', piece, 96)[0]
+        data += piece[:piece_len]
+    return data + (release_floor(floor) if floor is not None else b'')
+
+
+def amba_release(request, program, amba_mint, who, set_version, floor=None):
+    """The release the card signs for an applied FUNDS_OUT (release_amba, after its receipt checks): (message, after,
+    paid), the AMBA mint in the message, `after` and the amount the request's own (from `floor` up to `after` with a
+    floor). ValueError('not-committed') for a floor above after - amount."""
+    f = parse_funds_out(request)
+    paid = f['amount']
+    if floor is not None:
+        if floor > f['after'] - f['amount']:
+            raise ValueError('not-committed')
+        paid = f['after'] - floor
+    return (release_message(program, amba_mint, who, f['after'], paid, f['destination'], set_version),
+            f['after'], paid)
+
+
+def job_length(kind, data):
+    """A posted job's `length` (the bytes the sink checks): a RELEASE's whole withdraw request (its fact and floor
+    follow), a RELEASE_AMBA's FUNDS_OUT signed bytes and a paired root's last piece (its floor follows), else all."""
+    if kind == RELEASE:
+        return HEADER_BYTES + 64 + 2 + struct.unpack_from('<H', data, HEADER_BYTES + 64)[0]
+    if kind == RELEASE_AMBA:
+        signed = HEADER_BYTES + BODY_BYTES
+        if data[signed:signed + 32] == AUTH_DOMAIN:
+            return signed + HEADER_BYTES + struct.unpack_from('<I', data, signed + 96)[0]
+        return signed
+    return len(data)
+
+
 def bridge_seed(secret):
     """core_b_bridge_sign.cuh: a validator's bridge (attester) key seed, from its key holder's 32-byte bridge secret
     (v2) or a TEST recipe validator's Falcon private key (v1). TEST tooling only (the stand-in chain, checks): on the
@@ -210,7 +414,8 @@ def ledger_bytes(mint, who, deposited, released, bump=0):
 
 
 class FakeLedgers:
-    """TEST ONLY: the ledgers of bridge.FakeSolana's JSON file, as Ledger bytes."""
+    """TEST ONLY: the ledgers of bridge.FakeSolana's JSON file, as Ledger bytes (AMBA's: the 98-byte carryover v2
+    form, with the staked part a carryover Claim brought in)."""
 
     def __init__(self, path, asset='USDC'):
         self.path, self.asset = Path(path), asset
@@ -221,6 +426,10 @@ class FakeLedgers:
             return {}
         mint = bytes.fromhex(state['mints'][self.asset]['mint'])
         wanted = None if recipients is None else {w.hex() for w in recipients}
+        if self.asset == 'AMBA':
+            return {bytes.fromhex(k): amba_ledger_bytes(mint, bytes.fromhex(k), v['deposited'], v['released'],
+                                                        v.get('staked', 0), v.get('unbond_ts', 0))
+                    for k, v in state['ledgers'][self.asset].items() if wanted is None or k in wanted}
         return {bytes.fromhex(k): ledger_bytes(mint, bytes.fromhex(k), v['deposited'], v['released'])
                 for k, v in state['ledgers'][self.asset].items() if wanted is None or k in wanted}
 
@@ -343,11 +552,13 @@ def rpc_post(urls, body, timeout=30):
 class RpcLedgers:
     """Ledger accounts of one mint, read over JSON-RPC at finalized: only the PDAs ["ledger", mint, recipient] of
     the recipients asked for, in getMultipleAccounts calls of at most 100 addresses (no getProgramAccounts: a public
-    endpoint rate-limits it hard)."""
+    endpoint rate-limits it hard). `length`: the bytes kept of each (LEDGER_BYTES, the collateral's; the AMBA reader
+    AMBA_LEDGER_BYTES, staked and unbond_ts included: a shorter account is no AMBA ledger)."""
 
-    def __init__(self, spec, program, mint):
+    def __init__(self, spec, program, mint, length=LEDGER_BYTES):
         # Its own endpoint only: no fallback to another provider (rpc_endpoints above).
         self.urls, self.program, self.mint = rpc_endpoints(spec, fallback=False), program, mint
+        self.length = length
         self.pdas = {}
 
     def pda(self, who):
@@ -382,21 +593,23 @@ class RpcLedgers:
                 if not row:
                     continue
                 data = base64.b64decode(row['data'][0])
-                if len(data) >= LEDGER_BYTES and data[0] == KIND_LEDGER and data[2:34] == self.mint and data[34:66] == who:
-                    out[who] = data[:LEDGER_BYTES]
+                if len(data) >= self.length and data[0] == KIND_LEDGER and data[2:34] == self.mint and data[34:66] == who:
+                    out[who] = data[:self.length]
         return out
 
 
-def open_ledgers(config, role):
-    """The reader of validator `role`: its own source (config["sources"][role], else config["source"])."""
+def open_ledgers(config, role, asset='USDC'):
+    """The reader of validator `role`: its own source (config["sources"][role], else config["source"]). `asset`: USDC,
+    the collateral mint (config "mint"), or AMBA (config "ambaMint", with the worm VM: 98-byte ledgers)."""
     spec = (config.get('sources') or [config.get('source')] * 4)[role]
     kind, _, rest = spec.partition(':')
     if kind == 'fake':
-        return FakeLedgers(rest)
+        return FakeLedgers(rest, asset)
+    mint, length = (config['ambaMint'], AMBA_LEDGER_BYTES) if asset == 'AMBA' else (config['mint'], LEDGER_BYTES)
     if kind == 'rpc':        # rpc:URL, or rpc:keyfile:PROVIDER:PATH (rpc_endpoints)
-        return RpcLedgers(rest, bytes.fromhex(config['program']), bytes.fromhex(config['mint']))
+        return RpcLedgers(rest, bytes.fromhex(config['program']), bytes.fromhex(mint), length)
     if kind == 'rpc-keyfile':  # rpc-keyfile:PROVIDER:PATH, the same as rpc:keyfile:PROVIDER:PATH
-        return RpcLedgers('keyfile:' + rest, bytes.fromhex(config['program']), bytes.fromhex(config['mint']))
+        return RpcLedgers('keyfile:' + rest, bytes.fromhex(config['program']), bytes.fromhex(mint), length)
     raise ValueError(f'bridge source {spec}: fake:PATH, rpc:URL or rpc-keyfile:PROVIDER:PATH')
 
 
@@ -409,7 +622,7 @@ def provider_key(spec):
         return spec
 
 
-def cross_check_reader(config, role):
+def cross_check_reader(config, role, asset='USDC'):
     """The reader that confirms validator `role`'s observations (config "crossCheck"): the next source after its own
     in the ring (role+1, role+2, role+3) from another provider that opens on this host (a keyfile: source names a
     file on its own validator's host). None when none does: that observer then attests nothing."""
@@ -422,7 +635,7 @@ def cross_check_reader(config, role):
         if provider_key(sources[other]) == own:
             continue
         try:
-            return open_ledgers(config, other)
+            return open_ledgers(config, other, asset)
         except (OSError, ValueError):
             continue
     return None
@@ -510,12 +723,25 @@ class Observer:
     reads a ledger no key names sets `want_keys`, so a deposit to an account opened in the running term is seen.
     With config "crossCheck" (mainnet: four providers), a ledger whose total grew is read again from another
     provider's source (cross_check_reader) and offered only when both return the same Ledger bytes; otherwise it is
-    offered on a later poll, once they agree. One lying provider then cannot get even its own validator to attest."""
+    offered on a later poll, once they agree. One lying provider then cannot get even its own validator to attest.
 
-    def __init__(self, config, role, root_publics, post, poll_s=None, hot=(), hint=None, recipients=None):
+    With config "ambaMint" (a VM-on market: worm stake from bridged AMBA), the same keyed accounts' AMBA ledgers too,
+    each offered to `post_amba` when its worm-stake figure (amba_figure: deposited - staked) grew. `offered` is keyed by
+    (asset, account). An offer the card refused (`settled`, from BoardHost) other than nothing-new is offered again by a
+    later poll after a back-off: a refusal can be a race (the card's committed state behind the observer's read), and
+    one left at its total stayed refused for good."""
+    REOFFER_S = (10.0, 600.0)          # a refused offer's back-off: the first, and the most (doubling between)
+
+    def __init__(self, config, role, root_publics, post, poll_s=None, hot=(), hint=None, recipients=None,
+                 post_amba=None):
         self.reader = open_ledgers(config, role)
         self.cross = bool(config.get('crossCheck'))
         self.second = cross_check_reader(config, role) if self.cross else None
+        # The AMBA ledgers (worm stake), with the worm VM only: config "ambaMint" and a host that takes the jobs.
+        amba = bool(config.get('ambaMint')) and post_amba is not None
+        self.amba = open_ledgers(config, role, 'AMBA') if amba else None
+        self.spot = bool(config.get('spot'))          # a spot market's chain: AMBA opening deposits too
+        self.amba_second = cross_check_reader(config, role, 'AMBA') if amba and self.cross else None
         self.disagreed = 0
         # What one poll reads (one getMultipleAccounts of up to 100 Ledger PDAs, more only when the hot set is
         # larger): the hot accounts (a ledger seen, counters in the opening, a key OPEN installed, the relayer's
@@ -528,8 +754,10 @@ class Observer:
         self.lock = threading.Lock()
         self.want_keys = False
         self.want_pending = False     # a hinted slot is keyless: ask the card for the keys waiting there
-        self.post, self.poll_s = post, float(poll_s or config.get('pollS', 2.0))
-        self.offered = {}
+        self.post, self.post_amba, self.poll_s = post, post_amba, float(poll_s or config.get('pollS', 2.0))
+        # (asset, account) -> the total last offered; the total the card last signed; a refused offer's back-off
+        # (seconds) and the time before which it is not offered again.
+        self.offered, self.signed, self.backoff, self.wait_until = {}, {}, {}, {}
         self.stop = threading.Event()
         self.errors, self.reads, self.last_error = 0, 0, None
         self.thread = threading.Thread(target=self.run, daemon=True, name=f'bridge-observer-{role}')
@@ -548,8 +776,13 @@ class Observer:
         with self.lock:
             self.recipients.set_pending(rows)
 
+    def offered_accounts(self):
+        # (asset, account) keys; a bare account too (a TEST stand-in marks reads that way: fake_chain.py)
+        with self.lock:
+            return {k[1] if isinstance(k, tuple) else k for k in self.offered}
+
     def watch(self):
-        hot = set(self.hot) | set(self.offered)
+        hot = set(self.hot) | self.offered_accounts()
         if self.hint is not None:
             try:
                 hot |= set(json.loads(Path(self.hint).read_text()))
@@ -572,9 +805,28 @@ class Observer:
             self.cursor = (self.cursor + room) % max(1, len(cold))
         return [of[a] for a in out] + opening
 
+    def fresh(self, key, total):
+        """Whether `total` is to be offered for (asset, account) `key` now: above the last offer, and no refusal's
+        back-off running."""
+        with self.lock:
+            return total > self.offered.get(key, 0) and time.monotonic() >= self.wait_until.get(key, 0.0)
+
+    def agreed(self, grew, second, length):
+        """crossCheck: the grown ledgers another provider's source returns the same `length` bytes of."""
+        if not grew or not self.cross:
+            return grew
+        if second is None:
+            raise RuntimeError('crossCheck: no other provider\'s source opens on this host; nothing attested')
+        other = second.read(list(grew))      # raises when that source fails: nothing offered this round
+        # (an opening deposit's job carries the key hash after the ledger: the ledger's own bytes are compared)
+        agreed = {who: v for who, v in grew.items() if other.get(who) == v[1][:length]}
+        self.disagreed += len(grew) - len(agreed)
+        return agreed
+
     def once(self):
         unknown, grew = False, {}
-        for who, data in self.reader.read(self.watch()).items():
+        targets = self.watch()
+        for who, data in self.reader.read(targets).items():
             with self.lock:
                 account = self.recipients.get(who)
                 opening = self.recipients.opening(who) if account is None else None
@@ -586,20 +838,58 @@ class Observer:
                 unknown = True
                 continue
             deposited = struct.unpack_from('<Q', data, 66)[0]
-            if deposited > self.offered.get(account, 0):
+            if self.fresh(('USDC', account), deposited):
                 grew[who] = (account, data, deposited)
         if unknown:
             self.want_keys = True
-        if grew and self.cross:
-            if self.second is None:
-                raise RuntimeError('crossCheck: no other provider\'s source opens on this host; nothing attested')
-            other = self.second.read(list(grew))      # raises when that source fails: nothing offered this round
-            agreed = {who: v for who, v in grew.items() if other.get(who) == v[1]}
-            self.disagreed += len(grew) - len(agreed)
-            grew = agreed
-        for account, data, deposited in grew.values():
-            self.offered[account] = deposited
+        for account, data, deposited in self.agreed(grew, self.second, LEDGER_BYTES).values():
+            with self.lock:
+                self.offered[('USDC', account)] = deposited
             self.post(account, data)
+        if self.amba is not None:
+            self.once_amba(targets)
+
+    def once_amba(self, targets):
+        """The AMBA ledgers of the keyed accounts this poll reads (no opening form on a VM-on bank: AMBA funds a keyed
+        owner). On a spot market's chain (config "spot") also those of the keys waiting in keyless slots, each posted
+        with the key's hash after the ledger (an AMBA opening deposit; the sink checks the pair as it checks kind 12's).
+        A ledger whose staked is above deposited has no figure and is not offered (the card refuses it NOT_A_LEDGER)."""
+        with self.lock:
+            named = {who: self.recipients.get(who) for who in targets}
+            if self.spot:
+                named.update({who: self.recipients.opening(who) for who, a in list(named.items()) if a is None})
+        wanted = [who for who, account in named.items() if account is not None]
+        grew = {}
+        for who, data in (self.amba.read(wanted) if wanted else {}).items():
+            account, figure = named.get(who), amba_figure(data[:AMBA_LEDGER_BYTES])
+            if isinstance(account, tuple):
+                account, key_hash = account
+                data = data[:AMBA_LEDGER_BYTES] + key_hash
+            if account is not None and figure is not None and self.fresh(('AMBA', account), figure):
+                grew[who] = (account, data, figure)
+        for account, data, figure in self.agreed(grew, self.amba_second, AMBA_LEDGER_BYTES).values():
+            with self.lock:
+                self.offered[('AMBA', account)] = figure
+            self.post_amba(account, data)
+
+    def settled(self, asset, account, total, refused=None):
+        """The card's answer to the offer of `total` for (asset, account) (BoardHost.advance): signed (refused None), or
+        refused with its status name. A refusal other than nothing-new (the chain holds that total already: nothing to
+        offer until the ledger grows) puts the offer back to the last signed total, so a later poll offers it again
+        after a back-off (REOFFER_S, doubling; a signature resets it)."""
+        key = (asset, account)
+        with self.lock:
+            if refused is None:
+                self.signed[key] = max(self.signed.get(key, 0), total)
+                self.backoff.pop(key, None)
+                self.wait_until.pop(key, None)
+                return
+            if refused == 'nothing-new' or self.offered.get(key) != total:
+                return
+            self.offered[key] = self.signed.get(key, 0)
+            delay = min(self.REOFFER_S[1], 2 * self.backoff[key]) if key in self.backoff else self.REOFFER_S[0]
+            self.backoff[key] = delay
+            self.wait_until[key] = time.monotonic() + delay
 
     def run(self):
         while not self.stop.is_set():
@@ -622,6 +912,9 @@ def root_publics_from_authority(authority, roots):
 # ---- the driver's side: the mapped board between this host and its two card modules --------------------------
 # MESSAGE_BYTES holds the 200-byte transfer observation (the shared-USDC spec, section 10), rounded to 208.
 SLOTS, FACT_SLOTS, DATA_BYTES, MESSAGE_BYTES, CONFIG_BYTES, FACT_BYTES = 16, 4, 1152, 208, 96, 128
+# With the worm VM the sink's config is 128 bytes, the AMBA mint last (core_b_bridge_board.cuh): the host always passes
+# 128 (zero: no AMBA mint), an off build reads its 96.
+CONFIG_BYTES_VM = 128
 FALCON_PUBLIC = 897
 OPENED_WORDS = 1 + (FALCON_PUBLIC + 7) // 8       # core_b_live_sink.cu: an opened slot's account and key
 PENDING_WORDS = 2 + (FALCON_PUBLIC + 7) // 8      # core_b_bridge_sink.cuh tc_live_sink_bridge_pending: + position
@@ -629,6 +922,8 @@ PENDING_KEYS = 4096                                # auth.cuh TC_PENDING_KEYS: t
 OPENED_PENDING = 2 ** 64 - 2                       # the host's mark: the card has not answered yet
 FREE, POSTED, CHECKED, SIGNED, REFUSED = range(5)
 OBSERVE, RELEASE, FACT, TRANSFER_FACT, OBSERVE_TRANSFER = range(1, 6)
+OBSERVE_AMBA, RELEASE_AMBA = 6, 7                  # TC_WORM_VM (core_b_bridge_board.cuh Kind)
+KIND_NAMES = {OBSERVE: 'observe', OBSERVE_AMBA: 'observe-amba', RELEASE_AMBA: 'release-amba'}   # else 'release'
 WITHDRAW_FACT_BYTES, TRANSFER_FACT_BYTES, MAX_SIGNED_FACT_BYTES = 128, 184, 248
 OBSERVATION_BYTES = 200                            # bridge_chain.cuh observation: the 192 as before, then T at 192
 # core_b_bridge_board.cuh sizeof(Verdict) under TC_MARKET_TRANSFER: 16 + MESSAGE_BYTES + 16 + MAX_SIGNED_FACT_BYTES,
@@ -673,8 +968,10 @@ class BoardHost:
         U64 = ctypes.c_uint64
         board = U64(self.mapped.value)
         cfg = bytes.fromhex(config['chainId']) + bytes.fromhex(config['program']) + bytes.fromhex(config['mint'])
-        cfg_ptr = gpu.alloc(CONFIG_BYTES)
-        gpu.write(cfg_ptr, ctypes.c_char_p(cfg), CONFIG_BYTES)
+        # The AMBA mint (a VM-on market's: worm stake from bridged AMBA), else zero (the AMBA jobs NOT_CONFIGURED).
+        cfg += bytes.fromhex(config['ambaMint']) if config.get('ambaMint') else bytes(32)
+        cfg_ptr = gpu.alloc(CONFIG_BYTES_VM)
+        gpu.write(cfg_ptr, ctypes.c_char_p(cfg), CONFIG_BYTES_VM)
         board_extent = (U64(BOARD_BYTES),) if self.transfer else ()
         live.sink.run('tc_live_sink_bridge_config', board, cfg_ptr, live.results, *board_extent)
         attach = ()
@@ -719,6 +1016,7 @@ class BoardHost:
         self.transfer_signed = set()
         self.held = set()   # (dest, seq) of facts waiting for a checkpoint (covered)
         self.counts = dict(posted=0, signed=0, refused=0, sink_turns=0, facts=0)
+        self.observing = {}          # an observation job's name -> (asset, account, total offered): Observer.settled
         self.last_scan = self.last_turn = 0.0
         # The withdraw facts this validator signed, kept across terms (TC_BRIDGE_FACTS: the market's own folder).
         self.facts = Path(os.environ.get('TC_BRIDGE_FACTS') or self.dir) / f'v{args.role}'
@@ -746,13 +1044,25 @@ class BoardHost:
         hot = {a for a, (r, s) in enumerate(zip(m.get('received') or [], m.get('sent') or [])) if r or s}
         carried_recipients = {int(a): bytes.fromhex(r) for a, r in (m.get('bridge_recipients') or {}).items()}
         self.observer = Observer(config, args.role, root_publics, self.observed, hot=hot,
-                                 hint=Path(directory) / 'watch.json',
-                                 recipients=carried_recipients).start() if args.role < 4 else None
+                                 hint=Path(directory) / 'watch.json', recipients=carried_recipients,
+                                 post_amba=self.observed_amba).start() if args.role < 4 else None
 
     def observed(self, account, data):
         total = struct.unpack_from('<Q', data, 66)[0]
+        name = f'obs-{account}-{total}'
         with self.lock:
-            self.queue.append((f'obs-{account}-{total}', OBSERVE, account, data, 0, 0, bytes(32)))
+            self.observing[name] = ('USDC', account, total)
+            self.queue.append((name, OBSERVE, account, data, 0, 0, bytes(32)))
+
+    def observed_amba(self, account, data):
+        """An AMBA ledger whose worm-stake figure grew (Observer.once_amba): an OBSERVE_AMBA job, its reply
+        `signed-amba-obs-<account>-<figure>.json`. A spot market's opening deposit carries the key hash after the 98
+        ledger bytes."""
+        figure = amba_figure(data[:AMBA_LEDGER_BYTES])
+        name = f'amba-obs-{account}-{figure}'
+        with self.lock:
+            self.observing[name] = ('AMBA', account, figure)
+            self.queue.append((name, OBSERVE_AMBA, account, data, 0, 0, bytes(32)))
 
     def scan(self):
         if self.transfer:
@@ -796,11 +1106,30 @@ class BoardHost:
                 if fact.exists():
                     f = json.loads(fact.read_text())
                     data = request + bytes.fromhex(f['message']) + bytes.fromhex(f['signature'])
+                if job.get('releasedFloor') is not None:
+                    data += release_floor(int(job['releasedFloor']))
                 with self.lock:
                     self.queue.append((f'rel-{name}', RELEASE, account, data, int(job['position']),
                                        int(job['setVersion']), bytes.fromhex(job['destination'])))
             except (ValueError, KeyError, OSError, struct.error):
                 write_whole(self.dir / f'signed-rel-{name}.json', dict(refused='bad-job'))
+        # An applied FUNDS_OUT's AMBA release (the module's docstring): no fact, its `after` is the request's own.
+        for path in sorted(self.dir.glob('amba-release-*.json')):
+            name = path.stem[len('amba-release-'):]
+            if f'amba-{name}' in self.seen:
+                continue
+            self.seen.add(f'amba-{name}')
+            try:
+                job = json.loads(path.read_text())
+                request = bytes.fromhex(job['request'])
+                f = parse_funds_out(request)
+                data = amba_release_job(request, bytes.fromhex(job['piece']) if job.get('piece') else None,
+                                        int(job['releasedFloor']) if job.get('releasedFloor') is not None else None)
+                with self.lock:
+                    self.queue.append((f'amba-rel-{name}', RELEASE_AMBA, f['account'], data, int(job['position']),
+                                       int(job['setVersion']), bytes.fromhex(job['destination'])))
+            except (ValueError, KeyError, OSError, struct.error):
+                write_whole(self.dir / f'signed-amba-rel-{name}.json', dict(refused='bad-job'))
 
     def poll(self, sink_stream):
         if self.worker is None:
@@ -843,7 +1172,7 @@ class BoardHost:
                 if state == SIGNED:
                     get = lambda k, n: bytes(v[base + OFF[k]:base + OFF[k] + n])  # noqa: E731
                     length = struct.unpack_from('<I', v, base + OFF['message_length'])[0]
-                    out = dict(kind='observe' if struct.unpack_from('<I', v, base + OFF['kind'])[0] == OBSERVE else 'release',
+                    out = dict(kind=KIND_NAMES.get(struct.unpack_from('<I', v, base + OFF['kind'])[0], 'release'),
                                account=struct.unpack_from('<I', v, base + OFF['account'])[0],
                                total=struct.unpack_from('<Q', v, base + OFF['total'])[0],
                                amount=struct.unpack_from('<Q', v, base + OFF['amount'])[0],
@@ -853,6 +1182,10 @@ class BoardHost:
                 else:
                     status = struct.unpack_from('<I', v, base + OFF['status'])[0]
                     out = dict(refused=STATUS[status] if status < len(STATUS) else status)
+                observing = getattr(self, 'observing', {}).pop(name, None)
+                if observing is not None and self.observer is not None:
+                    # Signed, or refused: a refusal other than nothing-new is offered again later (Observer.settled).
+                    self.observer.settled(*observing, None if state == SIGNED else out['refused'])
                 if name.startswith('xfer-') and state == SIGNED:
                     out = {k: out[k] for k in ('signer', 'key', 'message', 'signature')}
                     out['termGenesis'] = self.live.bodies.manifest['genesis']
@@ -877,7 +1210,7 @@ class BoardHost:
                 if job is None:
                     continue
                 name, kind, account, data, position, set_version, destination = job
-                length = len(data) if kind != RELEASE else HEADER_BYTES + 64 + 2 + struct.unpack_from('<H', data, HEADER_BYTES + 64)[0]
+                length = job_length(kind, data)
                 if len(data) > DATA_BYTES:
                     write_whole(self.dir / f'signed-{name}.json', dict(refused='bad-job'))
                     continue
@@ -1073,9 +1406,10 @@ class BoardHost:
                 signature = bytes(v[base + OFF['signature']:base + OFF['signature'] + 64])
                 account, amount, after, position = (struct.unpack_from('<I', message, 68)[0],
                                                     *struct.unpack_from('<QQQ', message, 104))
+                # Synced before the slot is freed: a torn fact would make this validator refuse the release (bad-job).
                 write_whole(self.facts / f'fact-{message[72:104].hex()}.json', dict(
                     account=account, amount=amount, after=after, position=position, message=message.hex(),
-                    signature=signature.hex(), key=self.bridge_public.hex()))
+                    signature=signature.hex(), key=self.bridge_public.hex()), durable=True)
                 self.counts['facts'] += 1
             else:
                 self.counts['refused'] += 1
@@ -1141,7 +1475,8 @@ class BoardHost:
 
 def board_config():
     """The validator's bridge configuration (TC_BRIDGE_CONFIG, a JSON file the service writes for the term):
-    chainId, program, mint (hex), source or sources (per validator: fake:PATH | rpc:URL), pollS, crossCheck."""
+    chainId, program, mint (hex), source or sources (per validator: fake:PATH | rpc:URL), pollS, crossCheck; a VM-on
+    market's also ambaMint (hex: worm stake from bridged AMBA, the sink's config[96..128])."""
     path = os.environ.get('TC_BRIDGE_CONFIG')
     return json.loads(Path(path).read_text()) if path else None
 
@@ -1192,6 +1527,23 @@ def parse_group(raw):
     if ids != sorted(set(ids)) or home not in ids or len({p[2] for p in peers}) != n or any(not p[1] for p in peers):
         raise ValueError('invalid transfer registry peers')
     return dict(genesis=raw[32:64], program=raw[64:96], mint=raw[96:128], keys=keys, home=home, peers=peers)
+
+
+def group_upgrade(old, new):
+    """The peers registry `new` (G') adds to the running registry `old` (G), checked as the card's
+    core_b_transfer_activation.cuh `upgrade` checks it (docs/markets.md; the
+    shared-USDC spec, section 2): the same Solana cluster, program, mint, persistent bridge keys and home; every peer
+    of G as the first entries of G' at the same market id, roots and permanent chain id (an id's chain or custody is
+    never replaced and the dense indices stay); only additions, sorted above every old id, each with its own chain id.
+    [] when G' is G. ValueError otherwise."""
+    before, after = parse_group(old), parse_group(new)
+    n = len(before['peers'])
+    if new[32:260] != old[32:260] or after['peers'][:n] != before['peers']:
+        raise ValueError('a registry upgrade keeps the custody, bridge keys, home and every peer of the running registry')
+    added = after['peers'][n:]
+    if added and added[0][0] <= before['peers'][-1][0]:
+        raise ValueError('a registry upgrade adds markets above every registered id')
+    return added
 
 
 def open_tag_valid(tag):
@@ -1458,26 +1810,57 @@ def activation_proofs(market_dir, role, chain):
     return b''.join(proofs[k] for k in sorted(proofs))
 
 
-def check_activation_proofs(proofs, public, chain, market, sent, executed):
-    """Reconcile legacy signed evidence to every row's committed sent before activation."""
+def term_chain(manifest):
+    """The chain id a term's requests and withdraw facts sign: its manifest's chain_id (term 1's genesis, or the id a
+    re-anchor gave the chain), else its genesis. cb_term_funded_setup names it to the card (tc_term_set_chain,
+    auth_wire.cuh signing_chain)."""
+    return bytes.fromhex(manifest.get('chain_id') or manifest['genesis'])
+
+
+def term_activation_proofs(manifest, role):
+    """This role's activation evidence for the term `manifest` opens (the card driver's and the stand-in's): every
+    original and fact under term_chain(manifest), the chain the card checks them against
+    (core_b_transfer_activation.cuh), from the market folder that holds TC_BRIDGE_FACTS. Never the bridge
+    configuration's chainId: the service writes that, and on a re-anchored chain it can name term 1's genesis, whose
+    facts the card refuses."""
+    return activation_proofs(Path(os.environ['TC_BRIDGE_FACTS']).parent, role, term_chain(manifest))
+
+
+def check_activation_proofs(proofs, public, chain, market, sent, executed, pinned=(), spot=False):
+    """Reconcile legacy signed evidence to every row's committed sent before activation (the sink's
+    core_b_transfer_activation.cuh, check for check). `pinned`: the slots the term's opening carries a bridge recipient
+    for (its bridge_recipients: a re-anchor's pins, a ROOT_CHANGE's). Their facts on this chain start where the first
+    one says (the sent the chain opened with, from withdrawals under an older chain id and bridge key), and with none
+    here the row's whole sent is that baseline. Every other slot's facts start at zero. `spot`: a spot market's chain
+    (docs/markets.md): `sent` is its quote's, and a withdraw of AMBA (side 1) is
+    no USDC history: its evidence is passed over (its signature still checked)."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     if not valid_receipt_key(public) or len(proofs) % 360:
         raise ValueError('invalid activation evidence')
     key = Ed25519PublicKey.from_public_bytes(public)
-    totals, position = [0]*len(sent), 0
+    pinned = {int(a) for a in pinned}
+    totals, position = [None if a in pinned else 0 for a in range(len(sent))], 0
     for at in range(0, len(proofs), 360):
         original, fact = proofs[at:at+168], proofs[at+168:at+296]
         signature = proofs[at+296:at+360]
         kind, sm, account = struct.unpack_from('<III', original, 64)
         amount, after, event = struct.unpack_from('<QQQ', fact, 104)
+        if spot and original[106] == 1:
+            if fact[72:104] != request_id(original) or not position < event <= executed:
+                raise ValueError('legacy withdrawal evidence differs from committed history')
+            key.verify(signature, fact)
+            position = event
+            continue
+        if account < len(sent) and totals[account] is None and amount and after >= amount:
+            totals[account] = after - amount       # a pinned slot's first fact here: the chain's opening sent
         if (original[:64] != AUTH_DOMAIN+chain or kind != CASH_KIND or sm != market or account >= len(sent) or
                 struct.unpack_from('<I', original, 96)[0] != 64 or original[104:106] != bytes((0, 9)) or
                 struct.unpack_from('<Q', original, 144)[0] != amount or
                 fact[:72] != b'amoeba/bridge/withdraw-fact/v1'.ljust(32,b'\0')+chain+struct.pack('<II',market,account) or
-                fact[72:104] != request_id(original) or not amount or after != totals[account] + amount or
-                not position < event <= executed):
+                fact[72:104] != request_id(original) or not amount or totals[account] is None or
+                after != totals[account] + amount or not position < event <= executed):
             raise ValueError('legacy withdrawal evidence differs from committed history')
         key.verify(signature, fact)
         totals[account], position = after, event
-    if totals != list(sent):
+    if any(t is not None and t != s for t, s in zip(totals, sent)):
         raise ValueError('incomplete legacy withdrawal history')

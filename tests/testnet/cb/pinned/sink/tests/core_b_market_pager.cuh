@@ -145,6 +145,9 @@ __device__ __noinline__ bool page_market(uint32_t slot,Group g,bool creating=fal
   g.sync();
   if(image && !page_work.ok) return false;
   if(cold && !creating && !image) return false;
+#if TC_CB_CHECKED_BOOK_CACHE
+  if (!g.rank()) invalidate_checked_book();
+#endif
   if(live_state_bank) { copy_live_bank(live_committed(validator),*cur.committed_state,g); g.sync(); }
   if(!g.rank()) capture_market(cur);
   g.sync();

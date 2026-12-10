@@ -26,6 +26,12 @@ may borrow, 0xFFFFFFFF none), `credit_limit`, `short_d`, `short_r`, hashed after
 has them, so an opening without them hashes as before. A TC_ORACLE_CASH market (docs/oracle.md; always a TC_CREDIT one)
 also carries the oracle's two totals, `oracle_in` and `oracle_out` (oracle_out <= oracle_in),
 hashed right after the credit line only when the opening has them.
+A TC_WORM_VM market whose v2 bank was opened carries it (`worm_vm`: its v2 section, hex; worm_vm_section.py, Slice 3):
+the carried manifest (every worm, active and paused, its stake, ownership index and state; funds, withdrawn stake
+waiting, allocations, the epoch; no staged upload part and no open tick group, both term-local), the market's v2 words
+and every blob its registry names. Its opening hash takes it last (worm_vm_section.opening_binding: the carried
+manifest's head with the opening's chain field in its own, the units, the mark's oracle position, the margin), only
+when the opening has it, so every other opening hashes as before.
 
 The terms [lo value, value per tick, k] (TERMS; the card's runtime economics words 0-2) are the chain's: a chain's first
 term takes TERMS (or --terms), and every later term opens at its previous term's, carried in its opening (`terms`), since
@@ -74,6 +80,8 @@ from core_b_funded_body import kept_body  # noqa: E402
 import validator_keys as VK  # noqa: E402
 from service_state import SETTLE_WORDS, settlement_of, settlement_words  # noqa: E402
 from service_state import BRIDGE_RECIPIENTS_DOMAIN, FALCON_PUBLIC, SCHEME_FALCON, session_word0  # noqa: E402
+import worm_vm_section as WV  # noqa: E402
+import spot_state as SP  # noqa: E402  (the AMBA/USDC spot market's opening: its rows, grid and hash)
 
 # The credit line's opening words (docs/markets.md), in this order, after the faucet flag.
 CREDIT_FIELDS = ('credit_owner', 'credit_limit', 'short_d', 'short_r')
@@ -162,7 +170,11 @@ def opening_hash(opening):
     (core_b_live_sink.cu open_carried) and what the sink's opening check recomputes on the card (term_end
     opening_digest). The keyless slots and the keys OPEN gave slots in earlier terms are not here: they are the
     configuration's root keys (zero for a keyless slot), which the genesis id commits to and the term-end statement
-    signs (its root-keys digest); the chain nonce is in a chain's first network field (network)."""
+    signs (its root-keys digest); the chain nonce is in a chain's first network field (network).
+    A spot market's opening (its `spot` entry: docs/markets.md) hashes as
+    spot_state.opening_digest: its own domain, the grid, six words a root."""
+    if opening.get('spot'):
+        return SP.opening_digest(opening).hex()
     chain = bytes.fromhex(opening['chain']) if opening.get('chain') else bytes(32)
     collateral, resting = opening['collateral'], opening['resting']
     out = bytearray(F.pad32('amoeba/dev-service/opening/v2') + struct.pack('<QQ', len(collateral), len(resting))
@@ -196,6 +208,10 @@ def opening_hash(opening):
     deprecated = int(opening.get('deprecated') or 0)
     if deprecated:
         out += F.pad32('amoeba/tensor/deprecated/v1') + struct.pack('<I', deprecated)
+    # A TC_WORM_VM market's carried v2 bank, last, only when the opening has one (term_end::opening_digest: the carried
+    # manifest's head with this opening's chain field, zeros for a chain's first term, then units, mark position, margin).
+    if opening.get('worm_vm'):
+        out += WV.opening_binding(bytes.fromhex(opening['worm_vm']), chain)
     return F.sha(bytes(out)).hex()
 
 
@@ -317,7 +333,7 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
                executed=0, cursors=None, sessions=None, keyless_from=None, opened=None, chain_nonce=None,
                service_root=None, settlement=None, credit_owner=None, credit_limit=None, short_d=None, short_r=None,
                changed=None, root_slh=None, deprecated=None, bridge_recipients=None, oracle_in=None, oracle_out=None,
-               marketTransfer=None):
+               marketTransfer=None, worm_vm=None, spot=None, spotDropped=None):
     """The term's opening with its defaults, checked: each account's collateral (default the starting amount),
     position and received/sent totals (the dev chain's deposits and withdrawals, carried so a resent total credits
     nothing twice), the resting orders (each with its own position, at most `executed`), the test faucet flag
@@ -343,7 +359,14 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
     an opening without them. `deprecated`: the market's deprecated session/root schemes (bit 1 << scheme id: 0x02
     Ed25519, 0x04 Falcon; docs/keys-and-identity.md), carried from the export (service_state.parse)
     into the description's deprecation section; absent for none. The opening hash does not take it (the genesis id
-    does, through the section)."""
+    does, through the section). `worm_vm`: a TC_WORM_VM market's carried v2 bank (its section, hex, as
+    service_state.parse gives it): checked as the card's installer checks it but for the static code check and this
+    node's arena (worm_vm_section.decode: the layout, the declared manifest head over the manifest, every field one a
+    bank holds, an ownership index naming no position past `executed`, each blob's hash, every entry's code and weights
+    mapped); absent for none.
+    `spot`: the AMBA/USDC spot market's entry (spot_state.opening_section: the grid, the last fill's cost, the base side's
+    columns; the quote side is `collateral`, `received` and `sent`), checked as spot_state.check_opening checks it;
+    `spotDropped`: the orders the roll did not place (shown to their owners; not hashed). Absent for a futures market."""
     collateral = [DEFAULT_LOTS * LOT_COLLATERAL] * ACCOUNTS if collateral is None else list(collateral)
     net = list(net or [0] * ACCOUNTS)
     received = list(received or [0] * ACCOUNTS)
@@ -446,12 +469,31 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
             raise ValueError('the oracle totals pay out more than ever came in')
     elif oracle_out:
         raise ValueError('the oracle totals come with oracle_in')
-    return dict(collateral=collateral, net=net, received=received, sent=sent, resting=resting,
+    vm = {}
+    if worm_vm:
+        try:
+            decoded = WV.decode(bytes.fromhex(worm_vm), executed=executed)
+        except ValueError as error:
+            raise ValueError(f'the carried v2 bank is not one a market holds: {error}') from None
+        if any(sub >= ACCOUNTS or owner >= ACCOUNTS for sub, owner in decoded['parsed']['allocations']) or \
+                any(f['owner'] >= ACCOUNTS for f in decoded['parsed']['funds']):
+            raise ValueError('the carried v2 bank names an account outside the roots')
+        vm = dict(worm_vm=bytes.fromhex(worm_vm).hex())
+    spot_fields = {}
+    if spot:
+        spot = dict(grid=[int(x) for x in spot['grid']],
+                    base=[int(x) for x in spot['base']], baseReceived=[int(x) for x in spot['baseReceived']],
+                    baseSent=[int(x) for x in spot['baseSent']])
+        SP.check_opening(dict(collateral=collateral, net=net, received=received, sent=sent, resting=resting, spot=spot,
+                              settlement=settlement, credit_owner=credit_owner, oracle_in=oracle_in,
+                              marketTransfer=marketTransfer, worm_vm=worm_vm), ACCOUNTS)
+        spot_fields = dict(spot=spot, **({'spotDropped': list(spotDropped)} if spotDropped else {}))
+    return dict(collateral=collateral, net=net, received=received, sent=sent, resting=resting, **spot_fields,
                 test_faucet=bool(test_faucet), chain=chain, executed=executed, cursors=cursors, sessions=sessions,
                 keyless_from=keyless_from, opened=opened, chain_nonce=chain_nonce, service_root=service_root,
                 settlement=settlement, **credit, **oracle, **({'marketTransfer': marketTransfer} if marketTransfer is not None else {}), **({'changed': changed} if changed else {}),
                 **({'root_slh': root_slh} if root_slh else {}), **({'deprecated': deprecated} if deprecated else {}),
-                **({'bridge_recipients': bridge_recipients} if bridge_recipients else {}))
+                **({'bridge_recipients': bridge_recipients} if bridge_recipients else {}), **vm)
 
 
 def check_validator_set(expected, publics, weights=None):

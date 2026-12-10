@@ -27,8 +27,33 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
   constexpr uint64_t prefix=4+4ull*runtime::ROOTS+4*TC_CREDIT+2*TC_ORACLE_CASH;
   if (!economics || econ_bytes%8 || econ_bytes<8*prefix+80 || economics[3+4*runtime::ROOTS]) return;
 #endif
+#if TC_SPOT
+  // The spot market's economics (cb_live_term_openings.py opening_economics, its spot form; spot_state.py): the grid
+  // [lo, step, LOT], each root's quote (USDC), then in service mode each root's base (AMBA), quote received, quote
+  // sent, the faucet flag, base received, base sent. A grid no market can hold, or either asset's total past 2^62,
+  // refuses the opening. A spot market never settles: its terms stay zero.
+  settle::Terms terms{};
+  { if (!spot_grid_valid(economics[0], economics[1], economics[2])) return;
+    uint64_t quote=0, base=0;
+    for (uint32_t i=0;i<runtime::ROOTS;++i) {
+      if (economics[3+i]>CO_TOTAL_MAX-quote) return;
+      quote+=economics[3+i];
+#if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING
+      if (economics[3+runtime::ROOTS+i]>CO_TOTAL_MAX-base) return;
+      base+=economics[3+runtime::ROOTS+i];
+      auth::write64(gen.base[i],economics[3+runtime::ROOTS+i]);
+#else
+      auth::write64(gen.base[i],0);
+#endif
+      auth::write64(gen.quote[i],economics[3+i]);
+    }
+    auth::write64(gen.grid_lo,economics[0]); auth::write64(gen.grid_step,economics[1]);
+    auth::write64(gen.grid_lot,economics[2]); }
+#else
   settle::Terms terms{}; terms.lo_value=economics[0]; terms.value_per_tick=economics[1]; terms.k=economics[2];
-#if defined(TC_TRAFFIC_ROOTS)
+#endif
+#if TC_SPOT
+#elif defined(TC_TRAFFIC_ROOTS)
   // Traffic harness switch: economics carries one genesis collateral a root (3 + ROOTS words).
   { uint64_t total=0; if (!settle::terms_valid(terms)) return;
     for (uint32_t i=0;i<runtime::ROOTS;++i) { if (economics[3+i]>CO_TOTAL_MAX-total) return; total+=economics[3+i]; }
@@ -48,6 +73,7 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
 #endif
   // The same genesis state and test settlement terms as runtime_actor. This
   // public listener owns no signing key and never enters Basic dispatch.
+  invalidate_checked_book();
   auth::init(cand,gen,MARKET);
   for (uint32_t i=0;i<runtime::ROOTS;++i)
     for (uint32_t b=0;b<32;++b) carried_bridge_recipients[i][b]=0;
@@ -57,6 +83,14 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
   // and sent totals (3 + 4 * ROOTS words), then the faucet flag. The positions of a market sum to zero, and
   // each account's collateral already holds its cash. The counters carry so that a deposit's total, sent
   // again after a rollover, credits nothing twice.
+#if TC_SPOT
+  // The spot market: no position; each root's base came in through the genesis (above), its counters here.
+  for (uint32_t i=0;i<runtime::ROOTS;++i) {
+    auto& r=cand.market.accounts[i];
+    r.quote_received=economics[3+2*runtime::ROOTS+i]; r.quote_sent=economics[3+3*runtime::ROOTS+i];
+    r.base_received=economics[4+4*runtime::ROOTS+i]; r.base_sent=economics[4+5*runtime::ROOTS+i];
+  }
+#else
   { __int128 sum=0;
     for (uint32_t i=0;i<runtime::ROOTS;++i) {
       const int64_t n=int64_t(economics[3+runtime::ROOTS+i]);
@@ -65,6 +99,7 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
       cand.market.accounts[i].sent=economics[3+3*runtime::ROOTS+i];
     }
     if (sum) return; }
+#endif
 #endif
   validator.exec_authority_prefix.valid=0;
   cand.settle.terms=terms;
@@ -87,7 +122,11 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
     cand.market.oracle_in=o[0]; cand.market.oracle_out=o[1]; }
 #endif
 #endif
+#if TC_SPOT
+  const uint64_t* carried=economics+4+6*runtime::ROOTS;   // after the faucet flag, base received and base sent
+#else
   const uint64_t* carried=economics+4+4*runtime::ROOTS+4*TC_CREDIT+2*TC_ORACLE_CASH;
+#endif
 #if TC_MARKET_TRANSFER
   const uint64_t n=carried[2], k=carried[3];
   if (n>xfer::CAP || k>runtime::ROOTS) return;
@@ -242,6 +281,7 @@ TC_FN bool discard_private(uint32_t t) {
 #if TC_WORM_VIEW
   worm_seq_bump();  // odd: the committed bank goes back
 #endif
+  invalidate_checked_book();
   if (!mutated(1)) { live_state_bank = m.bank; live_state_bank_publications = m.publications; }
 #if TC_WORM_VIEW
   worm_seq_bump();  // even

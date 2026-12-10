@@ -475,6 +475,9 @@ pub struct Pipe {
     /// Deposits seen since the service last took them: (position, account, amount). The leader's service submits
     /// each one's CashIn ([`crate::user::deposit_submission`]).
     pub new_deposits: Vec<(u64, u32, u64)>,
+    /// House revenue imports seen since the service last took them: (position, the credit owner's account, amount).
+    /// The leader's service submits each one's HouseRevenue ([`crate::user::revenue_submission`]).
+    pub new_revenue: Vec<(u64, u32, u64)>,
     /// Batches this service did not note because a submission in them was not backed.
     pub unbacked: u64,
 }
@@ -488,6 +491,8 @@ impl Pipe {
     /// channel's holder, which the other services fetch from by digest).
     pub fn with_store(g: PipeGenesis, me: usize, log: &Genesis, store: Store) -> Res<Self> {
         let n = g.notes.len();
+        let mut calls = CallNotes::default();
+        calls.product = log.markets.first().map(|m| m.product);
         Ok(Self {
             g,
             me,
@@ -505,9 +510,10 @@ impl Pipe {
             note_nonce: 0,
             forged: 0,
             prices: false,
-            calls: CallNotes::default(),
+            calls,
             new_calls: Vec::new(),
             new_deposits: Vec::new(),
+            new_revenue: Vec::new(),
             unbacked: 0,
         })
     }
@@ -598,6 +604,14 @@ impl Pipe {
         }
         // An account's own collateral into the oracle (`OP_ORACLE_IN`, tensor/release/docs/oracle.md section 8): the feed carries
         // only those that applied. The leader's service submits its CashIn; every service checks it against this.
+        // The house's revenue moved into the oracle (`OP_HOUSE_REVENUE`, an import the card checks against its own
+        // state; docs/oracle.md): the feed carries only those that applied. The leader's
+        // service submits its HouseRevenue; every service checks it against this.
+        if let Some((account, amount)) = crate::user::revenue_of(&h) {
+            self.calls.revenue.insert(position, (account, amount));
+            self.new_revenue.push((position, account, amount));
+            return;
+        }
         if let Some((account, amount)) = crate::user::deposit_of(&h) {
             self.calls.deposits.insert(position, (account, amount));
             self.new_deposits.push((position, account, amount));

@@ -663,7 +663,7 @@ pub fn settlement_digest(c: &Contract) -> [u8; 32] {
 }
 
 /// The period's live value at this state: the contract's settlement
-/// arithmetic run on its listed, non-duplicate, Live heads' current values
+/// arithmetic run on its listed (non-duplicate) and joined Live heads' current values
 /// instead of their window levels. Each component's change is the
 /// delegation-weighted median of `change_ppm(opening, value)`; items and the
 /// index then follow [`settle`] exactly.
@@ -683,20 +683,37 @@ pub fn live_value(
     if contract.status != ContractStatus::Accumulating {
         return None;
     }
+    // Sources that joined the contract after its listing count as at settlement (`component_sources`): their
+    // opening is their fill.
+    let joined: Vec<(u32, u8)> = list
+        .board(product)
+        .and_then(|b| {
+            b.slots
+                .get(usize::from(contract.slot))
+                .map(|s| s.joined.clone())
+        })
+        .unwrap_or_default();
     let mut any = false;
     let changes: Vec<Option<i64>> = (0..contract.components.len())
         .map(|ci| {
-            let mut pairs: Vec<(i64, u64)> = contract
+            let listed = contract
                 .listed
                 .iter()
                 .filter(|l| usize::from(l.component) == ci && !l.duplicate)
-                .filter_map(|l| {
-                    let head = list.head(product, l.head_id)?;
+                .map(|l| (l.head_id, Some(l.opening)));
+            let late = joined
+                .iter()
+                .filter(|(_, c)| usize::from(*c) == ci)
+                .map(|(id, _)| (*id, None));
+            let mut pairs: Vec<(i64, u64)> = listed
+                .chain(late)
+                .filter_map(|(id, opening)| {
+                    let head = list.head(product, id)?;
                     if head.status != HeadStatus::Live {
                         return None;
                     }
                     Some((
-                        settle::change_ppm(l.opening, head.value)?,
+                        settle::change_ppm(opening.unwrap_or(head.fill_value), head.value)?,
                         head.delegation.max(1),
                     ))
                 })

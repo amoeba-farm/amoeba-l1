@@ -96,6 +96,36 @@ __device__ inline bool names_key(const uint8_t* body) {
 __device__ inline bool is_deposit(const uint8_t* bytes, uint32_t length) {
   return length >= 104 && rd32(bytes + 64) == DEPOSIT_KIND;
 }
+#if TC_WORM_VM || TC_SPOT
+// (A spot market (TC_SPOT) takes the same form as its base side's deposit: apply_bridge_deposit below.)
+// Bridged AMBA into an owner's worm-stake funds (docs/worm.md): kind 12's form under kind 23,
+// its signers' figure an AMBA ledger's deposited - staked, signed under its own domain (the AMBA mint is the config's
+// fourth 32 bytes: bridge board CONFIG_BYTES). Applied by worm/worm_vm_fund.cuh.
+constexpr uint32_t FUND_KIND = 23;
+#define TC_BRIDGE_DEPOSIT_AMBA_DOMAIN "amoeba/bridge/deposit-amba/v1"
+__device__ inline void deposit_amba_message(uint8_t* m, const uint8_t genesis_field[32], uint32_t market,
+                                            uint32_t account, uint64_t figure) {
+  const uint8_t domain[32] = TC_BRIDGE_DEPOSIT_AMBA_DOMAIN;
+  for (int i = 0; i < 32; ++i) { m[i] = domain[i]; m[32 + i] = genesis_field[i]; }
+  wr32(m + 64, market); wr32(m + 68, account); wr64(m + 72, figure);
+}
+__device__ inline bool is_fund(const uint8_t* bytes, uint32_t length) {
+  return length >= 104 && rd32(bytes + 64) == FUND_KIND;
+}
+#endif
+#if TC_SPOT
+// A spot market's AMBA opening deposit (docs/markets.md): kind 23 naming a key,
+// each signer's figure over "amoeba/bridge/open-amba/v1" (zero-padded to 32) || genesis field (32) || market (u32 LE)
+// || account (u32 LE) || figure (u64 LE) || key hash (32): 112 bytes, as kind 12's opening observation
+// (bridge_validators.py deposit_amba_message with the key hash).
+#define TC_BRIDGE_OPEN_AMBA_DOMAIN "amoeba/bridge/open-amba/v1"
+__device__ inline void open_amba_message(uint8_t* m, const uint8_t genesis_field[32], uint32_t market, uint32_t account,
+                                         uint64_t figure, const uint8_t key_hash[32]) {
+  const uint8_t domain[32] = TC_BRIDGE_OPEN_AMBA_DOMAIN;
+  for (int i = 0; i < 32; ++i) { m[i] = domain[i]; m[32 + i] = genesis_field[i]; m[80 + i] = key_hash[i]; }
+  wr32(m + 64, market); wr32(m + 68, account); wr64(m + 72, figure);
+}
+#endif
 } // namespace tc::bridge_chain
 
 namespace tc::auth {
@@ -123,7 +153,14 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
   const uint8_t domain[32] = "amoeba/tensor/auth/v1";
   constexpr uint32_t SIGNED = HEADER_BYTES + 64;
   if (form) *form = 1;
+#if TC_SPOT
+  // The spot market: kind 12 (USDC observed) credits the quote, kind 23 (AMBA observed, worm/worm_vm_fund.cuh's form:
+  // its figure signed under "amoeba/bridge/deposit-amba/v1", no key named) the base.
+  const bool amba = length >= 68 && bc::rd32(bytes + 64) == bc::FUND_KIND;
+  if (length < SIGNED + 2 || !bc::same(bytes, domain, 32) || (bc::rd32(bytes + 64) != bc::DEPOSIT_KIND && !amba) ||
+#else
   if (length < SIGNED + 2 || !bc::same(bytes, domain, 32) || bc::rd32(bytes + 64) != bc::DEPOSIT_KIND ||
+#endif
       bc::rd32(bytes + 76) || bc::rd64(bytes + 80) || bc::rd64(bytes + 88) || bc::rd32(bytes + 96) != 64 ||
       bc::rd32(bytes + 100)) return MALFORMED;
   const uint8_t* body = bytes + HEADER_BYTES;
@@ -151,6 +188,11 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
     if (int(signer) <= last || signer >= bc::hot_count || !(bc::hot_purposes[signer] & 1u /* HOT_RECEIPTS */) ||
         observed < total) return BAD_SIGNATURE;
     last = int(signer);
+#if TC_SPOT
+    // Kind 23: the AMBA observation, or with a key named an AMBA opening deposit (open-amba/v1, 112 bytes).
+    if (amba && opening) bc::open_amba_message(message, bytes + 32, market, account, observed, body + 8); else
+    if (amba) bc::deposit_amba_message(message, bytes + 32, market, account, observed); else
+#endif
     if (opening) bc::deposit_key_message(message, bytes + 32, market, account, observed, body + 8);
     else bc::deposit_message(message, bytes + 32, market, account, observed);
     // The hot keys were found canonical and of prime order when their grants were accepted.
@@ -163,7 +205,13 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
   if (opening && (root_keyed(s, account) ||
                   (s.roots[account].revoked && s.roots[account].revoked != funding_tag(body + 8))))
     return ACCOUNT_TAKEN;
+#if TC_SPOT
+  // The spot market: each asset's own received total (tc.cuh do_cash, the asset in side).
+  if (total <= (amba ? s.market.accounts[account].base_received : s.market.accounts[account].quote_received))
+    return ALREADY_EXECUTED;
+#else
   if (total <= s.market.accounts[account].received) return ALREADY_EXECUTED;
+#endif
   return APPLIED;
 }
 template<uint32_t R, uint32_t S, uint32_t H>
@@ -196,6 +244,10 @@ static __device__ __noinline__ Admission apply_bridge_deposit(State<R,S,H>& s, c
   }
   TxVector tx = {};
   tx.version = VERSION; tx.op = OP_BRIDGE_IN; tx.market = market; tx.account = account; tx.reserved[0] = total;
+#if TC_SPOT
+  const bool amba = bc::rd32(bytes + 64) == bc::FUND_KIND;   // kind 23: the base (AMBA); kind 12: the quote (USDC)
+  tx.side = amba ? ASSET_BASE : ASSET_QUOTE;
+#endif
 #if TC_SETTLEMENT
   // Closed or Final: refused as a deposit is (apply_with), its own position and outcome.
   if (s.settle.record.phase != settle::PHASE_OPEN
@@ -206,8 +258,18 @@ static __device__ __noinline__ Admission apply_bridge_deposit(State<R,S,H>& s, c
 #endif
   merkle::apply_event_kept(&s.market, &s.kept, &tx, &result.trade, id);
   // An opening deposit that credited the slot binds it to its key (auth.cuh open_funded), for that key's OPEN.
+#if TC_SPOT
+  // An opening deposit of either asset that credited the slot binds it to its key.
+  if (bc::names_key(body) && (amba ? s.market.accounts[account].base_received : s.market.accounts[account].quote_received))
+    s.roots[account].revoked = funding_tag(body + 8);
+#else
   if (bc::names_key(body) && s.market.accounts[account].received) s.roots[account].revoked = funding_tag(body + 8);
+#endif
+#if TC_SPOT
+  result.kind = amba ? bc::FUND_KIND : bc::DEPOSIT_KIND;
+#else
   result.kind = bc::DEPOSIT_KIND;
+#endif
   result.position = s.market.executed;
   auto& saved = s.receipts[(result.position - 1) % H];
   saved = {}; saved.account = account; saved.root = 2; saved.session = 0; saved.nonce = total;

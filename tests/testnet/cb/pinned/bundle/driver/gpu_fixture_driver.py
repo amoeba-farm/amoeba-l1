@@ -18,7 +18,10 @@ Handle, U32, U64 = c.c_void_p, c.c_uint, c.c_uint64
 # not (cuMemAlloc / cuCtxSetLimit out of memory). A module that grows past it is refused at load (check_stack):
 # raise TC_STACK_BYTES for it (one or two processes a card fit 64 KiB), never lower the check.
 import os
-STACK = int(os.environ.get('TC_STACK_BYTES', '40960'))
+# TC_STACK_BYTES=fit: the context's stack is its first module's deepest frame, rounded up to 512 bytes, set once that
+# module is loaded (a process that loads one module: a spot bundle's client role, TC_STACK_BYTES_CLIENT). A module
+# loaded into the context later is checked against it, as against a fixed one.
+STACK = None if os.environ.get('TC_STACK_BYTES') == 'fit' else int(os.environ.get('TC_STACK_BYTES', '40960'))
 
 
 class Gpu:
@@ -62,8 +65,16 @@ class Gpu:
         self.init(0)
         self.create(c.byref(self.context), 0, device)
         try:
-            self.limit(0, STACK)
+            self.stack = STACK
+            self.limit(0, STACK if STACK is not None else 512)
             self.load(c.byref(self.module), str(Path(fatbin).resolve()).encode())
+            if self.stack is None:
+                try:
+                    deepest = max(self.frames().values(), default=0)
+                except (RuntimeError, AttributeError):
+                    deepest = 12288     # a driver without the enumeration (CUDA < 12.4): the bundles' fixed stack
+                self.stack = max(512, (deepest + 511) // 512 * 512)
+                self.limit(0, self.stack)
             self.check_stack()
         except BaseException:
             self.close()
@@ -91,8 +102,9 @@ class Gpu:
         except (RuntimeError, AttributeError):
             return  # a driver without the enumeration (CUDA < 12.4): not checked
         deepest = max(frames.items(), key=lambda kv: kv[1]) if frames else ('', 0)
-        if deepest[1] > STACK:
-            raise RuntimeError(f'kernel {deepest[0]} needs a {deepest[1]}-byte stack frame; TC_STACK_BYTES is {STACK}')
+        stack = getattr(self, 'stack', STACK)
+        if deepest[1] > stack:
+            raise RuntimeError(f'kernel {deepest[0]} needs a {deepest[1]}-byte stack frame; TC_STACK_BYTES is {stack}')
 
     def api(self, name, *types):
         function = getattr(self.library, name)
@@ -103,10 +115,40 @@ class Gpu:
                 raise RuntimeError(f"{name}: CUDA error {status}")
         return call
 
+    # TC_TERM_VRAM_REPORT=1 (TEST, a card run's memory accounting): every allocation's size by the driver line that
+    # asked for it, for vram_report.
+    ALLOCATIONS = {} if os.environ.get('TC_TERM_VRAM_REPORT') == '1' else None
+
     def alloc(self, size):
         pointer = U64()
         self.allocate(c.byref(pointer), size)
+        if Gpu.ALLOCATIONS is not None:
+            import sys
+            frame = sys._getframe(1)
+            site = f'{Path(frame.f_code.co_filename).name}:{frame.f_lineno}'
+            count, total = Gpu.ALLOCATIONS.get(site, (0, 0))
+            Gpu.ALLOCATIONS[site] = (count + 1, total + int(size))
         return pointer
+
+    def vram_report(self, role):
+        """TC_TERM_VRAM_REPORT=1: one JSON line of this process's card memory once its setup is done: the card's used
+        and free bytes, the context's stack limit and the local memory it reserves (limit x SMs x the threads an SM
+        holds), and the driver's allocations by the line that asked (largest first). None when off."""
+        if Gpu.ALLOCATIONS is None:
+            return None
+        free, total = c.c_size_t(), c.c_size_t()
+        self.api("cuMemGetInfo_v2", c.POINTER(c.c_size_t), c.POINTER(c.c_size_t))(c.byref(free), c.byref(total))
+        stack = c.c_size_t()
+        self.api("cuCtxGetLimit", c.POINTER(c.c_size_t), U32)(c.byref(stack), 0)   # CU_LIMIT_STACK_SIZE
+        sms, threads = c.c_int(), c.c_int()
+        self.attribute(c.byref(sms), 16, self.device)        # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+        self.attribute(c.byref(threads), 39, self.device)    # CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR
+        sites = sorted(Gpu.ALLOCATIONS.items(), key=lambda kv: -kv[1][1])
+        mib = 1 << 20
+        return dict(vram=dict(role=role, card_used_mib=(total.value - free.value) // mib, card_free_mib=free.value // mib,
+                              stack_bytes=stack.value, local_reserved_mib=stack.value * sms.value * threads.value // mib,
+                              allocated_mib=round(sum(t for _, t in Gpu.ALLOCATIONS.values()) / mib, 1),
+                              top=[[site, n, round(t / mib, 2)] for site, (n, t) in sites[:20]]))
 
     def free(self, pointer):
         if pointer and pointer.value:

@@ -1,25 +1,30 @@
 # The worm: maker slots
 
 A **worm** is a market-making model that runs on the validators' GPUs, next to the order book, so it can quote
-without a network hop. The maker slot is its place on the chain: an owner account, a home validator, the id of
-its model, and the limits its quotes must respect.
+without a network hop. The maker slot is its place on the chain: an owner account, the model, and the limits its
+quotes must respect.
 
-There are two designs, and they differ in what consensus checks:
+There are two designs, and they differ in what consensus checks. Both run in production: the VM-on builds run them
+side by side in the same markets.
 
-| | Live design (in production) | Worm VM v2 (specified, not in production) |
+| | House worm (guarded model) | Worm VM v2 |
 |---|---|---|
-| What runs the model | A model runtime outside consensus, on one validator | An integer virtual machine that every validator runs identically |
+| What runs the model | A model runtime outside consensus, on one validator | An integer virtual machine that every validator runs identically, inside execution |
 | Arithmetic | Floating point allowed (fp16 tensor-core matrix products) | Integers only, exactly specified |
 | What validators agree on | The quotes the model output, checked against an exact **guard** | The VM's execution, its state and its orders |
-| Who can run a worm | Slot 0 only, the house worm, set by configuration | Staked owners (designed; not built) |
+| Who can run a worm | Slot 0 only, the house worm, set by configuration | Any account that stakes AMBA bridged from Solana and registers a worm image |
+| Build switches | `TC_WORM_VIEW=1`, `TC_WORM_GUARD=1` | `TC_WORM_VM=1` |
 
-This document covers the live design (sections 1 to 5), the Worm VM v2 (section 6), and what is not built
+This document covers the house worm (sections 1 to 5), the Worm VM v2 (section 6), and what is not built
 (section 7). Market rules are in [markets.md](markets.md); request formats in [transactions.md](transactions.md).
 
 ## 1. What is in production
 
 The production profiles build with `TC_WORM_VIEW=1` and `TC_WORM_GUARD=1` and require the house worm
-(`service.house_worm: true`). One slot is used:
+(`service.house_worm: true`). The VM-on profiles (`production-credit-vm.json`, `production-credit-vm-transfer.json`)
+keep both switches and the house worm and add `TC_WORM_VM=1`, so the house worm quotes beside the Worm VM v2's worms
+(section 6). The AMBA/USDC spot market's build compiles neither the guard nor the VM ([markets.md](markets.md)).
+One guard slot is used:
 
 | Field | Production value |
 |---|---|
@@ -84,8 +89,9 @@ size `u32`), and a 32-byte output digest. The mailbox is in device memory, with 
 ### 2.5 House worm #0
 
 House worm #0 quotes a ladder of 8 levels a side around a reference price: the outside midpoint when the book is
-two-sided; otherwise the market's oracle mark; with neither, its anchor tick 512 (and then the guard keeps
-nothing, because the guard has no reference). Level l sits l + 1 ticks out with 10(l + 1) lots. It leans against
+two-sided, held to within one tick of the market's oracle mark when there is one (as the guard's reference,
+section 4.2); otherwise the oracle mark; with neither, its anchor tick 512. Without a fresh mark the guard has no
+reference and keeps nothing. Level l sits l + 1 ticks out with 10(l + 1) lots. It leans against
 inventory: every 50 lots long moves each bid one tick further out and takes 2% off each bid's size per 10 lots;
 at 500 lots long no bids are left. Short positions affect the asks the same way.
 
@@ -159,9 +165,11 @@ A quote is kept only if, in this order:
 5. it is post-only against the live book, and the owner can fund it. In a market with a credit line (the credit
    profile), a quote of the credit owner must also pass the carry rule described in [markets.md](markets.md).
 
-**The reference R** is the outside midpoint, `floor((best outside bid + best outside ask) / 2)`, when both sides
-have an order that is not the slot owner's. Otherwise it is the market's oracle mark, if the mark was applied at
-most `max_age` positions ago. Otherwise R is absent and the slot withdraws.
+**The reference R** (`worm.cuh: reference`) needs a fresh oracle mark: one applied at most `max_age` positions ago.
+With no fresh mark R is absent and the slot withdraws, whatever the book holds. With one, R is the mark; when both
+sides have an order that is not the slot owner's, R is the outside midpoint,
+`floor((best outside bid + best outside ask) / 2)`, held to within `ANCHOR_TICKS` = 1 tick of the mark. Small
+outside orders therefore cannot move the house worm's prices away from the mark.
 
 **The oracle mark** is set by an oracle import with op 5 (`OP_ORACLE_PRICE`), checked against each validator's
 import ring like other imports. An import whose oracle position is not above the mark's is refused with reason 17
@@ -195,50 +203,236 @@ The service's replay applies the same events with an independent Python statemen
 
 ## 6. Worm VM v2
 
-The Worm VM v2 is a specified execution mode in which every validator runs each admitted worm once per certified
-market tick, with integer arithmetic only, so the worm's execution itself is consensus. It is **not wired into
-production**. This section summarizes its specification; the byte-level contract (record layouts, opcode table,
-lookup tables and conformance vectors) is the specification itself.
+In the Worm VM v2 every validator runs each admitted worm once per market tick, with integer arithmetic only, so the
+worm's execution, its state and its orders are consensus. It runs in production in the VM-on profiles. Any account
+can run a worm: it stakes AMBA bridged from Solana (section 6.3), uploads an image, and registers it on a trading
+sub-account allocated to it.
 
-### 6.1 The specification in brief
+### 6.1 The machine
 
 | Part | Summary |
 |---|---|
 | Tiers | Tier 1: code and weights up to 32,768 bytes, state 4,096, scratch 16,384, 65,536 units per invocation, compute weight 1. Tier 2: 262,144, 16,384, 49,152, 262,144 units, weight 4. Both: 8 intent slots |
 | Upload image | `WormHeader` (152 bytes) `|| code || weights`. Code and weights hashes are SHA-256 of `amoeba/tensor/worm-code/v2` and `amoeba/tensor/worm-weights/v2` followed by the bytes |
 | Machine | 16 64-bit registers; four memory regions (context read-only, weights read-only, persistent state, scratch) selected by address bits 31..30; loops through a hidden stack of depth 4 |
-| Instructions | 8 bytes each; arithmetic, saturating and Q16 arithmetic, compares, loads and stores, forward jumps, bounded loops, `EMIT_ORDER`, `PRECOMPILE`, `HALT`. Every program is verified statically before upload is accepted |
+| Instructions | 8 bytes each; arithmetic, saturating and Q16 arithmetic, compares, loads and stores, forward jumps, bounded loops, `EMIT_ORDER`, `PRECOMPILE`, `HALT`. Every program is verified statically before it is registered |
 | Precompiles | `MATMUL_I8`, `LUT_ACT` (ReLU, GELU, SiLU, sigmoid, tanh tables given as bytes), `SOFTMAX_Q`, `TREE_EVAL` |
 | Meter | Each instruction has a fixed cost in units; running out faults. A fault rolls back the worm's state and discards its intents |
 | Tick | Drawdown breakers; ranking by stake per compute weight; admission until the tick's unit capacity is used; intent validation with position and funding checks; one uniform-price batch auction per tick with a defined fill order |
 | Commitment | A per-market subroot over all active worms' headers and states (`amoeba/tensor/worm-state/v2`, `amoeba/tensor/worm-root/v2`) |
-| Vectors | Appendix B: instruction boundaries, precompiles, admission, rollback, auction, roots |
+| Vectors | Conformance vectors for instruction boundaries, precompiles, admission, rollback, the auction and the roots |
 
-The specification names `sm_89` as its target and Rust as the offline reference.
+The CUDA code targets `sm_89`. The Rust crate is the reference it is compared with byte for byte (section 6.7).
 
-### 6.2 Reference implementations
+### 6.2 On the chain
 
-| Component | What it implements |
+Five request kinds carry it (byte formats in [transactions.md](transactions.md#request-kinds)):
+
+| Kind | Name | Sent by | What it does |
+|---:|---|---|---|
+| 19 | `WORM_UPLOAD_PART` | Unsigned; the header names the uploader | Stages one 736-byte part of a worm image (object 1) or of replacement weights (object 2). Each part names the next part's request id. Only an account with standing, worm-stake funds or a sub-account allocated to it, may stage |
+| 20 | `WORM_REGISTER` | The owner's root | Registers the worm whose image starts at the named part, on the named sub-account |
+| 21 | `WORM_CONTROL` | The owner's root, or one of its sessions for `PAUSE` | Worm and owner operations (section 6.4) |
+| 22 | `WORM_TICK` | The leader | One tick of the market |
+| 23 | `WORM_FUND` | A quorum of validators | Bridged AMBA into the owner's funds (section 6.3) |
+
+**The bank.** Each market's consensus state holds one v2 bank (`coreb/bank.cuh: Bank`):
+
+| Part | Contents |
 |---|---|
-| `tensor-worm-vm` (Rust crate, `#![forbid(unsafe_code)]`) | The whole specification: image parsing, the static verifier, the VM, precompiles and tables, the tick transition (ranking, admission, intent validation, the batch auction) and the subroot. A command-line tool with `verify IMAGE` and `run IMAGE --mid --spread --imbalance --position --collateral --ticks`. Tests in `tests/machine.rs` and `tests/market.rs` |
-| `worm_vm/` CUDA kernels (`worm_vm.cuh`, `worm_precompiles.cuh`, `worm_luts.cuh`, `worm_abi.cuh`) | The verifier (`verify_bytecode`) and the per-invocation VM. `tc_worm_vm_tick` runs one block of 32 threads per admitted worm on a frozen market snapshot. Ranking, the auction and the subroot are not in the CUDA code |
-| `worm_vm_selftest.cu` | Replays the conformance vectors on the host (`TC_WORM_VM_HOST_ONLY`) or on a GPU (`--gpu`); reads vector bundles (`WVMVEC01`) |
-| `worm_sdk.py` (Python SDK) | `WormAsm` (an assembler), `pack_image`, and two compilers: `compile_mlp_market_maker` (dense i8 layers with a chosen activation and optional softmax) and `compile_tree_strategy` (integer decision trees) |
+| Stake rules | `min_slot_stake` (a Tier 1 worm's minimum; Tier 2 needs four times it), `notional_per_amba` (the most `max_position_notional` a whole staked AMBA allows), quote levels per side by stake (`levels_base`, `levels_step`, `levels_max`), `epoch_ms`, `fault_limit` |
+| Funds | `funds[owner] = {available, unstaking, unlock_epoch}`: AMBA an owner can stake, and withdrawn stake waiting for its epoch to end |
+| Allocations | `allocations[sub-account] = owner` |
+| Registry | Up to 80 worms: header, owner, sub-account, cost basis, consecutive faults, the orders it owns, its persistent state |
+| Bridged AMBA | `amba[owner] = {received, sent}`: the AMBA kind 23 ever credited and `FUNDS_OUT` ever sent back out |
+| Market | The oracle mark (set by the same `OP_ORACLE_PRICE` imports as the guard's), the last tick with its time and epoch, the last eight batch trades |
+| Staging | Upload parts waiting for a `WORM_REGISTER` or an `UPDATE_WEIGHTS`, at most 1,024 |
 
-### 6.3 What the v2 work does not include
+Code and weights bytes live in an append-only arena beside the bank, bound through the headers' hashes. Funds and
+allocations hold up to 256 entries each.
 
-- No path from the chain to the VM: no registration request, no tick input built from a committed range, no
-  subroot in the market's state root.
-- The confidential-computing phase described in the specification (GPU trusted execution environments,
-  attestation, encrypted transport) is design only.
+**The opening.** At a market's first VM-on term every validator opens the same fresh bank from
+`TC_TERM_WORM_VM_OPEN` = `funds;allocations;units;margin_bps[;params]`: initial funds and allocations, the market's
+`max_tick_compute_units`, its initial margin in basis points, and the stake rules (`worm_vm_host.py: open_bank`,
+`core_b_worm_vm.cuh: tc_live_sink_worm_vm_open`). Every later term carries the bank (section 6.6).
+
+**Registration.** A `WORM_REGISTER` body is the id of the image's first part (32 bytes), the sub-account (u32) and
+28 zero bytes. Before any change the chain checks (`bank.cuh: register_worm`): the sub-account is allocated to the
+signer, has no worm registered on it and no resting order; the part chain is complete and all the signer's; the
+image decodes and its bytecode passes the static verifier; the worm id is new; the header's owner is
+`H("amoeba/tensor/worm-owner/v2" || chain id || market u32 || the signer's account u32)`; the declared stake meets
+the tier's minimum, allows the header's `max_position_notional`, and is within the signer's available funds; the
+header's peak equity equals the sub-account's marked equity; the registry has room. Applied, the stake moves from
+the owner's funds into the worm, the parts are consumed, and the sub-account is bound to the worm.
+
+**A bound sub-account is the VM's alone.** While a worm is registered on it, every request whose header names the
+sub-account is refused (`WORM_REFUSED`, code 8), so no root or session can trade, cancel or withdraw on it
+(`auth/apply_with.cuh`). It is funded with USDC before it is registered. `RETIRE` frees it (section 6.4).
+
+**The tick.** When a range closes with rows in it, the leader adds one `WORM_TICK` row as its last row, if the
+range still has room for the tick's worst case: `8 x min(floor(max_tick_compute_units / 65,536), 80)` placed orders
+(`core_b_external_api_receive.cuh: worm_vm_place_group`). The row is unsigned, names account 0, and carries only its
+number (the nonce) and the leader-stamped time in milliseconds. A `WORM_TICK` a client sends is dropped. On a
+market with no other traffic the leader forces a range holding only a tick, at most once per
+`TC_TERM_WORM_VM_IDLE_MS` (default 1,000), and only while its driver sees an active worm or withdrawn stake coming
+due. These are the leader's choices; every effect is the validators' own.
+
+Every validator applies the row at position P = executed + 1, with tick id P and, as its block hash, the event leaf
+of the position before it (`worm_vm_auth.cuh: worm_vm_tick_opening`). The tick's time must not go back. A tick with
+no active worm is refused (no position) unless withdrawn stake is due; then it only ends the epoch. Otherwise
+(`coreb/tick.cuh`):
+
+1. **Breakers.** An active worm whose equity has fallen more than `max_drawdown_bps` below its peak stops, and its
+   orders leave. The others' peaks rise with their equity.
+2. **Admission.** The rest are ranked by stake per tier weight, then worm id, and admitted while the market's
+   `max_tick_compute_units` lasts: 65,536 units for a Tier 1 worm, 262,144 for Tier 2.
+3. **Invocation.** Each admitted worm runs on a frozen snapshot of the book and its own funded view. On the
+   execution walk's grid each runs as one 32-lane warp. `fault_limit` faults in a row stop a worm.
+4. **Intents.** Each order intent is checked: a tick in 1 to 1022, the quote levels per side its stake allows, its
+   position limit, and Core B's reserve rule over all of the sub-account's resting and staged orders, so every order
+   a worm leaves is funded.
+5. **Auction and placement.** One uniform-price batch auction clears the intents against the book, and fills settle
+   on the accounts' funded rows. Every surviving fresh order then rests at the tail of its level as an ordinary Core B
+   order, the j-th at position P + j. The event takes positions P to P + n; its reply row gives n in `rested`.
+6. **Epoch.** Withdrawn stake whose epoch has ended becomes available (section 6.3).
+
+### 6.3 Staking with bridged AMBA
+
+A worm's stake is its owner's own AMBA, bridged from Solana ([bridge.md](bridge.md), section 7):
+
+1. The owner deposits AMBA on Solana to its account's bridge recipient on that market's chain: the recipient USDC
+   uses, on the AMBA mint.
+2. Each validator reads the account's AMBA ledger and signs its **worm-stake figure**, `deposited - staked`. A
+   carryover claim adds its staked part to both counters. That part counts in the house maker's credit pool, so it
+   never also becomes worm stake.
+3. A relayer joins three or more observations into a `WORM_FUND` (kind 23), in the form kind 12 has for a USDC
+   deposit: the body is `total u64` and 56 zero bytes, followed by 3 to 8 validator attestations over
+   `pad32("amoeba/bridge/deposit-amba/v1") || chain id || market u32 || account u32 || figure u64`. The chain checks
+   it as it checks kind 12 (`worm_vm_fund.cuh: fund_refusal`): form, chain id, market, an account with a key, a
+   quorum of granted hot keys over figures at or above `total`, and `total` above `amba[account].received`
+   (`ALREADY_EXECUTED` otherwise). Applied, it takes one position, credits `total - received` to
+   `funds[account].available`, and sets `amba[account].received = total`. A repeated certificate credits nothing.
+4. The owner stakes from `available`: at `WORM_REGISTER`, or later with `STAKE_DELTA`.
+5. To take AMBA back, the owner withdraws stake with `STAKE_DELTA`, waits for the epoch to end, and sends
+   `FUNDS_OUT`. The validators then sign the release of that amount from the AMBA vault.
+
+**The epoch rule.** A tick's epoch is its leader-stamped time divided by `epoch_ms`. Stake withdrawn during epoch e
+waits in `unstaking`; the first tick of a later epoch makes it `available`. That tick runs even when no worm is
+active.
+
+### 6.4 `WORM_CONTROL`
+
+The body (`wire.cuh: parse_control`): byte 0 the operation, byte 1 the authority (1: the account's root, session 0;
+0: one of its sessions, `PAUSE` only), bytes 2..7 zero, bytes 8..15 the worm id, then the operation's argument and
+zero padding. Operations 5 to 7 act for an account, not a worm, and name worm id 0.
+
+| Op | Name | Signer | Argument | Effect |
+|---:|---|---|---|---|
+| 0 | `PAUSE` | The worm's owner, root or session | | The worm stops; its sub-account's resting orders are cancelled at this position |
+| 1 | `RESUME` | The worm's owner | | Active again, if its stake meets the tier's minimum and allows its notional limit |
+| 2 | `UPDATE_WEIGHTS` | The worm's owner | First part id of staged weights (32) | New weights for the same code, within the tier's image size |
+| 3 | `UPDATE_LIMITS` | The worm's owner | `max_position_notional` u64, `max_drawdown_bps` u16 | New limits: drawdown at most 10,000 bps, notional within what the stake allows |
+| 4 | `STAKE_DELTA` | The worm's owner | amount u64, direction u8 (0 add, 1 withdraw) | Add: `available` into the worm's stake. Withdraw: stake into `unstaking` until the epoch ends. A partial withdrawal must leave the tier's minimum and the notional limit covered; withdrawing all of it stops the worm and cancels its orders |
+| 5 | `ALLOCATE` | The sub-account | owner u32 | `allocations[signer] = owner`; never to itself, never twice |
+| 6 | `DEALLOCATE` | The sub-account | | Removes the signer's allocation; refused while a worm is registered on it |
+| 7 | `FUNDS_OUT` | The owner | amount u64 (above 0), `after` u64, destination token account (32) | `available -= amount`, `amba[owner].sent = after`, where `after` must be the owner's `sent` plus `amount` |
+| 8 | `RETIRE` | The worm's owner | | Removes a stopped worm (stake 0, inactive, no orders) from the registry. Its sub-account is free and signs again; the worm id can be registered again |
+
+Every operation but `PAUSE` needs the root. `FUNDS_OUT` names its own `after`, so its release needs nothing but the
+applied row, and an owner's withdrawals apply one at a time in the order they name. A worm is stopped once its whole
+stake is withdrawn; its unstaking AMBA stays its owner's and becomes available with the epoch.
+
+### 6.5 Refusals
+
+A request the v2 rules refuse takes no position, uses no nonce and changes nothing. Its admission is
+`WORM_REFUSED` (22), or `MALFORMED` for a body the v2 parse rejects, and its reply row carries `class << 8 | code` in
+the control field: class 1 for a malformed body, 2 for a refusal. The refusal codes (`coreb/common.cuh`;
+`coreb/bundle.rs: refusal_code`):
+
+| Code | Refusal | Code | Refusal |
+|---:|---|---:|---|
+| 1 | `MALFORMED` | 15 | `BAD_LIMITS` |
+| 2 | `WRONG_MARKET` (also kind 23 on a market whose bank was never opened) | 16-21 | `INCOMPLETE`: missing part, wrong index, wrong object, wrong length, wrong owner, bad link |
+| 3 | `WRONG_CHAIN` | 24 | `REGISTRY_FULL` |
+| 4 | `BAD_IMAGE` | 25 | `STAGING_FULL` |
+| 5 | `DUPLICATE_WORM` | 26 | `SUB_ACCOUNT_BUSY` (resting orders at registration) |
+| 6 | `WRONG_OWNER` | 27 | `STAKE_BELOW_MINIMUM` |
+| 7 | `NOT_ALLOCATED` | 28 | `NOTIONAL_OVER_CAP` |
+| 8 | `SUB_ACCOUNT_BOUND` | 29 | `OWNER_UNFUNDED` (an upload without standing) |
+| 9 | `INSUFFICIENT_STAKE` | 30 | `ALREADY_ALLOCATED` |
+| 10 | `STAKE_OVERFLOW` | 31 | `INSUFFICIENT_FUNDS` |
+| 11 | `EQUITY_MISMATCH` | 32 | `WRONG_TOTAL` |
+| 12 | `NO_MARK` | 33 | `SELF_ALLOCATION` |
+| 13 | `UNKNOWN_WORM` | 34 | `NOT_STOPPED` |
+| 14 | `OVER_BUDGET` | | |
+
+A refused `WORM_TICK` uses the tick codes instead: 1 no active worm, 2 stale tick, 3 no mark, 4 invalid input
+(for example a crossed book or a mark off the grid), 5 overflow of the node's working book. Kind 23's form, quorum
+and total checks are ordinary admissions, as kind 12's.
+
+### 6.6 Commitments, carrying and proofs
+
+**Event leaves.** An applied v2 row's event leaf binds, in place of its request id, a hash of the request id and the
+bank's manifest head after the row, with a control outcome (status 2, `filled` the kind, `rested` the row's code).
+The manifest head hashes the bank's canonical serialization (`manifest.rs`) in 2,048-byte chunks. A tick's placement
+j at position P + j has a leaf of its own (`coreb/leaf.cuh`):
+
+```text
+v2 request   = H(pad32("amoeba/tensor/worm-vm-leaf/v2") || request id || manifest head after the row)
+chunk digest = H("amoeba/tensor/worm-manifest-chunk/v3" || chunk)
+head         = H("amoeba/tensor/worm-manifest/v3" || chunk digests || manifest length u64)
+placement j  = event_leaf(H(pad32("amoeba/tensor/worm-vm-place/v2") || P u64 || j u32), no fills,
+                          head(P + j, status 2, filled 22, rested j))
+```
+
+Every change to the bank, a tick's included, is therefore under the range's receipt root.
+
+**State root.** While a worm is active, the market's authority folds in the subroot (`auth/commitment.cuh`). The
+subroot is a binary tree under `amoeba/tensor/worm-root/v2` over the active worms' leaves. With no worm active the
+authority is what it is without the VM. The house worm's table digest stays an input of the state root
+([state-commitments.md](state-commitments.md)).
+
+```text
+authority' = H(pad32("amoeba/tensor/auth-worm/v2") || authority || subroot)
+worm leaf  = H("amoeba/tensor/worm-state/v2" || header || state)
+```
+
+**Across terms.** The bank is term-crossing state. A term's end exports it as a v2 section (`WVMBANK1`: the manifest
+without staged parts, the market's v2 words, and every referenced code and weights blob once;
+`worm_vm_section.py`, `coreb/carry.cuh`), and background checkpoints lay it out the same way. The next term's opening
+carries it, and the opening digest binds it last. Staged parts are not carried: an upload that spans a term end is
+sent again.
+
+```text
+pad32("amoeba/tensor/worm-vm-open/v2") || carried manifest head || max_tick_compute_units u64
+|| the mark's oracle position u64 || initial_margin_bps u32
+```
+
+**Row proofs.** A v2 row is proven in a `TC/api-proof/v3` batch: the `TC/api-proof/v2` batch with 48 more bytes after
+each entry's receipt leaf, namely the manifest head the row's leaf bound and, for a `WORM_TICK`, its number and time
+(zero for other rows), from which a client that never had the tick's bytes rebuilds it (`core_b_row_proofs.cuh`,
+`row_proofs.py`). A tick's placements are the leaves after the tick's, with its arrival and ring slot. The gateway
+releases a v2 row only with its proof, as any row, and the shared-USDC relay rebuilds each range's whole receipt
+tree, v2 rows and placements included, against the certified root.
+
+### 6.7 Where the code is
+
+| Component | Where | What |
+|---|---|---|
+| Rust reference | `crates/tensor-worm-vm` (`#![forbid(unsafe_code)]`) | The machine: image parsing, the static verifier, the VM, precompiles and tables, the tick transition, the subroot. In `src/coreb/`, the Core B embedding: wire, staging, the registry with funds, allocations and bridged AMBA, the manifest, the tick adapter on Core B's grid, the placement leaves. Command line: `verify IMAGE`, `run IMAGE --mid --spread --imbalance --position --collateral --ticks`, `dump-coreb` (the differential bundle the CUDA code is checked against) |
+| CUDA reference | `crates/tensor-gpu/kernels/worm_vm/` | The VM (`worm_vm.cuh`, `worm_precompiles.cuh`, `worm_luts.cuh`, `worm_abi.cuh`) and `coreb/`, the same rules as host and device headers (`coreb/API.md`): the bank, the tick in phases and on lanes, the leaves, the carried section. `worm_vm_selftest.cu`, `coreb/coreb_selftest.cu` and `coreb/carry_selftest.cu` check them |
+| Execution module | `tests/testnet/cb/pinned/sink/` | A copy of the CUDA reference in `crates/tensor-gpu/worm_vm/`; the ordered effects in `crates/tensor-gpu/worm/worm_vm_auth.cuh` (kinds 19 to 22) and `worm_vm_fund.cuh` (kind 23); v2 proof heads in `worm_vm_proof.cuh`; the parse in `auth_wire.cuh`; the opening, read and export kernels in `tests/core_b_worm_vm.cuh` |
+| Ordering module | `tests/testnet/cb/pinned/ordering/` | The leader's tick in `tests/core_b_external_api_receive.cuh` |
+| Driver | `tests/testnet/cb/pinned/bundle/driver/` | `worm_vm_host.py` (the opening, the idle-tick arming), `worm_vm_section.py` (the carried section) |
+| Gateway | `tests/testnet/cb/service/` | `service_market.py: WormVm` (the bank replayed from the gateway's own replies, `wormVm` in the market view), `service_wire.py: worm_vm_body` (the v2 body checks), `bridge.py` (the AMBA relay) |
+| SDK | `worm_vm_sdk/worm_sdk.py` | `WormAsm` (an assembler), `pack_image`, and two compilers: `compile_mlp_market_maker` (dense i8 layers with a chosen activation and optional softmax) and `compile_tree_strategy` (integer decision trees) |
 
 ## 7. Not built
 
-These are designed in the maker-slot specifications but are not in production:
+The house worm:
 
-- Staked slots for other owners: registration, stake, the slot minimum, ranking by stake, eviction, compute
-  budgets by stake. Only slot 0 exists, by configuration.
-- Activation requests and model swaps by an owner on the chain.
+- Guard slots for other owners. The guard serves slot 0 only, set by configuration; other owners' worms run on the
+  Worm VM v2.
 - Take-over by another follower when a slot's home is silent. The home is fixed; if it stops, the slot stops
   quoting.
 - Reading the proposed (not yet committed) state. It exists behind `TC_WORM_PROPOSED`, which production does not
@@ -247,3 +441,17 @@ These are designed in the maker-slot specifications but are not in production:
   because the chain has no agreed clock.
 - Penalties for a leader that omits or delays sections. The placed sections record the sender's `seq` and card
   time, which is evidence, but nothing acts on it.
+
+The Worm VM v2:
+
+- Displacement when the registry is full. A full registry refuses a new worm; a larger stake does not evict a
+  smaller one.
+- Continuous fills on the tape. The snapshot's eight trades are v2 batch fills only. Continuous fills of a worm's
+  resting orders reach its cost basis at the next tick but not the tape.
+- AMBA releases outside the withdraw route. The gateway posts a `FUNDS_OUT`'s release only when it took the request
+  through `POST /v1/l1/bridge/withdraw`. One sent through `POST /v1/l1/submit` applies on the chain and is paid only
+  when a later release of the same owner, signed from Solana's released total, covers it.
+- `tensor-view` replays kinds 19 to 22 through the reference crate but not kind 23, and it reads a VM-on market
+  from its rows, not from its journals.
+- The confidential-computing phase of the design (GPU trusted execution environments, attestation, encrypted
+  transport) is design only.

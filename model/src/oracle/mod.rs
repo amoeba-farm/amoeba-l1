@@ -95,12 +95,13 @@ pub struct OracleList {
     backings: BTreeMap<(Id, Source), Backing>,
     awarded: BTreeMap<Id, u64>,
     /// Oracle cash (tensor/release/docs/oracle.md section 8): every unit the chain's accounts ever moved in
-    /// ([`Call::CashIn`], each backed by its `OP_ORACLE_IN` on the chain) and every unit ever paid back
+    /// ([`Call::CashIn`], each backed by its `OP_ORACLE_IN` on the chain; [`Call::HouseRevenue`], by its
+    /// `OP_HOUSE_REVENUE` import) and every unit ever paid back
     /// ([`Call::CashOut`]), and the payouts in order, each one `OP_ORACLE_OUT` row.
     cash_in: u64,
     cash_out: u64,
     payouts: Vec<Payout>,
-    /// With no council seats and no operator (owner, 17 November): the
+    /// With no council seats and no operator: the
     /// stakers decide, the calendar runs itself. `None`: the legacy list
     /// with seats and an operator.
     pub(crate) stakers: Option<stakers::Stakers>,
@@ -337,7 +338,8 @@ impl OracleList {
         Ok(())
     }
 
-    /// All the cash in the list. Only [`Call::CashIn`] and [`Call::CashOut`] change it, by exactly their amounts:
+    /// All the cash in the list. Only [`Call::CashIn`], [`Call::HouseRevenue`] and [`Call::CashOut`] change it, by
+    /// exactly their amounts:
     /// `total_cash - cash_in + cash_out` is the genesis cash.
     pub fn total_cash(&self) -> Res<u64> {
         let mut total = add(self.cash_custody, self.cash_held)?;

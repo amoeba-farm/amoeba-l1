@@ -26,7 +26,13 @@ TC_FN void copy_market(const MarketState& from,MarketState& to,Group group={}) {
 #endif
 #if TC_COLLATERAL
     to.agg[i]=from.agg[i];}
+#if TC_SPOT
+  if(!group.rank()){to.total_base=from.total_base;to.total_quote=from.total_quote;to.grid_lo=from.grid_lo;
+    to.grid_step=from.grid_step;to.grid_lot=from.grid_lot;to.test_faucet=from.test_faucet;to.co_pad=from.co_pad;
+    for(int i=0;i<2;++i){to.roll_lots[i]=from.roll_lots[i];to.roll_ticks[i]=from.roll_ticks[i];}}
+#else
   if(!group.rank()){to.total_collateral=from.total_collateral;to.test_faucet=from.test_faucet;to.co_pad=from.co_pad;}
+#endif
 #if TC_CREDIT
   if(!group.rank()){to.credit_owner=from.credit_owner;to.credit_pad=from.credit_pad;to.credit_limit=from.credit_limit;
     to.short_d=from.short_d;to.short_r=from.short_r;}

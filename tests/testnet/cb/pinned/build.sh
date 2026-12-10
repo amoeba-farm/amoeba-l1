@@ -74,6 +74,9 @@
 #                                build without it.
 #   TC_MARKET_TRANSFER=0|1       funded Format B shared USDC, with MAX_TRANSFER_MARKETS set to the
 #                                deployment capacity (or supply TC_TRANSFER_GROUP, the binary G, to size it).
+#   SINK_EXTRA_FLAGS with -DTC_SPOT=1  the AMBA/USDC spot market's sink (TC_SPOT): the engine's switches (TC_ENGINE,
+#                                TC_INDEX_PAR, TC_CO_*, and the two that need them) are dropped from the recorded
+#                                arguments, so it matches on the S5a walk (a development build: EXPECT=none).
 #   TC_CUDA_ARCH=sm_NN           the cards' SASS target for the ordering, sink, key-holder and ingress cubins
 #                                (default sm_86, the RTX 3060/3090 the pinned hashes were made for; e.g. sm_89 for
 #                                RTX 4080/4090). Any other value is a development build (EXPECT=none) and is
@@ -188,7 +191,7 @@ PYGROUP
       { echo "set MAX_TRANSFER_MARKETS to the deployment registry capacity" >&2; exit 2; }
     [[ -n ${TC_TRAFFIC_ROOTS:-} ]] || { echo "transfers require funded service traffic dimensions" >&2; exit 2; }
     traffic+=" -DTC_COLLATERAL=1 -DTC_FORMAT_B=1 -DTC_MARKET_TRANSFER=1 -DMAX_TRANSFER_MARKETS=$MAX_TRANSFER_MARKETS -DTC_SERVICE_OPENING=1"
-    SINK_EXTRA_ENTRIES="${SINK_EXTRA_ENTRIES:+$SINK_EXTRA_ENTRIES,}tc_live_sink_transfer_journal,tc_live_sink_transfer_recover,tc_live_sink_transfer_replay_mode,tc_live_sink_transfer_replay_range,tc_live_sink_transfer_replay_end,tc_live_sink_transfer_cut,tc_live_sink_bridge_config,tc_live_sink_bridge_turn,tc_live_sink_bridge_opened,tc_live_sink_checkpoint_size,tc_live_sink_checkpoint_layout,tc_live_sink_checkpoint_attach,tc_live_sink_checkpoint_stats,tc_live_sink_checkpoint_committed,tc_live_sink_authority,tc_live_sink_root_leaves,tc_live_sink_open_sessions,tc_live_sink_check_opening,tc_live_sink_end_fields"
+    SINK_EXTRA_ENTRIES="${SINK_EXTRA_ENTRIES:+$SINK_EXTRA_ENTRIES,}tc_live_sink_transfer_journal,tc_live_sink_transfer_recover,tc_live_sink_upgrade_transfer,tc_live_sink_transfer_replay_mode,tc_live_sink_transfer_replay_range,tc_live_sink_transfer_replay_end,tc_live_sink_transfer_cut,tc_live_sink_bridge_config,tc_live_sink_bridge_turn,tc_live_sink_bridge_opened,tc_live_sink_checkpoint_size,tc_live_sink_checkpoint_layout,tc_live_sink_checkpoint_attach,tc_live_sink_checkpoint_stats,tc_live_sink_checkpoint_committed,tc_live_sink_authority,tc_live_sink_root_leaves,tc_live_sink_open_sessions,tc_live_sink_check_opening,tc_live_sink_end_fields"
     # The native archive library and both device ABIs are a single profile. Reuse the clock independently.
     if [[ -n ${PINNED_REUSE:-} ]]; then PINNED_BUILD="${PINNED_BUILD:-} host sink ordering"; fi
     ;;
@@ -290,6 +293,13 @@ build_ordering() {
     if [[ " ${PINNED_ORDERING_DEFINES:-} " == *' -DTC_OPEN_CLIENTS=1 '* ]]; then grant_entry+=',tc_term_worm_operator'; fi
   fi
   if [[ $market_transfer == 1 ]]; then grant_entry+=',tc_term_transfer_profile,tc_term_bridge_attach,tc_term_bridge_turn'; fi
+  if [[ " ${PINNED_ORDERING_DEFINES:-} " == *' -DTC_WORM_VM=1 '* ]]; then
+    grant_entry+=',tc_term_worm_vm_ticks'  # TC_WORM_VM: the leader's tick groups (core_b_external_api_receive.cuh)
+    grant_entry+=',tc_term_worm_vm_arm'    # and its idle ticks, armed by the driver (worm_vm_host.py Arm)
+    # an open leader names the operator as the groups' client (the guard's entry, when the guard is not built)
+    if [[ " ${PINNED_ORDERING_DEFINES:-} " == *' -DTC_OPEN_CLIENTS=1 '* && \
+          " ${PINNED_ORDERING_DEFINES:-} " != *' -DTC_WORM_GUARD=1 '* ]]; then grant_entry+=',tc_term_worm_operator'; fi
+  fi
   cat > "$work/nvcc-ptx" <<NVCC
 #!/usr/bin/env bash
 set -euo pipefail
@@ -372,6 +382,19 @@ if flags:
     extra = flags.split()
     if any(arg.startswith("-Xptxas=-O") for arg in extra):
         out = [arg for arg in out if not arg.startswith("-Xptxas=-O")]
+    if "-DTC_SPOT=1" in extra:
+        # The spot market (TC_SPOT; docs/markets.md): its sink matches on the S5a
+        # walk, so the engine and the futures' margin machinery built on it are left out (each refuses TC_SPOT until
+        # ported: engine/window.cuh, contested.cuh, tc/switches_core_b.cuh), with the two switches that need them.
+        strip = ("-DTC_ENGINE", "-DTC_ENGINE_RESIDENT", "-DTC_INDEX_PAR", "-DTC_CB_EXEC_OPENING_MAP",
+                 "-DTC_CB_EXEC_OVERLAP_AUTH_MATCH", "-DTC_PACKED_PENDING_REPLACE")
+        out = [arg for arg in out if arg.split("=")[0] not in strip and not arg.startswith("-DTC_CO_")]
+        extra = [arg for arg in extra if arg.split("=")[0] not in strip and not arg.startswith("-DTC_CO_")]
+        # The engine's own kernels (engine/five_stack.cuh, bilateral_tick.cuh) are not in such a sink: the driver calls
+        # them only with TC_TERM_LIVE_FIVE_STACK or TC_TERM_LIVE_BILATERAL set, which a spot profile leaves unset.
+        gone = {"tc_stack_enable", "tc_stack_engagement", "tc_bilateral_control", "tc_bilateral_stats"}
+        out = ["--entries=" + ",".join(n for n in arg[len("--entries="):].split(",") if n not in gone)
+               if arg.startswith("--entries=") else arg for arg in out]
     at = out.index(f"{here}/sink/tests/core_b_live_sink.cu")
     out[at:at] = extra
 sys.stdout.write("\0".join(out) + "\0")
@@ -483,10 +506,12 @@ data["environment"].update(json.load(open(overlay))["environment"])
 open(profile, "w").write(json.dumps(data, indent=2) + "\n")
 PY
   fi
+  spot=0
+  [[ " ${SINK_EXTRA_FLAGS:-} " == *' -DTC_SPOT=1 '* ]] && spot=1
   python3 -I - "$out/profile.json" "$open_clients" "$row_proofs" "${TC_MARKET_ORDERS:-}" "$arch" "$credit" \
-    "$oracle_cash" "$market_transfer" "${MAX_TRANSFER_MARKETS:-0}" <<'PY'
+    "$oracle_cash" "$market_transfer" "${MAX_TRANSFER_MARKETS:-0}" "$spot" <<'PY'
 import json, sys
-profile, open_clients, row_proofs, orders, arch, credit, oracle_cash, transfer, capacity = sys.argv[1:]
+profile, open_clients, row_proofs, orders, arch, credit, oracle_cash, transfer, capacity, spot = sys.argv[1:]
 data = json.load(open(profile))
 data["market_transfer"] = int(transfer)
 data["environment"]["TC_TERM_MARKET_TRANSFER"] = transfer
@@ -510,6 +535,24 @@ if row_proofs == "1" or "TC_TERM_ROW_PROOFS" in data["environment"]:
     data["environment"]["TC_TERM_ROW_PROOFS"] = row_proofs      # the driver's and the gateway's half
 if orders:
     data["environment"]["TC_MARKET_ORDERS"] = orders  # the book's slots: the driver's and the gateway's capacity
+if spot == "1":
+    # A spot sink (TC_SPOT): no engine, so none of its modes (their kernels are not in the module). Its background
+    # checkpoints are the profile's, as every market's (the sink's spot layout: checkpoint_export.SPOT_LAYOUT,
+    # docs/markets.md).
+    data["spot"] = 1
+    for name in ("TC_TERM_LIVE_FIVE_STACK", "TC_TERM_LIVE_BILATERAL"):
+        data["environment"].pop(name, None)
+    # Its card memory (docs/markets.md), sized for AMBA's volume, the
+    # spot bundle's alone (the futures keep every throughput setting; no production profile names these, so the spot
+    # market's term takes them from its bundle):
+    # - the per-thread stack every thread of the card reserves (limit x 80 SMs x 1,536) at the spot sink's deepest
+    #   frame, tc_live_sink_pipeline_drain's 9,272 bytes (sm_89, CUDA 12.9): 9,472 (12,288 reserved 1,440 MiB a process,
+    #   9,472 reserves 1,110); the validator's driver refuses a module with a deeper frame at load
+    #   (gpu_fixture_driver.check_stack), never runs it short;
+    # - the leader's inbound API ring: 16,384 records a lane (two lanes of 1,536-byte records: 48 MiB, not 768);
+    # - the leader's API source ring: 32 slots (the range ring's least; each up to a range's 2 MiB arena).
+    # The client role's stack is every bundle's (TC_STACK_BYTES_CLIENT=fit, pinned/bundle/profile.json).
+    data["environment"].update(TC_STACK_BYTES="9472", TC_TERM_API_RX_CAPACITY="16384", TC_TERM_API_SOURCE_SLOTS="32")
 open(profile, "w").write(json.dumps(data, indent=2) + "\n")
 PY
   mv "$out/build" "$work/build"

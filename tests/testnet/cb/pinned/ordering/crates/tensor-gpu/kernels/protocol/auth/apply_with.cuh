@@ -27,6 +27,10 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
   // Root pairs and root changes are the execution tree's: this tree keeps no KEY
   // parts, no backup contexts and no changed keys (its apply_with is not instantiated by the production ordering cubin).
   if (p.kind == SLH_PART || p.kind == ROOT_CHANGE || p.kind == OPEN_PAIR) return KEY_INCOMPLETE;
+#if TC_WORM_VM
+  // Worm VM v2 (19-23) is the execution tree's too (worm/worm_vm_auth.cuh); its else-branch below would revoke.
+  if (worm_vm_kind(p.kind)) return KEY_INCOMPLETE;
+#endif
 #if TC_MAKER_SLOTS
   const bool root = !session_kind(p.kind);
 #else
@@ -217,6 +221,15 @@ static __device__ __noinline__ Admission apply(State<R,S,H>& s,const Genesis<R>&
 template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN bool spent(const State<R,S,H>& s, const Parsed& p) {
   if (p.account >= R) return true;
+#if TC_WORM_VM
+  if (worm_vm_kind(p.kind) && unsigned_kind(p.kind)) return false;   // v2 parts and leader rows: no nonce
+  if (p.kind == WORM_CONTROL && p.body[1] == 0) {                     // a hot control: its session's window
+    for (uint32_t i = 0; i < s.session_count && i < S; ++i)
+      if (s.sessions[i].account == p.account && s.sessions[i].id == p.session)
+        return !s.sessions[i].active || window_state(s.sessions[i].nonce, p.nonce) != NONCE_FREE;
+    return false;
+  }
+#endif
 #if TC_MAKER_SLOTS
   if (!session_kind(p.kind)) return p.nonce < s.roots[p.account].next;
 #else
@@ -231,6 +244,15 @@ TC_FN bool spent(const State<R,S,H>& s, const Parsed& p) {
 template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN bool ready(const State<R,S,H>& s, const Parsed& p) {
   if (p.account >= R || s.session_count > S) return false;
+#if TC_WORM_VM
+  if (worm_vm_kind(p.kind) && unsigned_kind(p.kind)) return true;
+  if (p.kind == WORM_CONTROL && p.body[1] == 0) {
+    for (uint32_t i = 0; i < s.session_count; ++i)
+      if (s.sessions[i].account == p.account && s.sessions[i].id == p.session)
+        return s.sessions[i].active && window_state(s.sessions[i].nonce, p.nonce) == NONCE_FREE;
+    return false;
+  }
+#endif
 #if TC_MAKER_SLOTS
   if (!session_kind(p.kind)) {
 #else

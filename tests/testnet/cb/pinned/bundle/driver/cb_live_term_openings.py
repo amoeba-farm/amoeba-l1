@@ -56,8 +56,11 @@ def oracle_opening(m):
     return oracle_words(m) if named else None
 
 
-def transfer_opening(m):
-    from bridge_validators import parse_group, sha
+def transfer_opening(m, successor=None):
+    """(section X, registry G) of the opening `m`. `successor`: a predecessor term's replay (transfer_replay.restore),
+    the registry of the term after it, which this term's end may have upgraded from m's (bridge_validators.
+    group_upgrade); the board configuration then names the running term's registry, not m's."""
+    from bridge_validators import group_upgrade, parse_group, sha
     from service_state import encode_transfer
     manifest = m.get('marketTransfer')
     enabled = os.environ.get('TC_TERM_MARKET_TRANSFER', '0')
@@ -71,7 +74,9 @@ def transfer_opening(m):
     config = board_config()
     group = bytes.fromhex(manifest['group'])
     registry = parse_group(group)
-    if (not config or config.get('transferGroup') != sha(group).hex() or
+    if successor is not None and successor != group:
+        group_upgrade(group, successor)
+    if (not config or (successor is None and config.get('transferGroup') != sha(group).hex()) or
             config.get('program') != registry['program'].hex() or config.get('mint') != registry['mint'].hex()):
         raise ValueError('validator bridge configuration disagrees with transfer group')
     base = 6 if 'oracle_in' in m else 5 if 'credit_owner' in m else 4
@@ -84,7 +89,31 @@ def transfer_opening(m):
     return section, group
 
 
+def spot_economics(m, service_opening):
+    """A TC_SPOT sink's opening economics (core_b_live_sink/init.cuh, its spot form; spot_state.py's opening): the grid
+    [lo, step, LOT] where a futures opening has its terms, each root's quote (the manifest's `collateral`), then in
+    service mode each root's base, quote received, quote sent, the faucet flag, base received, base sent, then the
+    carried words as the futures'."""
+    s = m['spot']
+    roots = len(m['collateral'])
+    econ = struct.pack(f'<{3 + roots}Q', *[int(x) for x in s['grid']], *m['collateral'])
+    if service_opening:
+        zeros = [0] * roots
+        received, sent = m.get('received') or zeros, m.get('sent') or zeros
+        columns = (s['base'], received, sent, s['baseReceived'], s['baseSent'])
+        if any(len(c) != roots for c in columns):
+            raise ValueError('a spot opening: one base, received and sent of each asset a root')
+        econ += struct.pack(f'<{3 * roots + 1}Q', *s['base'], *received, *sent, int(bool(m.get('test_faucet'))))
+        econ += struct.pack(f'<{2 * roots}Q', *s['baseReceived'], *s['baseSent'])
+        econ += carried_opening(m)
+    return econ
+
+
 def opening_economics(m, service_opening, section=b''):
+    if m.get('spot'):
+        if section:
+            raise ValueError('a spot market has no transfer section')
+        return spot_economics(m, service_opening)
     econ = struct.pack(f"<{3 + len(m['collateral'])}Q", *m['terms'], *m['collateral'])
     if service_opening:
         # Service mode: the sink built with TC_SERVICE_OPENING also takes each root's opening position.
@@ -113,7 +142,8 @@ def opening_economics(m, service_opening, section=b''):
 def carried_opening(m):
     """The carried part of a service term's opening (core_b_live_sink.cu open_carried; docs/runtime.md): [T, chain id
     (4 words), executed, live, resting orders in book order, root cursors, session
-    count, sessions, then a Closed or Final market's settlement record (service_state.SETTLE_FIELDS; none while
+    count, sessions, then a TC_WORM_VM market's carried v2 bank (`worm_vm`: its section's words, worm_vm_section.py;
+    none without one), then a Closed or Final market's settlement record (service_state.SETTLE_FIELDS; none while
     Open)], from the manifest (genesis.py opening_of's fields; absent: a chain's first term)."""
     from service_state import BRIDGE_RECIPIENTS_MARK, session_carried, settlement_words
     roots = len(m['collateral'])
@@ -131,6 +161,9 @@ def carried_opening(m):
     words.append(len(sessions))
     for v in sessions:   # 9 words, a Falcon session's key after them (service_state.session_carried; open_carried)
         words += session_carried(v)
+    if m.get('worm_vm'):   # Slice 3: the carried v2 bank right after the sessions (open_carried installs it)
+        section = bytes.fromhex(m['worm_vm'])
+        words += struct.unpack(f'<{len(section) // 8}Q', section)
     settlement = m.get('settlement')
     if settlement and settlement.get('phase'):
         words += settlement_words(settlement)

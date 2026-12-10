@@ -6,6 +6,17 @@
 //!
 //! Kept to the GPU's structure on purpose (slot free list, per-level FIFO
 //! lists, best-price cursors), so that the same events give the same book.
+//!
+//! A market opened with Worm VM v2 (`crate::worm`) is a funded Core B market
+//! (`TC_COLLATERAL`, which `TC_WORM_VM` needs): a taker must pass `co_admits`
+//! (free collateral after the walk, `tc.cuh`; the sums come from the book,
+//! the arithmetic is `tensor_worm_vm::coreb::market::co_free`), a fill moves
+//! `k x q x p` (`CO_K` = 2,000 quote atoms per tick and lot) of collateral, and
+//! a `Balance`'s `cash_ticks` holds the row's collateral in quote atoms.
+use tensor_worm_vm::coreb::{
+    market::{co_free, Agg, CbMarket, CbOrder},
+    registry::{Funded, CO_K},
+};
 
 pub const TICKS: u32 = 1024;
 pub const ORDERS: u32 = 4096;
@@ -31,7 +42,12 @@ pub mod reason {
     pub const NOT_OWNER: u8 = 10;
     pub const REMAINDER_DROPPED: u8 = 11;
     pub const ARITHMETIC_OVERFLOW: u8 = 12;
+    /// Funded markets only: the taker's free collateral would go negative.
+    pub const COLLATERAL_SHORT: u8 = 15;
     pub fn name(r: u8) -> &'static str {
+        if r == COLLATERAL_SHORT {
+            return "COLLATERAL_SHORT";
+        }
         [
             "OK",
             "BAD_VERSION",
@@ -73,6 +89,7 @@ pub struct Tx {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balance {
     pub net_lots: i64,
+    /// Cash in ticks; on a funded market the row's collateral in quote atoms.
     pub cash_ticks: i64,
 }
 
@@ -123,6 +140,8 @@ pub struct Market {
     levels: Vec<[Level; 2]>,
     orders: Vec<Order>,
     pub accounts: Vec<Balance>,
+    /// A funded Core B market (`co_admits`, collateral fills).
+    pub funded: bool,
 }
 
 /// One resting order, for display.
@@ -168,6 +187,15 @@ impl Market {
             ],
             orders,
             accounts: vec![Balance::default(); ACCOUNTS as usize],
+            funded: false,
+        }
+    }
+
+    /// A funded Core B market (see the module's notes).
+    pub fn funded(market: u32) -> Market {
+        Market {
+            funded: true,
+            ..Market::new(market)
         }
     }
 
@@ -287,8 +315,101 @@ impl Market {
         true
     }
 
+    /// The resting sums of one account's orders (`tc.cuh` CoAgg, recomputed
+    /// from the book: `co_rebuild` for one account).
+    fn agg(&self, account: u32) -> Agg {
+        let mut g = Agg::default();
+        for r in self.resting().iter().filter(|r| r.account == account) {
+            g.add(r.side, i128::from(r.remaining), i128::from(r.price));
+        }
+        g
+    }
+
+    /// `co_admits`: the taker's after-state, read-only. What the walk would
+    /// fill (self-trades included) and whether the remainder could rest;
+    /// OK, COLLATERAL_SHORT, or ARITHMETIC_OVERFLOW outside i64.
+    fn co_admits(&self, tx: &Tx) -> u8 {
+        let opp = tx.side ^ 1;
+        let (mut remaining, mut freed) = (tx.qty, 0u32);
+        let mut price = if opp == ASK {
+            self.best_ask
+        } else {
+            self.best_bid
+        };
+        let (mut dl, mut dc) = (0i128, 0i128);
+        let (mut self_lots, mut self_cost) = (0i128, 0i128);
+        while remaining > 0
+            && price != NIL
+            && (if tx.side == BID {
+                price <= tx.price
+            } else {
+                price >= tx.price
+            })
+        {
+            let mut slot = self.levels[price as usize][opp as usize].head;
+            while slot != NIL && remaining > 0 {
+                let o = &self.orders[slot as usize];
+                let take = remaining.min(o.remaining);
+                if o.account == tx.account {
+                    self_lots += i128::from(take);
+                    self_cost += i128::from(take) * i128::from(price);
+                } else {
+                    let lots = if tx.side == BID {
+                        i128::from(take)
+                    } else {
+                        -i128::from(take)
+                    };
+                    dl += lots;
+                    dc -= lots * i128::from(price) * i128::from(CO_K);
+                }
+                if take == o.remaining {
+                    freed += 1;
+                }
+                remaining -= take;
+                slot = o.next;
+            }
+            price = if opp == ASK {
+                if price + 1 == TICKS {
+                    NIL
+                } else {
+                    price + 1
+                }
+            } else if price == 0 {
+                NIL
+            } else {
+                price - 1
+            };
+        }
+        let mut g = self.agg(tx.account);
+        if opp == BID {
+            g.bid_lots -= self_lots;
+            g.bid_cost -= self_cost;
+        } else {
+            g.ask_lots -= self_lots;
+            g.ask_cost -= self_cost;
+        }
+        if remaining > 0 && self.live - freed < ORDERS {
+            g.add(tx.side, i128::from(remaining), i128::from(tx.price));
+        }
+        let a = self.accounts[tx.account as usize];
+        let (n, c) = (i128::from(a.net_lots) + dl, i128::from(a.cash_ticks) + dc);
+        let (Ok(n), Ok(c)) = (i64::try_from(n), i64::try_from(c)) else {
+            return reason::ARITHMETIC_OVERFLOW;
+        };
+        if co_free(n, c, &g) >= 0 {
+            reason::OK
+        } else {
+            reason::COLLATERAL_SHORT
+        }
+    }
+
     fn limit(&mut self, tx: &Tx, o: &mut Outcome) -> u8 {
-        if !self.preflight(tx) {
+        if self.funded {
+            let admitted = self.co_admits(tx);
+            if admitted != reason::OK {
+                return admitted;
+            }
+        } else if !self.preflight(tx) {
             return reason::ARITHMETIC_OVERFLOW;
         }
         let (side, opp) = (tx.side, tx.side ^ 1);
@@ -322,7 +443,7 @@ impl Market {
             } else {
                 -(take as i64)
             };
-            let cash = lots * best as i64;
+            let cash = lots * best as i64 * if self.funded { CO_K } else { 1 };
             if maker.account != tx.account {
                 let t = &mut self.accounts[tx.account as usize];
                 t.net_lots += lots;
@@ -445,6 +566,133 @@ impl Market {
             o.rested = 0;
         }
         o
+    }
+
+    /// An account's funded row (`WormVmMarket::row`): zero past the accounts.
+    pub fn row(&self, account: u32) -> Funded {
+        self.accounts
+            .get(account as usize)
+            .map_or(Funded::default(), |b| Funded {
+                net_lots: b.net_lots,
+                collateral: b.cash_ticks,
+            })
+    }
+
+    /// This market as the v2 reference's tick adapter holds it
+    /// (`coreb::market::CbMarket`): every resting order and every row that is
+    /// not zero; the order pool's size is the capacity.
+    pub fn cb_market(&self) -> CbMarket {
+        CbMarket {
+            market: self.market,
+            executed: self.executed,
+            accounts: self
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b != Balance::default())
+                .map(|(a, _)| (a as u32, self.row(a as u32)))
+                .collect(),
+            book: self
+                .resting()
+                .into_iter()
+                .map(|r| CbOrder {
+                    position: r.position,
+                    account: r.account,
+                    side: r.side,
+                    tick: r.price as u16,
+                    remaining: r.remaining,
+                })
+                .collect(),
+            order_capacity: ORDERS as usize,
+        }
+    }
+
+    fn slot_of(&self, side: u8, price: u32, position: u64) -> Option<u32> {
+        let mut slot = self.levels.get(price as usize)?[side as usize].head;
+        while slot != NIL {
+            if self.orders[slot as usize].position == position {
+                return Some(slot);
+            }
+            slot = self.orders[slot as usize].next;
+        }
+        None
+    }
+
+    /// Rest an order at the tail of its level, as `do_limit` rests a remainder
+    /// (`WormVmMarket::append`). False when the pool is full.
+    fn append(&mut self, c: &CbOrder) -> bool {
+        let price = u32::from(c.tick);
+        if self.free_head == NIL || c.side > ASK || price >= TICKS || c.account >= ACCOUNTS {
+            return false;
+        }
+        let slot = self.free_head;
+        self.free_head = self.orders[slot as usize].next;
+        let tail = self.levels[price as usize][c.side as usize].tail;
+        self.orders[slot as usize] = Order {
+            position: c.position,
+            account: c.account,
+            remaining: c.remaining,
+            next: NIL,
+            prev: tail,
+            placed: c.remaining,
+        };
+        if tail != NIL {
+            self.orders[tail as usize].next = slot;
+        } else {
+            self.level(c.side, price).head = slot;
+        }
+        self.level(c.side, price).tail = slot;
+        self.live += 1;
+        if c.side == BID {
+            if self.best_bid == NIL || price > self.best_bid {
+                self.best_bid = price;
+            }
+        } else if self.best_ask == NIL || price < self.best_ask {
+            self.best_ask = price;
+        }
+        true
+    }
+
+    /// Write what the v2 reference did to `before` (this market's
+    /// `cb_market`) into this market, as the sink's market view does: orders
+    /// gone are unlinked, shrunk ones keep their place, new ones (ascending
+    /// position) rest at their level's tail; changed rows and `executed`.
+    pub fn take_cb(&mut self, before: &CbMarket, after: &CbMarket) -> Result<(), String> {
+        let now: std::collections::BTreeMap<u64, &CbOrder> =
+            after.book.iter().map(|o| (o.position, o)).collect();
+        let was: std::collections::BTreeMap<u64, &CbOrder> =
+            before.book.iter().map(|o| (o.position, o)).collect();
+        for o in &before.book {
+            let price = u32::from(o.tick);
+            let Some(slot) = self.slot_of(o.side, price, o.position) else {
+                return Err(format!(
+                    "order at position {} is not in the book",
+                    o.position
+                ));
+            };
+            match now.get(&o.position) {
+                None => self.unlink(o.side, price, slot),
+                Some(n) if (n.account, n.side, n.tick) != (o.account, o.side, o.tick) => {
+                    return Err(format!("order at position {} moved", o.position));
+                }
+                Some(n) if n.remaining == 0 => self.unlink(o.side, price, slot),
+                Some(n) => self.orders[slot as usize].remaining = n.remaining,
+            }
+        }
+        for (_, o) in now.iter().filter(|(p, _)| !was.contains_key(p)) {
+            if !self.append(o) {
+                return Err(format!("no free order slot for position {}", o.position));
+            }
+        }
+        for (&a, r) in &after.accounts {
+            let Some(b) = self.accounts.get_mut(a as usize) else {
+                return Err(format!("account {a} is past the market's accounts"));
+            };
+            b.net_lots = r.net_lots;
+            b.cash_ticks = r.collateral;
+        }
+        self.executed = after.executed;
+        Ok(())
     }
 
     /// Resting orders: per side, best price first, FIFO within a price.

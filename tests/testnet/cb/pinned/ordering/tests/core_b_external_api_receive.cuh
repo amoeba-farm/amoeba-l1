@@ -40,10 +40,18 @@ TC_FN uint32_t refusal(const uint8_t* request, uint32_t bytes, ::tc::TxVector& t
   if (!::tc::settle::parse_import(request, bytes, tx, market)) return 1;
   const ::tc::settle::Ring* r = *reinterpret_cast<const ::tc::settle::Ring* const volatile*>(&ring);  // set by its kernel
   if (!r) return 2;
+#if TC_CREDIT && TC_ORACLE_CASH
+  // The house's revenue (settle/chain.cuh OP_HOUSE_REVENUE): no ring row; the sink checks its amount against the
+  // market's state. Placed once per (market, op, n) as any import.
+  if (tx.op != ::tc::settle::OP_HOUSE_REVENUE) {
+#endif
   const auto check = ::tc::settle::ring_check(r, market, tx.op, tx.target, ::tc::settle::row_value(tx),
                                               ::tc::settle::row_source(tx), tx.account);
   if (check == ::tc::settle::RING_ABSENT) return 3;
   if (check != ::tc::settle::RING_MATCH) return 4;
+#if TC_CREDIT && TC_ORACLE_CASH
+  }
+#endif
   const uint32_t known = done_count < DONE ? done_count : DONE;
   for (uint32_t i = 0; i < known; ++i)
     if (done_market[i] == market && done_op[i] == tx.op && done_n[i] == tx.target) return 5;
@@ -994,6 +1002,121 @@ extern "C" __global__ void tc_term_worm_placement_stats(uint64_t* out) {
 #endif
 }
 #endif
+#if TC_WORM_VM && TC_OPEN_CLIENTS && !TC_WORM_GUARD
+// The operator, as the guard's above: an open leader records it as the client of the v2 tick groups' rows (the
+// leader's own events, no client's request), never 0 (a row with no client stops the leader: put_replies' error 140;
+// the 8 December card run). The driver sets it (cb_term_bridge_process_gpu.py: TC_TERM_OPERATOR_IPV4 / _PORT, default
+// the gateway's own socket); unset, the leader places no groups (counted in worm_vm_no_operator) and goes on.
+__device__ uint64_t worm_operator;
+extern "C" __global__ void tc_term_worm_operator(uint32_t addr, uint32_t port) {  // network order, as the bridge's
+  if (blockIdx.x || threadIdx.x) return;
+  worm_operator = open_clients::client(addr, port);
+}
+#endif
+#if TC_WORM_VM
+// Worm VM v2's ticks (docs/worm.md, section 6; one certified tick, step 1; Slice 2; 9 December: no slot rows):
+// at a range's natural close the leader places one WORM_TICK row, the range's last. It carries nothing to choose:
+// kind, market, the tick's number (nonce: unique rows) and the leader-stamped time. The tick's id, its block hash and
+// every placement are the validators' own (worm_vm_auth.cuh), and its placements rest inside the TICK's own event, each
+// at its own position after the TICK's. So the range keeps room for them: a TICK goes in only when the closing range
+// still has room for 1 + worm_vm_room rows (the sink's walk refuses a TICK whose worst case does not fit its node);
+// otherwise it is held, that range closes without one and the next takes it. worm_vm_room = the most orders one tick
+// can place (coreb placement_bound: 8 x floor(the market's max_tick_compute_units / 65,536), at most 8 x the registry),
+// set by the opening (tc_term_worm_vm_ticks); 0: no ticks (v2 off in this market).
+__device__ uint32_t worm_vm_room;
+__device__ unsigned long long worm_vm_groups, worm_vm_rows, worm_vm_held, worm_vm_client_rows, worm_vm_number,
+    worm_vm_no_operator;
+constexpr uint32_t WORM_VM_ROW = auth::HEADER_BYTES + 64 + 2, WORM_VM_MAX_ROOM = 1024;
+__device__ uint8_t worm_vm_row_bytes[WORM_VM_ROW];
+// Ticks on an idle market (core_b_external_api_grid_receive.cuh arrival_close_ready_vm; leader-local, not consensus:
+// validators decide every row themselves). With the open range empty and nothing else coming, the leader forces a range
+// holding only a TICK, at most once per worm_vm_idle_ns (the leader's setting, tc_term_worm_vm_ticks; default 1 s:
+// an idle tick only lets time pass, every external row already brings one; 0: none), and only while armed:
+// worm_vm_idle_from_ms is the leader-stamped time (the TICK row's clock, ms) from which a tick does something. The
+// driver arms it from its own sink's v2 bank (tc_term_worm_vm_arm; worm_vm_host.py Arm): 1 while a worm is active, the
+// time withdrawn stake comes due while none is, 0 (disarmed) otherwise, where every TICK would be refused.
+__device__ uint64_t worm_vm_idle_ns = 1000000000ull;
+__device__ unsigned long long worm_vm_idle_from_ms, worm_vm_idle_groups;
+// out[0] the room, out[1] the ticks placed, out[2] their rows (one a tick), out[3] the ticks held, out[4] the leader rows
+// clients sent (dropped), out[5] the ticks not placed for want of an operator; out[6] the forced idle ticks, out[7]
+// the idle interval (ns), out[8] the arming time (0: disarmed).
+TC_FN void worm_vm_readback(uint64_t* out) {
+  out[0] = worm_vm_room; out[1] = worm_vm_groups; out[2] = worm_vm_rows; out[3] = worm_vm_held;
+  out[4] = worm_vm_client_rows; out[5] = worm_vm_no_operator; out[6] = worm_vm_idle_groups; out[7] = worm_vm_idle_ns;
+  out[8] = atomicAdd(&worm_vm_idle_from_ms, 0ull);
+}
+extern "C" __global__ void tc_term_worm_vm_ticks(uint32_t room, uint64_t idle_ns, uint64_t* out) {
+  if (blockIdx.x || threadIdx.x) return;
+  if (room <= WORM_VM_MAX_ROOM) worm_vm_room = room;
+  worm_vm_idle_ns = idle_ns;
+  worm_vm_readback(out);
+}
+// The driver's arming (worm_vm_host.py Arm): from_ms as above. A stale value costs only refused rows or a late tick.
+extern "C" __global__ void tc_term_worm_vm_arm(uint64_t from_ms, uint64_t* out) {
+  if (blockIdx.x || threadIdx.x) return;
+  atomicExch(&worm_vm_idle_from_ms, static_cast<unsigned long long>(from_ms));
+  worm_vm_readback(out);
+}
+// The TICK row of tick `number` into worm_vm_row_bytes.
+TC_FN void worm_vm_row_write(uint64_t number) {
+  uint8_t* p = worm_vm_row_bytes;
+  for (uint32_t b = 0; b < WORM_VM_ROW; ++b) p[b] = 0;
+  const uint8_t domain[32] = "amoeba/tensor/auth/v1";
+  const auto& genesis_roots = roots_ref();
+  const uint8_t* chain = auth::signing_chain(genesis_roots.id);
+  for (uint32_t b = 0; b < 32; ++b) { p[b] = domain[b]; p[32 + b] = chain[b]; }
+  auth::write32(p + 64, auth::WORM_TICK); auth::write32(p + 68, MARKET);
+  auth::write64(p + 80, number); auth::write32(p + 96, 64);
+  // The TICK's leader-stamped time (milliseconds of the card's global timer, the driver's wall clock): validators only
+  // require it never to go back; it ends stake epochs (worm_vm_auth.cuh).
+  auth::write64(p + auth::HEADER_BYTES, now_ns() / 1000000u);
+}
+// Holding the placement lease, at range k's close (or into an empty range k the leader then closes: an idle tick):
+// true when a TICK went in.
+TC_FN bool worm_vm_place_group(uint32_t k) {
+  if (!worm_vm_room || arrival::placement_closed()) return false;
+#if TC_OPEN_CLIENTS
+  if (!worm_operator) { ++worm_vm_no_operator; return false; }   // no client to answer the rows: none placed
+#endif
+#if TC_SETTLEMENT
+  if (imports::pending()) return false;   // a range that ends with an import takes nothing more
+#endif
+  tc_arrival::Segment seg[tc_arrival::MAX_SEGMENTS];
+  uint32_t segments = 0;
+  {
+    // The range's room for the tick's worst case: its TICK and worm_vm_room placed positions, all in range k (a trial
+    // on a copy of the cursor; the range then closes with the TICK as its last row).
+    auto trial = arrival::cursor;
+    if (tc_arrival::place(trial, arrival::widths, nullptr, state.count, state.count, 1 + worm_vm_room, false, seg,
+                          segments) != tc_arrival::ADMITTED || segments != 1 || seg[0].k != k) {
+      ++worm_vm_held; return false;
+    }
+  }
+  const uint32_t rows = 1;
+  auto cursor = arrival::cursor;
+  segments = 0;
+  if (tc_arrival::place(cursor, arrival::widths, nullptr, state.count, state.count, rows, false, seg, segments) !=
+          tc_arrival::ADMITTED || segments != 1 || seg[0].k != k) { ++worm_vm_held; return false; }
+  const uint64_t add = 4ull * rows + uint64_t(rows) * WORM_VM_ROW;
+  if (!arrival::mixed(k) || !source_room(k) ||
+      uint64_t(batch::BODY_HEAD) + 8ull * arrival::caps[k] + arrival::payload_bytes[k] + add > arrival::byte_caps[k] ||
+      !source_claim(k)) { ++worm_vm_held; return false; }
+  arrival::cursor = cursor;
+  const uint64_t number = ++worm_vm_number;
+#if TC_OPEN_CLIENTS
+  const uint64_t sender = open_clients::sender;
+  open_clients::sender = worm_operator;   // the leader's own rows: the operator's (never 0: error 140)
+#endif
+  worm_vm_row_write(number);
+  arrival_store(k, seg[0].index, worm_vm_row_bytes, WORM_VM_ROW);
+#if TC_OPEN_CLIENTS
+  open_clients::sender = sender;
+#endif
+  ++arrival::admitted; arrival::admitted_requests += rows;
+  ++worm_vm_groups; worm_vm_rows += rows;
+  return true;
+}
+#endif
 TC_FN void refuse_source_busy(const transport::Fragment& frame, uint32_t k, uint32_t requests) {
   const uint32_t n = requests ? requests : 1u;
 #if TC_CB_TERM_RANGE_RING
@@ -1055,6 +1178,12 @@ TC_FN bool assemble_arrival(const transport::Fragment& frame) {
 #if TC_MARKET_TRANSFER
     if (auth::transfer_request(message+api::HEADER, bytes) && (k>=state.count || !arrival::mixed(k))) {
       ++arrival::refused_layout; ++arrival::refused_requests; return true;
+    }
+#endif
+#if TC_WORM_VM
+    // A v2 TICK row is the leader's alone (worm_vm_place_group): one a client sends is dropped.
+    if (bytes == auth::HEADER_BYTES + 64 + 2 && auth::worm_vm_row(auth::read32(message+api::HEADER+64))) {
+      ++worm_vm_client_rows; return true;
     }
 #endif
     // Checked before a position is taken: a request that cannot be stored is refused whole.

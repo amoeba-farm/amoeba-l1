@@ -66,7 +66,33 @@ constexpr uint32_t SLH_PART_MAX_BODY = 32 + 736;
 constexpr uint32_t MAX_SIGNED_BYTES = HEADER_BYTES + SLH_PART_MAX_BODY;
 static_assert(MAX_SIGNED_BYTES + 2 <= MAX_REQUEST_BYTES && HEADER_BYTES + 64 + 2 + MAX_SIGNATURE_BYTES <= MAX_REQUEST_BYTES,
               "SLH_PART, OPEN_PAIR and ROOT_CHANGE fit a request");
+#if TC_WORM_VM
+// Worm VM v2 (docs/worm.md, section 6; its wire contract, Slice 1):
+// - WORM_UPLOAD_PART: unsigned, session 0's place holds the object (total length in the low 32 bits, type in the high:
+//   1 registration image, 2 replacement weights), nonce = the part's index, body = the next part's request id (zero at
+//   the end) then 736 payload bytes. 104 + 768 + 2 = 874 bytes.
+// - WORM_REGISTER: root-signed, session 0, body = image head id, sub-account (LE u32), 28 zero bytes.
+// - WORM_CONTROL: body byte 0 the operation, byte 1 the authority (0 the owner's hot session: PAUSE only; 1 its root,
+//   session 0), bytes 2..7 zero, 8..15 the worm id; the operation's argument and zero padding after. Ops 5..7 (the
+//   owner's ALLOCATE, DEALLOCATE, FUNDS_OUT) name no worm (worm id 0); op 8 (RETIRE) names its worm.
+// - WORM_TICK (Slice 2): a row the leader places, unsigned, account 0, session 0, a 64-byte body: its first 8 bytes the
+//   leader-stamped time (LE u64 milliseconds; validators only require it never to go back: it ends stake epochs), the
+//   rest zero; the nonce the leader's tick number (it makes every TICK's request id unique). One logical tick of the
+//   market, whose surviving fresh orders rest inside the TICK's own event (worm/worm_vm_auth.cuh). Kind 23 (the slot
+//   rows that placed them until 9 December) is no kind: it parses as no request does (MALFORMED).
+constexpr uint32_t WORM_UPLOAD_PART = 19, WORM_REGISTER = 20, WORM_CONTROL = 21, WORM_TICK = 22;
+constexpr uint32_t WORM_FUND = 23;   // bridged AMBA into an owner's worm-stake funds (sink: worm/worm_vm_fund.cuh)
+constexpr uint32_t WORM_PART_BODY = 32 + 736;
+static_assert(HEADER_BYTES + WORM_PART_BODY == MAX_SIGNED_BYTES && HEADER_BYTES + WORM_PART_BODY + 2 <= MAX_REQUEST_BYTES,
+              "an upload part fits a request");
+TC_FN bool worm_vm_kind(uint32_t kind) { return kind >= WORM_UPLOAD_PART && kind <= WORM_TICK; }
+TC_FN bool worm_vm_row(uint32_t kind) { return kind == WORM_TICK; }   // the leader's alone
+TC_FN bool unsigned_kind(uint32_t kind) {
+  return kind == KEY || kind == SLH_PART || kind == WORM_UPLOAD_PART || kind == WORM_TICK;
+}
+#else
 TC_FN bool unsigned_kind(uint32_t kind) { return kind == KEY || kind == SLH_PART; }
+#endif
 // The chain a request signs: term 1's genesis id
 // of the market chain, in the 32-byte genesis field (bytes 32..63) of every term's requests, so a session
 // granted once keeps signing in every later term. A term's own genesis id still names the term everywhere
@@ -114,6 +140,9 @@ TC_FN bool r_commit_kind(uint32_t kind) {
 #if TC_COLLATERAL
   if (kind == CASH) return true;
 #endif
+#if TC_WORM_VM
+  if (kind == WORM_REGISTER) return true;   // a WORM_CONTROL's depends on its authority byte (parse)
+#endif
   return kind == GRANT || kind == REVOKE || kind == GRANT_KEYED || kind == ROOT_CHANGE;
 }
 TC_FN bool r_committed(const uint8_t* header) { return read32(header + 76) || read32(header + 100); }
@@ -134,6 +163,9 @@ TC_FN uint32_t body_size(Kind kind) {
 // A request's body length from its kind and session (an SLH_PART's piece index; 0 for an index past the last piece).
 TC_FN uint32_t body_size_of(uint32_t kind, uint64_t session) {
   if (kind == SLH_PART) return session < SLH_PIECES ? 32 + slh_piece_bytes(session) : 0;
+#if TC_WORM_VM
+  if (kind == WORM_UPLOAD_PART) return WORM_PART_BODY;
+#endif
   return body_size(Kind(kind));
 }
 TC_FN void begin(Request& r, const uint8_t genesis[32], Kind kind, uint32_t market,
@@ -178,7 +210,14 @@ TC_FN bool parse(const uint8_t* bytes, uint32_t length, Parsed& p) {
   const uint8_t domain[32] = "amoeba/tensor/auth/v1";
   if (!equal(bytes, domain, 32)) return false;
   auto kind = read32(bytes+64);
+#if TC_WORM_VM
+  // A root WORM_CONTROL (authority byte 1) may carry the R commitment too; its body is bounds-checked first.
+  if (r_committed(bytes) && !r_commit_kind(kind) &&
+      !(kind == WORM_CONTROL && length >= HEADER_BYTES + 64 + 2 && bytes[HEADER_BYTES + 1] == 1)) return false;
+  if (worm_vm_kind(kind)) {} else
+#else
   if (r_committed(bytes) && !r_commit_kind(kind)) return false;   // the R commitment's words: root-signed kinds only
+#endif
 #if TC_MAKER_SLOTS && TC_COLLATERAL
   if ((kind < GRANT || kind > SLOT_DISABLE) && kind != CASH && kind != OPEN && kind != KEY && kind != GRANT_KEYED &&
       kind != SLH_PART && kind != ROOT_CHANGE && kind != OPEN_PAIR) return false;
@@ -221,6 +260,39 @@ TC_FN bool parse(const uint8_t* bytes, uint32_t length, Parsed& p) {
   }
   // Part 1 holds key bytes 449..896 and a zero: anything else there is no key's part.
   if (p.kind == KEY && p.nonce == 1 && p.body[KEY_BODY_BYTES - 1]) return false;
+#if TC_WORM_VM
+  // v2 sessions: a part's names its object (checked in full where it is staged: coreb::upload); REGISTER and a root
+  // CONTROL sign with the root (session 0), a hot CONTROL names its session; a TICK carries account 0, session 0 and a
+  // zero body after its time. Body forms are checked here, before any state is read.
+  if (p.kind == WORM_REGISTER) {
+    uint8_t any = 0;
+    for (uint32_t i = 36; i < 64; ++i) any |= p.body[i];
+    if (any || p.session) return false;
+  }
+  if (p.kind == WORM_CONTROL) {
+    const uint8_t op = p.body[0], authority = p.body[1];
+    uint8_t any = 0;
+    for (uint32_t i = 2; i < 8; ++i) any |= p.body[i];
+    // Ops 5..7 are the owner's (docs/worm.md: ALLOCATE an owner u32, DEALLOCATE nothing,
+    // FUNDS_OUT amount u64 above 0, after u64, destination 32), worm id 0 (coreb wire.cuh parse_control); op 8 RETIRE
+    // is a worm's, no argument.
+    const uint32_t used = op == 2 ? 32 : op == 3 ? 10 : op == 4 ? 9 : op == 5 ? 4 : op == 7 ? 48 : 0;
+    for (uint32_t i = 16 + used; i < 64; ++i) any |= p.body[i];
+    uint8_t worm = 0, amount = 0;
+    for (uint32_t i = 8; i < 16; ++i) worm |= p.body[i];
+    for (uint32_t i = 16; i < 24; ++i) amount |= p.body[i];
+    if (any || op > 8 || authority > 1 || (op == 4 && p.body[24] > 1) || (op >= 5 && op <= 7 && worm) ||
+        (op == 7 && !amount))
+      return false;
+    if (authority == 0 && (op != 0 || !p.session || r_committed(bytes))) return false;   // hot: PAUSE only
+    if (authority == 1 && p.session) return false;
+  }
+  if (worm_vm_row(p.kind)) {
+    uint8_t any = 0;
+    for (uint32_t i = 8; i < 64; ++i) any |= p.body[i];
+    if (any || p.account || p.session) return false;
+  }
+#endif
 #if TC_COLLATERAL
   if (p.kind == TRADE || p.kind == CASH) {
 #else

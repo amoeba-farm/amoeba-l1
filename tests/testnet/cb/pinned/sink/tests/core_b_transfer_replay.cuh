@@ -38,12 +38,16 @@ extern "C" __global__ void tc_live_sink_transfer_replay_range(const uint8_t* bod
   }
   auth::set_version(st,node,0); out[0]=1;
 }
-extern "C" __global__ void tc_live_sink_transfer_replay_end(uint64_t* pairs,uint32_t deprecated,uint8_t* digest) {
+// `group` (`size` bytes, null for none): the successor's registry when the replayed term's end upgraded it
+// (activation::upgrade; docs/markets.md), so the digest is the upgraded opening's.
+extern "C" __global__ void tc_live_sink_transfer_replay_end(uint64_t* pairs,uint32_t deprecated,uint8_t* digest,
+                                                            const uint8_t* group,uint64_t size) {
   if (blockIdx.x || threadIdx.x) return;
   __builtin_memset(digest,0,32);
   if (!transfer_journal::replay_only || opening_checked!=1 || local.rows) return;
   const auto& st=live_committed(validator); const auto& gen=actor_genesis(validator);
-  if (!term_end::opening_digest(st,gen,auth::signing_chain(gen.id),pairs,digest,deprecated))
+  activation::Input input{group,size,nullptr,0};
+  if (!term_end::opening_digest(st,gen,auth::signing_chain(gen.id),pairs,digest,deprecated,group ? &input : nullptr))
     __builtin_memset(digest,0,32);
 }
 }

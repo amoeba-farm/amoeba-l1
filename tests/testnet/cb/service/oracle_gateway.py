@@ -68,8 +68,13 @@ MARK_NOT_NEWER = 17          # worm.cuh: a mark import whose n is not above the 
 # Oracle cash (docs/oracle.md): the payout import (op 8, its payee in the body's account field,
 # n = oracle_out after it, the amount as its value) and the account's own cash request into the oracle (cash op 11).
 OP_ORACLE_OUT, OP_ORACLE_IN = 8, 11
+# The house's revenue into the oracle (settle/chain.cuh OP_HOUSE_REVENUE; house_revenue.py): an import no ring row backs
+# (the card checks its amount against its own state), the credit owner in the body's account field, n = oracle_in after
+# it, the amount as its value.
+OP_HOUSE_REVENUE = 9
 CASH_KIND = 9                # auth_wire.cuh CASH: a root-signed cash request
-VALUED = (OP_SETTLE, OP_CREDIT, OP_ORACLE_PRICE, OP_ORACLE_OUT)
+VALUED = (OP_SETTLE, OP_CREDIT, OP_ORACLE_PRICE, OP_ORACLE_OUT, OP_HOUSE_REVENUE)
+NAMED = (OP_ORACLE_OUT, OP_HOUSE_REVENUE)    # the imports whose body names an account
 TRADE, OP_CANCEL = 3, 2
 IMPORT_WAITING = 32
 IMPORT_BYTES = 104 + 64 + 2
@@ -126,20 +131,21 @@ def import_row(request):
         return None
     b = request[HEADER_BYTES:HEADER_BYTES + 64]
     op, side = b[1], b[2]
-    if b[0] != 0 or op not in (OP_CLOSE, OP_SETTLE, OP_CREDIT, OP_ORACLE_PRICE, OP_ORACLE_OUT) or \
+    if b[0] != 0 or op not in (OP_CLOSE, OP_SETTLE, OP_CREDIT, OP_ORACLE_PRICE) + NAMED or \
             struct.unpack_from('<I', b, 4)[0] != market:
         return None
-    if op in (OP_CREDIT, OP_ORACLE_PRICE, OP_ORACLE_OUT) and side:
+    if op in (OP_CREDIT, OP_ORACLE_PRICE) + NAMED and side:
         return None
-    if op != OP_ORACLE_OUT and struct.unpack_from('<I', b, 8)[0]:
-        return None          # only a payout names an account
+    if op not in NAMED and struct.unpack_from('<I', b, 8)[0]:
+        return None          # only a payout and the house's revenue name an account
     n = struct.unpack_from('<Q', b, 32)[0]
     value = struct.unpack_from('<Q', b, 40)[0] if op in VALUED else 0
     return market, op, side if op == OP_SETTLE else 0, n, value
 
 
 def import_account(request):
-    """The payee an oracle payout import names (the body's account field; 0 in every other import)."""
+    """The payee an oracle payout import names, or the credit owner a house revenue import does (the body's account
+    field; 0 in every other import)."""
     return struct.unpack_from('<I', request, HEADER_BYTES + 8)[0]
 
 
@@ -168,6 +174,14 @@ def apply_import(market, position, request):
         if book.pos != position:
             raise RuntimeError(f'reader position {book.pos} differs from the chain position {position}')
         return dict(kind='oracle-out', **dict(zip(('status', 'reason', 'fills', 'filled', 'rested', 'notional'), out)))
+    if op == OP_HOUSE_REVENUE:
+        # The house's revenue (docs/oracle.md): the Book's own rule; notional = the amount.
+        out = book.apply(('house_revenue', import_account(request), n, value))
+        book.fills = []
+        if book.pos != position:
+            raise RuntimeError(f'reader position {book.pos} differs from the chain position {position}')
+        return dict(kind='house-revenue', **dict(zip(('status', 'reason', 'fills', 'filled', 'rested', 'notional'),
+                                                     out)))
     if op == OP_CREDIT:
         # The credit import (docs/markets.md): the Book's own rule; notional = L'.
         out = book.apply(('credit', value))
@@ -255,7 +269,118 @@ class TermsMismatch(ValueError):
     """markets.json defines a market at other terms than its chain's manifest."""
 
 
-def definitions(directory, symbols, terms, test=None, live=False):
+def contract_quarter(expiry):
+    """The quarter a contract expiring at `expiry` is for, 'YYYY-Qn': the one holding its last second (heads time.rs
+    contract_quarter)."""
+    t = datetime.fromtimestamp(expiry - 1, tz=timezone.utc)
+    return f'{t.year}-Q{(t.month - 1) // 3 + 1}'
+
+
+def quarter_bounds(quarter):
+    """(start, end) of quarter 'YYYY-Qn' (UTC; heads time.rs quarter_start): its contract lists from the start and
+    expires at the end."""
+    year, q = quarter.split('-Q')
+    year, q = int(year), int(q)
+    if not 1 <= q <= 4:
+        raise ValueError(f'not a quarter: {quarter!r}')
+    start = calendar.timegm((year, 3 * q - 2, 1, 0, 0, 0))
+    end = calendar.timegm((year + 1, 1, 1, 0, 0, 0)) if q == 4 else calendar.timegm((year, 3 * q + 1, 1, 0, 0, 0))
+    return start, end
+
+
+def quarter_label(product, expiry):
+    """A quarterly contract's label, as Solana listed it ("RAMX Q1 27"; futures/ops heads quarter_label)."""
+    year, q = contract_quarter(expiry).split('-Q')
+    return f'{product} Q{q} {year[2:]}'
+
+
+def trading_opens(d, wall=None):
+    """When a market's trading opens, in its log's clock, if it has not yet: a quarter's market listed ahead of its
+    quarter (`quarter_start`) takes orders from the quarter's start; its board is open from its listing. None: open."""
+    start = int(d.get('quarter_start') or 0)
+    return start if start and log_time(d, wall) < start else None
+
+
+def wall_of(d, log_t):
+    """The wall clock (unix seconds) at which definition `d`'s log clock reads `log_t` (log_time's inverse): the same
+    on the host clock; on a TEST clock WALL0 + (log_t - LOG0) / SPEED, rounded up."""
+    clock = d.get('clock', 'host')
+    if clock == 'host':
+        return int(log_t)
+    _, w0, l0, speed = clock.split(':')
+    return -(-(int(w0) + (int(log_t) * 1000 - int(l0)) // int(speed)) // 1000)
+
+
+def log_time(d, wall=None):
+    """The oracle log's clock now (seconds) for definition `d`: the host clock, or its TEST clock
+    (`test:WALL0_MS:LOG0_MS:SPEED`, tensor-oracle-svc Clock): LOG0 + (wall - WALL0) x SPEED."""
+    wall = time.time() if wall is None else wall
+    clock = d.get('clock', 'host')
+    if clock == 'host':
+        return int(wall)
+    _, w0, l0, speed = clock.split(':')
+    return (int(l0) + (int(wall * 1000) - int(w0)) * int(speed)) // 1000
+
+
+def board_files(directory):
+    """{product: {quarter: path}} of the board definitions (amoeba.l1.board.v1, tensor/model/boards/*.json) in
+    `directory`. Each quarter has its own board (a quarter starts fresh: its own items, heads and reserve)."""
+    out = {}
+    for f in sorted(Path(directory).glob('*.json')):
+        try:
+            b = json.loads(f.read_text())
+        except ValueError:
+            continue
+        if b.get('schema') == 'amoeba.l1.board.v1':
+            quarters = out.setdefault(b['product'], {})
+            q = b.get('quarter')
+            if not q:
+                raise SystemExit(f'--oracle-boards: {f} names no quarter')
+            if q in quarters:
+                raise SystemExit(f'--oracle-boards: two boards for {b["product"]} {q} ({quarters[q]}, {f})')
+            quarters[q] = f
+    return out
+
+
+def board_for(boards, product, expiry):
+    """The board file for `product`'s contract expiring at `expiry`, or None."""
+    return (boards or {}).get(product, {}).get(contract_quarter(expiry))
+
+
+def adopt_board(directory, product, d, board, now):
+    """A live market takes a board definition (`board`, a file): copied into the oracle directory under its hash and
+    recorded in the definition, with a log and a chain directory of its own from now (as the switch from the fake feed
+    to the live one: same market, same expiry, the earlier oracle state kept where it is, unused). A quarter's
+    market listed ahead of its quarter starts its log now too: its board takes heads, sources and claims at once (source
+    submission and calls for heads run from the listing); only its trading waits for
+    the quarter (`trading_opens`)."""
+    raw = Path(board).read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    if d.get('board_sha256') == sha:
+        return False
+    name = f'board-{product}-{sha[:12]}.json'
+    target = Path(directory) / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        tmp = target.with_suffix('.tmp')
+        tmp.write_bytes(raw)
+        tmp.replace(target)
+    d.update(board=name, board_sha256=sha, board_since=now)
+    if not d.get('test_users') and d.get('clock', 'host') == 'host':
+        d.update(t0=now, live_since=now)
+    return True
+
+
+def market_spec(item):
+    """(key, market id, product, quarter) of a definitions() item: (symbol, id) (a market named by its product, its
+    quarter the next one that can still list, as before) or (symbol, id, product, quarter) (service.py
+    --market PRODUCT-YYQn=ID:...: one quarter's contract)."""
+    symbol, market_id, *rest = item
+    product, quarter = (list(rest) + [None, None])[:2] if rest else (symbol, None)
+    return symbol, int(market_id), product or symbol, quarter
+
+
+def definitions(directory, symbols, terms, test=None, live=False, boards=None):
     """markets.json in the oracle directory: each market's definition, made once (a quarterly period expiring at the
     next quarter boundary after the chain's oracle starts, the chain's terms, the board's base (BASE), the TEST
     tolerance) and never changed by a restart. `terms` are the chain's (its manifest's; genesis.TERMS for a chain with
@@ -263,49 +388,92 @@ def definitions(directory, symbols, terms, test=None, live=False):
     imports are in its own terms' units (a chain started again at new terms takes a new oracle directory). `test` (TEST, stand-in runs only): {expiry_in_s, speed, scenario}: a log that starts LISTING_LEAD_S before an
     expiry, run at `speed` so the expiry comes `expiry_in_s` from now.
 
+    Definitions are kept per market (`symbols`: market_spec items), under the market's own name: a market named by its
+    product (`RAMX`, the form every market had before 9 December 2026) keeps its entry; a quarter's market
+    (`RAMX-27Q1`, product RAMX, quarter 2027-Q1) has its own, its product's board for that quarter, the quarter's end as
+    its expiry and the quarter's start as its log's start when the quarter has not begun (users begin with the quarter;
+    the gateway starts its oracle services then: ChainOracle.start). An entry names one market id: another id under the
+    same name is refused. A settled market's entry stays (history is never wiped). With a TEST clock every market's
+    log runs on one clock: at wall time `test['now']` (service.py sets it once) the log is at the current quarter's end
+    less `expiry_in_s` x `speed`, so a quarter market's start comes when the market before it expires.
+
     `live` (service.py --oracle-feed): the scenario is "live" (the index reporter's values, index_feed.py; no fake
     prices). A market defined before on the test sequencer's fake prices switches once, on the operator's flag: same
     market, same expiry, a new log (lists-live.log) from now, recorded as `live_since` (its earlier fake-feed log and
-    batches stay where they are, unused)."""
+    batches stay where they are, unused).
+
+    `boards` ({product: {quarter: file}}, service.py --oracle-boards): a live market whose product has a board
+    definition for its contract's quarter runs on it (`adopt_board`): its items, sources and parameters, one reporter line per source; a market that ran on the
+    one-source live board, or on an earlier version of the definition, takes it once, from now."""
     path = Path(directory) / 'markets.json'
+    boards = boards or {}
     have = json.loads(path.read_text()) if path.exists() else {}
     changed = False
     now = int(time.time())
-    for symbol, market_id in symbols:
+    for item in symbols:
+        symbol, market_id, product, quarter = market_spec(item)
         if symbol in have:
             d = have[symbol]
+            if int(d['market']) != market_id:
+                raise TermsMismatch(f'{path}: {symbol} is market {d["market"]}\'s definition, not market {market_id}\'s: '
+                                    'a new market takes a name of its own (PRODUCT-YYQn)')
             if list(d['terms']) != list(terms):
                 raise TermsMismatch(f'{path}: {symbol} is defined at the terms {d["terms"]}, its chain is at {list(terms)}: '
                                     'a chain at new terms takes a new oracle directory')
+            if quarter and contract_quarter(d['expiry']) != quarter:
+                raise TermsMismatch(f'{path}: {symbol} is defined for {contract_quarter(d["expiry"])}, not {quarter}')
             if live and not test and d.get('scenario') != 'live' and d.get('clock', 'host') == 'host':
                 d.update(scenario='live', t0=now, live_since=now, fake_feed_until=now)
                 changed = True
+            board = board_for(boards, d.get('product', product), d['expiry'])
+            if d.get('scenario') == 'live' and board:
+                changed |= adopt_board(directory, d.get('product', product), d, board, now)
             continue
+        extra = {}
         if test:
-            expiry = next_quarter(now)
-            t0 = expiry - LISTING_LEAD_S
             speed = int(test['speed'])
-            # The test clock: at this wall time the log is at expiry - expiry_in_s * speed.
-            log_now = expiry - int(test['expiry_in_s']) * speed
-            clock = f"test:{now * 1000}:{log_now * 1000}:{speed}"
+            wall = int(test.get('now') or now)
+            # The test clock: at this wall time the log is at the current quarter's end - expiry_in_s * speed.
+            anchor = next_quarter(wall)
+            log_now = anchor - int(test['expiry_in_s']) * speed
+            clock = f"test:{wall * 1000}:{log_now * 1000}:{speed}"
             scenario = test.get('scenario', 'oracle')
-            extra = {'test_users': test['users']} if test.get('users') else {}
+            if test.get('users'):
+                extra['test_users'] = test['users']
+            if quarter:
+                expiry, t0 = quarter_bounds(quarter)[1], log_now
+            else:
+                expiry, t0 = anchor, anchor - LISTING_LEAD_S
         else:
-            # The quarterly period expiring at the next quarter boundary, if it can still list (the listing comes before
-            # the first sample of the window before the 7-day window: about 14 days before expiry); else the next.
-            expiry = next_quarter(now)
-            if expiry - now < LISTING_LEAD_S:
-                expiry = next_quarter(expiry)
-            t0, clock, scenario = now, 'host', 'live' if live else 'oracle'
-            extra = {}
+            if quarter:
+                # One quarter's contract: it expires at the quarter's end; its log (its board: heads, sources, claims)
+                # starts now, ahead of the quarter if it is listed early; its trading opens at the quarter's start.
+                expiry, t0 = quarter_bounds(quarter)[1], now
+            else:
+                # The quarterly period expiring at the next quarter boundary, if it can still list (the listing comes
+                # before the first sample of the window before the 7-day window: about 14 days before expiry); else
+                # the next.
+                expiry = next_quarter(now)
+                if expiry - now < LISTING_LEAD_S:
+                    expiry = next_quarter(expiry)
+                t0 = now
+            clock, scenario = 'host', 'live' if live else 'oracle'
+        if quarter:
+            if expiry - t0 < LISTING_LEAD_S:
+                raise TermsMismatch(f'{symbol}: {quarter} can no longer list (its contract lists at least '
+                                    f'{LISTING_LEAD_S // 86_400} days before its expiry): name a later quarter')
+            extra.update(quarter=quarter, quarter_start=quarter_bounds(quarter)[0])
         # The fake feed starts mid-grid of the card's terms (lo + 511 ticks), so the settled value pays something.
-        have[symbol] = dict(market=market_id, product=symbol, expiry=expiry, terms=list(terms), t0=t0, base=BASE,
+        have[symbol] = dict(market=market_id, product=product, expiry=expiry, terms=list(terms), t0=t0, base=BASE,
                             level=terms[0] + 511 * terms[1],
                             tolerance_ms=TOLERANCE_MS, clock=clock, scenario=scenario, seed=7,
                             note='expiry: the quarterly period the market settles on (the next quarter boundary when '
-                                 'the oracle started); tolerance_ms: a TEST value, the owner sets it; clock "host": the '
-                                 'host clock stands in for the validator\'s own; the events are the test sequencer\'s '
-                                 '(fake prices)', **extra)
+                                 'the oracle started, or its named quarter\'s end); tolerance_ms: a TEST value, the '
+                                 'owner sets it; clock "host": the host clock stands in for the validator\'s own; the '
+                                 'events are the test sequencer\'s (fake prices)', **extra)
+        board = board_for(boards, product, expiry)
+        if scenario == 'live' and board:
+            adopt_board(directory, product, have[symbol], board, now)
         changed = True
     if changed:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,6 +587,8 @@ class ChainOracle:
         self.falcon_factory = falcon_factory
         self.lock = threading.Lock()
         self.procs = {}             # validator -> Popen
+        self.pending = None         # a start waiting for the quarter (start): its launch's arguments
+        self.waiter = None          # the thread that launches it (launch_when_due)
         self.chain_hex = None       # the chain the services run for
         self.notes = {}             # (account, session) -> validator, for the feed
         self.feed = None
@@ -429,7 +599,12 @@ class ChainOracle:
         # LIVE (the reporter's values): a log of its own beside the fake feed's, a chain directory of its own and the
         # reporter's inbox (index_feed.py writes it; the leader's service reads it: tensor_model::intake).
         self.live = definition.get('scenario') == 'live'
-        self.log_path = self.mdir / ('lists-live.log' if self.live else 'lists.log')
+        # A board definition (adopt_board): the genesis's board and the reporter's lines; a log and a chain directory
+        # of its own, by its hash.
+        self.board = self.dir / definition['board'] if self.live and definition.get('board') else None
+        self.board_tag = definition['board_sha256'][:12] if self.board else None
+        self.log_path = self.mdir / (f'lists-board-{self.board_tag}.log' if self.board
+                                     else 'lists-live.log' if self.live else 'lists.log')
         self.inbox = self.mdir / 'inbox.txt'
         # The house worm's mark (service.py --oracle-mark; a TC_WORM_GUARD bundle that takes op 5): the services put
         # the contract's live value in their ring files as oracle price rows (op 5) and the leader's imports them
@@ -471,7 +646,8 @@ class ChainOracle:
         c = self.rel(cdir)
         return dict(local=str(self.dir), remote='{oracle}',
                     down=[self.rel(self.log_path), f'{c}/pipe.conf'] + [f'{c}/v{u}/batches/*' for u in range(4) if u != v]
-                    + ([self.rel(self.inbox)] if self.live else []) + [f'{c}/calls/*'],
+                    + ([self.rel(self.inbox)] if self.live else []) + ([self.rel(self.board)] if self.board else [])
+                    + [f'{c}/calls/*'],
                     replica=[f'{c}/feed.bin'],
                     up=[f'{c}/v{v}/batches/*', f'{c}/v{v}/outbox/*.bin', f'{c}/v{v}/status.json'])
 
@@ -487,7 +663,8 @@ class ChainOracle:
         return self.dir / f'v{v}'
 
     def cdir(self, chain_hex=None):
-        return self.mdir / f'chain-{(chain_hex or self.chain_hex)[:16]}{"-live" if self.live else ""}'
+        suffix = f'-board{self.board_tag}' if self.board else '-live' if self.live else ''
+        return self.mdir / f'chain-{(chain_hex or self.chain_hex)[:16]}{suffix}'
 
     def environment(self):
         """The term's switch (every validator's driver of this market): the services' ring files."""
@@ -538,7 +715,9 @@ class ChainOracle:
                               '--seed', str(d.get('seed', 7)), '--level', str(d.get('level', 500_000)),
                               '--base', str(d.get('base', DEFAULT_BASE))]
                              # TEST ONLY (a stand-in definition): accounts 1..N with oracle cash and AMBA for users' calls.
-                             + (['--test-users', d['test_users']] if d.get('test_users') else []),
+                             + (['--test-users', d['test_users']] if d.get('test_users') else [])
+                             # LIVE: the board as a definition (its items, sources and parameters).
+                             + (['--board', str(self.board)] if self.board else []),
                              capture_output=True, text=True, check=True)
         (self.mdir / 'lists-log.json').write_text(out.stdout.strip())
         os.replace(str(self.log_path) + '.tmp', self.log_path)
@@ -585,6 +764,31 @@ class ChainOracle:
                 claimed |= {int(x) for x in hub.bridge.state['accounts']}
         return next(s for s in range(start, len(term.market.book.rows)) if s not in claimed and not a.keyed(s))
 
+    def bound_slot(self, term, public, skip):
+        """The slot the note root `public` already has on this chain, else None (then a free slot): the slot an OPEN
+        gave this key; else a keyless slot an opening deposit funded for it (its cursor's funding tag, carried across
+        terms: auth.cuh open_funded); else the keyless slot its KEY parts wait in (the earliest complete pair, the one
+        the validators' observers name the key's deposits by: bridge_validators.Recipients.set_pending). The
+        free-account route's order (service_api.py). Without it a term that rolled over between the KEY parts (or the
+        opening deposit) and the OPEN had the next term pick a new free slot for the same key (free_slot leaves out
+        the bridge's slots, the funded one among them) while the key's one bridge ledger had credited the first:
+        fund_note_slot then waited on the new slot for ever and the market never got its oracle."""
+        import service as S        # noqa: PLC0415 (service imports this module)
+        a = term.market.authority
+        named = hashlib.sha256(public).digest()
+        tag = S.BV.funding_tag(named)
+        opened = set(a.opened_init) | set(a.opened) | set(a.genesis_opened)
+        found = next((s for s in sorted(opened) if s not in skip and self.c.opened_key(s) == public), None)
+        if found is None:
+            found = next((s for s, row in sorted(a.cursors.items())
+                          if row[2] == tag and not a.keyed(s) and s not in skip), None)
+        if found is None:
+            found = next((e['slot'] for e in sorted((e for bucket in a.pending.values() for e in bucket),
+                                                    key=lambda e: (e['at'], e['slot']))
+                          if e['hash'] == named and all(e['parts']) and not a.keyed(e['slot'])
+                          and e['slot'] not in skip and a.funded_for(e['slot']) in (0, tag)), None)
+        return found
+
     def note_accounts(self, term):
         """Each validator's note account on this chain: opened with its root (KEY, KEY, OPEN), its note session granted
         (GRANT at the next root nonce); carried by the chain across terms, so a later term finds them and does nothing."""
@@ -602,7 +806,10 @@ class ChainOracle:
             lost = []
             for _ in range(16):
                 if account is None:
-                    account = self.free_slot(term, [e['account'] for e in out.values()] + lost)
+                    taken = [e['account'] for e in out.values()] + lost
+                    account = self.bound_slot(term, pk, taken)
+                    if account is None:
+                        account = self.free_slot(term, taken)
                 if a.keyed(account):
                     if self.c.opened_key(account) == pk:
                         break
@@ -682,6 +889,15 @@ class ChainOracle:
             if self.stopping or hub.stop.is_set() or self.c.term is not term or not term.open:
                 raise RuntimeError('stopping')
             time.sleep(0.2)
+        hold = os.environ.get('L1SVC_TEST_ORACLE_HOLD_NOTE')
+        if hold and os.path.exists(hold):
+            # TEST only (test_oracle.sh ORACLE_TEST_ROLLOVER_NOTE=1): the funded slot's OPEN waits while this file
+            # exists, so a rollover falls between the opening deposit and the OPEN (bound_slot).
+            self.log('oracle-note-held', account=account, root=named.hex(), term=term.number)
+            while os.path.exists(hold):
+                if self.stopping or hub.stop.is_set() or self.c.term is not term or not term.open:
+                    raise RuntimeError('stopping')
+                time.sleep(0.2)
 
     def submit_one(self, account, request, what, tries=20):
         """One request, sent again (the same bytes: the chain answers a repeat from its results ring) until committed."""
@@ -704,12 +920,18 @@ class ChainOracle:
         return w, total - (total - 1) // 3      # committee.cuh configure: the card's quorum
 
     def start(self, term, accounts):
-        """The four services for this chain (again only when the chain changed: a new chain is a new feed)."""
+        """The four services for this chain (again only when the chain changed: a new chain is a new feed). A market
+        whose quarter has not begun (its log's start, t0, ahead of the log's clock: a quarter's market listed before
+        its quarter) gets its configuration and its feed now (the chain's committed notes, deposits and call pieces are
+        kept from the first) and its services at the quarter's start (`launch_when_due`): users begin with the
+        quarter, and no service stamps an event before its log's genesis. A market named by its product alone (no
+        `quarter_start`) starts its services at once, as before."""
         chain_hex = term.chain.hex()
         weights, quorum = self.weights(term)
         remote = self.placement()
         with self.lock:
-            if self.chain_hex == chain_hex and all(p.poll() is None for p in self.procs.values()):
+            if self.chain_hex == chain_hex and (self.pending is not None or
+                                                all(p.poll() is None for p in self.procs.values())):
                 self.ready.set()
                 return
             self.stop_services()
@@ -726,44 +948,79 @@ class ChainOracle:
             (cdir / 'pipe.conf').write_text('\n'.join(conf) + '\n')
             self.feed = (cdir / 'feed.bin').open('ab', buffering=0)
             self.feed_positions = self.last_feed_position(cdir / 'feed.bin')
-            stores = [cdir / f'v{v}' for v in range(4)]
-            rel = self.rel
-            for v in range(4):
-                (stores[v] / 'outbox').mkdir(parents=True, exist_ok=True)
-                command = [str(self.binary), 'run', '--me', str(v), '--conf', rel(cdir / 'pipe.conf'),
-                           '--dir', rel(stores[v]), '--ring', rel(self.ring(v)), '--feed', rel(cdir / 'feed.bin'),
-                           '--outbox', rel(stores[v] / 'outbox'), '--peers', ','.join(map(rel, stores)),
-                           '--note-secret', rel(self.vdir(v) / 'note.seed'), '--clock', self.d.get('clock', 'host'),
-                           '--first-nonce', str(accounts[str(v)]['top']), '--status', rel(stores[v] / 'status.json')]
-                if v == 0:
-                    command.append('--leader')
-                (cdir / 'calls').mkdir(exist_ok=True)
-                command += ['--calls', rel(cdir / 'calls')]
-                if self.live:
-                    command += ['--inbox', rel(self.inbox)]
-                if self.prices:
-                    command += ['--price-rows']
-                    if self.price_max_age is not None:
-                        command += ['--price-max-age', str(int(self.price_max_age))]
-                if v in remote:     # beside its validator, on its host (the same binary path there)
-                    self.procs[v] = self.remote().start(f'oracle-m{self.c.market_id}-v{v}', remote[v], command,
-                                                        cwd='{oracle}', mirrors=[self.mirror(cdir, v)],
-                                                        log='{oracle}/' + rel(stores[v] / 'service.log'))
-                    continue
-                log = (stores[v] / 'service.log').open('a')
-                self.procs[v] = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=self.dir,
-                                                 start_new_session=True)
-            (self.mdir / 'pids.json').write_text(json.dumps([p.pid for p in self.procs.values()
-                                                             if isinstance(p, subprocess.Popen)]))
-            self.log('oracle-services', chain=chain_hex[:16], quorum=quorum, weights=weights,
-                     accounts={v: e['account'] for v, e in accounts.items()}, expiry=self.d['expiry'],
-                     clock=self.d.get('clock', 'host'), hosts={v: h for v, h in remote.items()} or None)
-            if not self.pumps:
-                self.pumps = [threading.Thread(target=self.pump, args=(v,), name=f'oracle-pump-{self.c.symbol}-{v}',
-                                               daemon=True) for v in range(4)]
-                for t in self.pumps:
-                    t.start()
-            self.ready.set()
+            if self.d.get('quarter_start') and log_time(self.d) < int(self.d['t0']):
+                self.pending = (chain_hex, cdir, accounts, weights, quorum, remote)
+                self.log('oracle-waits-for-quarter', chain=chain_hex[:16], quarter=self.d.get('quarter'),
+                         t0=int(self.d['t0']), logTime=log_time(self.d), clock=self.d.get('clock', 'host'))
+                if self.waiter is None:
+                    self.waiter = threading.Thread(target=self.launch_when_due, name=f'oracle-due-{self.c.symbol}',
+                                                   daemon=True)
+                    self.waiter.start()
+                self.ready.set()
+                return
+            self.launch(chain_hex, cdir, accounts, weights, quorum, remote)
+
+    def launch_when_due(self):
+        """Wait for the log's clock to reach t0 (the quarter's start), then start the services of the chain the last
+        start() named."""
+        while not self.stopping and not self.c.hub.stop.is_set():
+            if log_time(self.d) >= int(self.d['t0']):
+                with self.lock:
+                    pending, self.pending = self.pending, None
+                    if pending is not None and pending[0] == self.chain_hex and not self.stopping:
+                        self.launch(*pending)
+                self.waiter = None
+                return
+            time.sleep(0.2)
+
+    def launch(self, chain_hex, cdir, accounts, weights, quorum, remote):
+        """The four service processes (self.lock held)."""
+        self.pending = None
+        stores = [cdir / f'v{v}' for v in range(4)]
+        rel = self.rel
+        for v in range(4):
+            (stores[v] / 'outbox').mkdir(parents=True, exist_ok=True)
+            command = [str(self.binary), 'run', '--me', str(v), '--conf', rel(cdir / 'pipe.conf'),
+                       '--dir', rel(stores[v]), '--ring', rel(self.ring(v)), '--feed', rel(cdir / 'feed.bin'),
+                       '--outbox', rel(stores[v] / 'outbox'), '--peers', ','.join(map(rel, stores)),
+                       '--note-secret', rel(self.vdir(v) / 'note.seed'), '--clock', self.d.get('clock', 'host'),
+                       '--first-nonce', str(accounts[str(v)]['top']), '--status', rel(stores[v] / 'status.json')]
+            if v == 0:
+                command.append('--leader')
+            (cdir / 'calls').mkdir(exist_ok=True)
+            command += ['--calls', rel(cdir / 'calls')]
+            credit = getattr(self.c.hub, 'credit', None)
+            if credit is not None:
+                # AMBA from the credit pool (credit_gateway.py oracleIn): the pool log, which each service replays
+                # itself; on another host its replica beside that validator's credit service ({oracle}/credit).
+                command += ['--pool-log', 'credit/pool.log' if v in remote else rel(credit.log.path)]
+            if self.live:
+                command += ['--inbox', rel(self.inbox)]
+            if self.board:
+                command += ['--board', rel(self.board)]
+            if self.prices:
+                command += ['--price-rows']
+                if self.price_max_age is not None:
+                    command += ['--price-max-age', str(int(self.price_max_age))]
+            if v in remote:     # beside its validator, on its host (the same binary path there)
+                self.procs[v] = self.remote().start(f'oracle-m{self.c.market_id}-v{v}', remote[v], command,
+                                                    cwd='{oracle}', mirrors=[self.mirror(cdir, v)],
+                                                    log='{oracle}/' + rel(stores[v] / 'service.log'))
+                continue
+            log = (stores[v] / 'service.log').open('a')
+            self.procs[v] = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=self.dir,
+                                             start_new_session=True)
+        (self.mdir / 'pids.json').write_text(json.dumps([p.pid for p in self.procs.values()
+                                                         if isinstance(p, subprocess.Popen)]))
+        self.log('oracle-services', chain=chain_hex[:16], quorum=quorum, weights=weights,
+                 accounts={v: e['account'] for v, e in accounts.items()}, expiry=self.d['expiry'],
+                 clock=self.d.get('clock', 'host'), hosts={v: h for v, h in remote.items()} or None)
+        if not self.pumps:
+            self.pumps = [threading.Thread(target=self.pump, args=(v,), name=f'oracle-pump-{self.c.symbol}-{v}',
+                                           daemon=True) for v in range(4)]
+            for t in self.pumps:
+                t.start()
+        self.ready.set()
 
     @staticmethod
     def last_feed_position(path):
@@ -871,7 +1128,11 @@ class ChainOracle:
         kind = struct.unpack_from('<I', request, 64)[0]
         if kind == IMPORT_KIND:
             # A close, a settle or an oracle payout (a credit import is the pool's).
-            ours = (import_row(request) or (0, 0))[1] in (OP_CLOSE, OP_SETTLE, OP_ORACLE_OUT)
+            op = (import_row(request) or (0, 0))[1]
+            ours = op in (OP_CLOSE, OP_SETTLE, OP_ORACLE_OUT)
+            # The house's revenue that applied (docs/oracle.md): the services fund the board with it,
+            # backed by this import at this position.
+            ours = ours or (op == OP_HOUSE_REVENUE and (outcome or {}).get('status') == 0)
             # The oracle price (op 5) the leader's service sent (--oracle-mark): the services count it imported.
             ours = ours or (self.prices and len(request) == IMPORT_BYTES and request[HEADER_BYTES + 1] == PRICE_OP
                             and struct.unpack_from('<I', request, 68)[0] == self.c.market_id)
@@ -908,6 +1169,20 @@ class ChainOracle:
         os.replace(tmp, self.inbox)
         return seq
 
+    def feed_values(self, values, seq=None):
+        """A board definition's sources' newest values ({key: (value, ts)}, whole numbers at the source's scale, ts the
+        source's own time or None), one `PRODUCT.KEY VALUE TS` line each, into the inbox (replaced whole; a source
+        missing from `values` this time is left out: its head keeps its last print)."""
+        if not self.live or not self.board:
+            raise RuntimeError(f'{self.c.symbol}: the oracle has no board definition (service.py --oracle-boards)')
+        seq = int(seq if seq is not None else time.time() * 1000)
+        lines = [f'seq {seq}'] + [f'{self.d["product"]}.{k} {int(v)} {int(ts or 0)}'
+                                  for k, (v, ts) in sorted(values.items()) if v]
+        tmp = self.inbox.with_name(f'.inbox.{os.getpid()}.{threading.get_ident()}.tmp')
+        tmp.write_text('\n'.join(lines) + '\n')
+        os.replace(tmp, self.inbox)
+        return seq
+
     # -- views --
     def services(self):
         out = []
@@ -922,15 +1197,36 @@ class ChainOracle:
         return out
 
     # -- users' own calls (tensor/model/src/user.rs) --
+    def not_started(self):
+        """Why a user's call is not taken yet: the market's quarter (its oracle log) has not begun."""
+        return {"error": f"{self.c.symbol}: {self.d.get('quarter') or contract_quarter(self.d['expiry'])} starts at "
+                         f"{datetime.fromtimestamp(int(self.d['t0']), tz=timezone.utc).isoformat()}: users' heads, "
+                         "claims and stake begin with the quarter", "startsAt": int(self.d['t0'])}
+
+    def board_locked(self):
+        """Whether this market runs on a locked board (tensor/model/src/board.rs `locked`)."""
+        if self.board is None:
+            return False
+        if getattr(self, '_locked', None) is None:
+            self._locked = bool(json.loads(self.board.read_text()).get('locked'))
+        return self._locked
+
     def encode(self, body):
         """A user's request from its JSON (the services' binary: tensor_model::user_json), on this chain and market:
         {request: hex, digest: hex, says}, or an error. The bytes are what the user's session signs the digest of."""
         if self.binary is None or self.chain_hex is None:
             return 503, {"error": "the oracle services are not running on this chain yet"}
+        if self.pending is not None:
+            return 503, self.not_started()
         account = body.get('account')
         if isinstance(account, str) and account.startswith('l1-account-'):
             account = int(account[len('l1-account-'):])
         req = {k: body[k] for k in ('call', 'stake') if k in body}
+        if self.board_locked() and not (list((body.get('call') or {}).keys()) == ['CashOut']
+                                        or list((body.get('stake') or {}).keys()) == ['ToPool']):
+            # A locked board (the house's bootstrap quarter): the services back no user call but moving money back out.
+            return 400, {"error": f"{self.c.symbol} {contract_quarter(self.d['expiry'])} is the house's locked bootstrap "
+                                  "board: users' heads, claims and stake start with the next quarter"}
         req.update(chain=self.chain_hex, market=self.c.market_id, account=account)
         out = subprocess.run([str(self.binary), 'encode'], input=json.dumps(req), capture_output=True, text=True,
                              timeout=10)
@@ -950,6 +1246,8 @@ class ChainOracle:
             chain_hex = self.chain_hex
         if chain_hex is None:
             return 503, {"error": "the oracle services are not running on this chain yet"}
+        if self.pending is not None:
+            return 503, self.not_started()
         request = bytes.fromhex(str(body.get('request', '')))
         pieces = [bytes.fromhex(str(x)) for x in body.get('pieces') or ()]
         if not request or len(request) > MAX_CALL_BYTES:
@@ -1014,7 +1312,9 @@ class ChainOracle:
                     scenario=self.d.get('scenario', 'oracle'), feed=lead.get('feed') if lead else None,
                     oracleTime=lead.get('oracleTime') if lead else None, rows=lead.get('rows') if lead else [],
                     imports=lead.get('imports') if lead else [], feedPosition=self.feed_positions,
-                    running={v: p.poll() is None for v, p in self.procs.items()}, errors=self.errors[-5:])
+                    running={v: p.poll() is None for v, p in self.procs.items()}, errors=self.errors[-5:],
+                    # A quarter's market listed before its quarter: its services start at t0 (start, launch_when_due).
+                    startsAt=int(self.d['t0']), waitingForQuarter=self.pending is not None)
 
 
 def index_tick(terms, value):

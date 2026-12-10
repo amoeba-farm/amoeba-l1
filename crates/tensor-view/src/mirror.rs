@@ -6,8 +6,9 @@
 use crate::chain::GenesisChain;
 use crate::journal::unhex;
 use crate::report::Reports;
+use crate::worm::Opening;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -62,6 +63,11 @@ pub struct GenesisDir {
 
 impl GenesisDir {
     pub fn new(path: PathBuf) -> GenesisDir {
+        GenesisDir::with_openings(path, BTreeMap::new())
+    }
+
+    /// `openings`: the Worm VM v2 openings of this genesis's VM-on markets.
+    pub fn with_openings(path: PathBuf, openings: BTreeMap<u32, Opening>) -> GenesisDir {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -70,7 +76,7 @@ impl GenesisDir {
         GenesisDir {
             path,
             name,
-            chain: GenesisChain::new(genesis, Vec::new()),
+            chain: GenesisChain::new(genesis, Vec::new()).with_openings(openings),
             reports: Reports::default(),
             genesis_json: None,
             files: Vec::new(),
@@ -112,7 +118,8 @@ impl GenesisDir {
                         .unwrap_or_default();
                     if self.chain.markets.is_empty() {
                         let genesis = self.chain.genesis;
-                        self.chain = GenesisChain::new(genesis, weights);
+                        let openings = std::mem::take(&mut self.chain.openings);
+                        self.chain = GenesisChain::new(genesis, weights).with_openings(openings);
                     }
                     let ids: Vec<u32> = v["markets"]
                         .as_array()
@@ -233,6 +240,8 @@ pub struct Mirror {
     /// Single directory mode: `root` is itself one genesis directory.
     single: bool,
     pub geneses: Vec<GenesisDir>,
+    /// Worm VM v2 openings by market id, for every genesis (`--worm-vm-open`).
+    pub openings: BTreeMap<u32, Opening>,
 }
 
 impl Mirror {
@@ -242,7 +251,15 @@ impl Mirror {
             root: root.to_path_buf(),
             single,
             geneses: Vec::new(),
+            openings: BTreeMap::new(),
         }
+    }
+
+    /// Markets opened with Worm VM v2: the opening of each, by market id
+    /// (applies to every genesis read after this).
+    pub fn with_openings(mut self, openings: BTreeMap<u32, Opening>) -> Mirror {
+        self.openings = openings;
+        self
     }
 
     pub fn poll(&mut self) -> bool {
@@ -264,7 +281,8 @@ impl Mirror {
         let mut changed = false;
         for d in dirs {
             if !self.geneses.iter().any(|g| g.path == d) {
-                self.geneses.push(GenesisDir::new(d));
+                self.geneses
+                    .push(GenesisDir::with_openings(d, self.openings.clone()));
                 changed = true;
             }
         }

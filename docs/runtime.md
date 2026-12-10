@@ -5,8 +5,12 @@ the service runs one market's chain as a sequence of terms. Protocol rules (vote
 [consensus.md](consensus.md) and [state-commitments.md](state-commitments.md). Terms used here are defined in
 [overview.md](overview.md).
 
-Everything here describes the production profile (`production.json`, `production-credit.json`) unless a passage
-says otherwise. Switches are named as the code names them.
+Everything here describes production unless a passage says otherwise. Production runs the VM-on credit profiles in
+`service/profiles/`: `production-credit-vm` for a futures market's terms on the base format,
+`production-credit-vm-transfer` for its terms with the transfer section (shared USDC), and
+`production-credit-vm-spot` for the AMBA/USDC spot market. The first two are `production-credit` (`production` plus
+the credit line and oracle cash) with the Worm VM v2 on (`TC_WORM_VM=1`). The spot profile is the same build with
+`TC_SPOT=1` and without the switches `TC_SPOT` refuses. Switches are named as the code names them.
 
 ## 1. Processes
 
@@ -20,8 +24,8 @@ One market's chain, during one term, is these processes:
 | Term driver | the service, once per term | one term | `cb_term_bridge_process_gpu.py` |
 | Validator endpoint, roles 0 to 3 | the term driver, through each host's agent | one term | the same driver, one process per role, each on its own host's card |
 | Observer endpoint, role 4 | the term driver | one term | the same driver; an independent client context that follows certificates |
-| Oracle service, one per validator | the service | until stopped | `tensor-oracle-svc` |
-| Credit service, one per validator and market | the service (credit profile only) | until stopped | `tensor-credit-svc` |
+| Oracle service, one per validator and futures market | the service | until stopped | `tensor-oracle-svc` |
+| Credit service, one per validator and futures market | the service (credit profiles only) | until stopped | `tensor-credit-svc` |
 
 Each validator runs on its own host with one card. The first host runs validator 0 (the leader) of every market,
 the observer, the service and the hub; hosts 2 to 4 run validators 1 to 3. `hosts.py` (in `service/`) turns one
@@ -43,9 +47,15 @@ Each validator endpoint loads these modules into its CUDA context:
 
 | Module (bundle file) | Built from | Role |
 |---|---|---|
-| `source-core-b-adjacent-3060.cubin` (ordering) | `core_b_term_bridge_selftest.cu` | Request intake, ranges, body distribution, votes, certificates, API replies, worm sections on votes |
-| `sink-private-fast-commit-3060.cubin` (execution, "sink") | `core_b_live_sink.cu` | Executes committed ranges; state and receipt roots; result certificates; row proofs; checkpoints; exports; the worm view and guard |
+| `source-core-b-adjacent-3060.cubin` (ordering) | `core_b_term_bridge_selftest.cu` | Request intake, ranges, body distribution, votes, certificates, API replies, worm sections on votes; in VM-on builds the `WORM_TICK` that closes a range and the AMBA observations it signs |
+| `sink-private-fast-commit-3060.cubin` (execution, "sink") | `core_b_live_sink.cu` | Executes committed ranges; state and receipt roots; result certificates; row proofs; checkpoints; exports; the worm view and guard; in VM-on builds (`TC_WORM_VM=1`) the Worm VM v2 bank ([worm.md](worm.md)); in transfer builds the transfer section |
 | `receipt-clock.cubin` | `core_b_live_clock.cu` | Reads the card's `%globaltimer` for diagnostics |
+
+The spot market's bundle builds the same sink with `TC_SPOT=1` (the spot rows and grid in place of the futures'
+rows, no settlement, worm, credit line, oracle cash or transfer section). `pinned/build.sh` leaves the parallel
+engine's switches out of it, so it matches on the walk (`parallel/walk.cuh`). Its ordering module is built as the
+VM-on futures bundle's, without `TC_SPOT`: the ordering module executes no market
+([markets.md](markets.md#the-ambausdc-spot-market)).
 
 The key holder loads `key-holder-3060.cubin` (`key_holder.cu`) in its own context. The file names carry the name
 of the card they were first measured on. They are historical.
@@ -58,6 +68,23 @@ multiprocessor. The block count is set per role by `TC_TERM_LIVE_EXEC_BLOCKS_BY_
 role 0 first). Execution results do not depend on the block count; the count differs by role already, and all
 validators must reach the same state root. A card with fewer multiprocessors than its role's count refuses to
 start. The profile allows a smaller card to lower each count to no less than 32.
+
+**Execution speed work.** The execution module's per-range work was cut without changing any result: SHA-256 on
+packed words, the receipt, rolling, account and kept-authority trees hashed in 64-leaf tiles per thread block
+(`core_b_window_tree_tiled.cuh`, `core_b_exec/authority_tiles.cuh`), the opening book check carried from one range
+to the next (`core_b_checked_book.cuh: CheckedBookCache`), and fewer grid-wide barriers in admission and in the kept
+state. The ordering module did not change. On every test workload each validator's final state root is the one the
+earlier build reached.
+
+Benchmark, not a measure of the production network's load or capacity: four validators with one RTX 4080 SUPER
+each, all-Falcon orders sent by the C++ load client (`cb_term_api_body_bound.cc`) straight to the leader, 32
+execution blocks on the leader and 64 on each follower. Median GPU execution time per range, across the four
+validators:
+
+| Workload | Before | After |
+|---|---|---|
+| About 140 orders a range | 1.49 to 1.61 ms | 1.07 to 1.17 ms |
+| About 2,570 orders a range | 3.20 to 3.56 ms | 2.76 to 3.25 ms |
 
 ### 2.2 Network rings
 
@@ -226,8 +253,11 @@ chain nonce makes a chain restarted from nothing get a new chain id. The manifes
 Term 1 opens from default collateral. Term n+1 opens from the state term n's validators exported: every
 account's collateral, net position and received and sent totals; the resting book with each order's position
 and id; the position the chain continues from; every account's root cursor, session table and nonce windows;
-the opened keys; the settlement record of a closed or settled market; and, in the credit profile, the credit line
-and the oracle totals. The execution module loads it as it is. Resting orders keep their priority. A session
+the opened keys; the settlement record of a closed or settled market; in the credit profiles, the credit line
+and the oracle totals; in transfer builds, the transfer section (the registry and the lanes); and on a VM-on market,
+from its first VM-on term on, the Worm VM v2 bank. The spot market's opening carries its own rows (both assets and
+their bridge counters) and its grid in place of collateral, positions and the settlement record. The execution
+module loads it as it is. Resting orders keep their priority. A session
 granted in an earlier term keeps trading. A request of an earlier term is refused by its carried nonce.
 
 The opening hash covers all of the opening, so anyone with the manifest can check it. The exact word layout
@@ -254,6 +284,12 @@ production profile refuses both.
 
 A chain's first term fixes the market's economic terms `[lo value, value per tick, k]` (default
 `TERMS = [0, 200000, 2000]`). Every later term carries them in its opening. See [markets.md](markets.md).
+
+The spot market has no terms: its terms stay zero. Its opening's economics are the grid `[lo, step, LOT]` and, for
+each account, its USDC and AMBA and both assets' received and sent totals (`core_b_live_sink/init.cuh`;
+`spot_state.py`). The opening refuses a grid no market can hold, or either asset's total above 2^62. A new spot
+chain's first grid comes from `--spot-centre` (a price in USDC per AMBA, the step about 0.1% of it, the price on tick
+512: `spot_state.py: initial_grid`). Every later term opens on the grid its previous term's end rolled (section 5.3).
 
 ## 5. Terms and rollover
 
@@ -295,7 +331,11 @@ A term ends only on:
 3. Finish reply repairs (`terminal`, with `--end-repair-grace` for other clients when clients are open).
 4. Each validator's card signs the term-end statement and exports its committed state (`state-{v}.bin`,
    `state-{v}.json`). Processes still running after `--end-timeout` (default 60 s) are stopped; on `SIGTERM`
-   each validator executes what it has committed and writes a stop export.
+   each validator executes what it has committed and writes a stop export. The statement signs the next opening's
+   hash. On the spot market that opening has the grid rolled from the term's fills, and the resting orders that the
+   rolled grid still holds (`core_b_spot.cuh: roll, opening_market`;
+   [markets.md](markets.md#the-grid-at-a-term-end)). In transfer builds, when the service runs an approved successor
+   registry (`--market-transfer`), the statement signs an opening on it (`core_b_transfer_activation.cuh`).
 5. `chain_state` and `recovery_verdict` (`service_state.py`) choose the next opening:
 
 | Verdict | Condition | Result |
@@ -366,18 +406,41 @@ with `--reanchor-chain`, which opens a new chain from that state.
   receipt root (`row_proofs.verify_row`). In production (`--no-legacy-signing`) it signs for no account: requests
   arrive already signed through `POST /v1/l1/submit`.
 - **Reader**: replays every applied request in chain order with an independent book (`oracle.py`, class
-  `Book`); its outcome must equal the chain's reply.
+  `Book`; `SpotBook` for the spot market, through `service_spot.py`); its outcome must equal the chain's reply.
 - **HTTP API** on `--http` (default the loopback address, port 4500) and an admin socket on `--admin-http` (default the same host,
   port + 1000).
 - **Oracle and credit gateways** (`oracle_gateway.py`, `credit_gateway.py`): start one service per validator,
   hand their outputs to the chain as ordinary requests, and keep each validator's ring file for its driver to
-  post into its card's import ring (`TC_TERM_ORACLE_RING`, `TC_TERM_CREDIT_RING`). See [oracle.md](oracle.md).
+  post into its card's import ring (`TC_TERM_ORACLE_RING`, `TC_TERM_CREDIT_RING`; the oracle mark's rows,
+  `mark_feed.py`, in `TC_TERM_MARK_RING`). See [oracle.md](oracle.md).
 - **House worm** (`house_worm.py`, class `OnChain`): configures worm slot 0 for each term and registers the rows
   the home validator sealed, for the reader's replay. See [worm.md](worm.md).
+- **Worm VM v2** (VM-on markets): `--set TC_TERM_WORM_VM_OPEN=funds;allocations;units;margin_bps[;params]` gives
+  every validator the spec of the fresh bank it opens at the market's first VM-on term; later terms carry the bank
+  in their opening. The gateway's view of the bank (`service_market.py: WormVm`) starts from the same opening and
+  follows the replies. See [worm.md](worm.md).
+- **Shared USDC** (`shared_usdc.py`): relays transfer debits to their credits and serves `/v1/l1/usdc/...`
+  ([bridge.md](bridge.md), section 8).
+
+A spot market gets no oracle, credit pool, mark feed or house worm: the service gives its validators no oracle,
+credit or mark ring and drops `TC_TERM_WORM_VM_OPEN` from its environment (`service.py: market_environment`).
+
+The flags that shape the set of markets:
+
+| Flag | Meaning |
+|---|---|
+| `--market SYMBOL=ID:BUNDLE:DEVICES:PORT` | One market, repeated for each; its bundle, its validators' cards and its client port. A symbol `PRODUCT-YYQn` is one quarter's contract (`market_name`); `:spot` after the port makes it a spot market on its own bundle. Every symbol and id once |
+| `--spot-centre [SYMBOL=]USDC_PER_AMBA` | A new spot chain's first grid centre; required for one, read by its first term only |
+| `--market-transfer GROUP` | The validator-approved transfer registry. Markets join it at a term end; a registry that upgrades the running one is taken at each market's next term end |
+| `--transfer-bundle DIR` | The futures bundle built with `TC_MARKET_TRANSFER=1`, which runs every term with the transfer section |
+| `--spot-transfer-bundle DIR` | The same for the spot market. The spot build refuses `TC_MARKET_TRANSFER`, so production runs the spot market held instead |
+| `--transfer-hold SYMBOL` | With `--market-transfer`: the market stays on the base format, outside the registry (held) |
+| `--market-set ID:KEY=VALUE` | One market's host-side setting after `--set`; only `TC_TERM_LIVE_POLL_SLEEP_US` (0 to 500), the driver's polling sleep, for a market that cannot trade yet or trades little |
 
 With a named profile (`--profile production`), the service first runs `--check-profile`: it refuses to start
 if the bundle's marker, its `SHA256SUMS`, its build switches, the environment or the service flags differ from
-the profile. Section 2 of [building.md](building.md) describes the marker.
+the profile. A transfer bundle is checked against the profile's transfer half (`P-transfer.json`) and a spot
+market's bundle against its spot half (`P-spot.json`). Section 2 of [building.md](building.md) describes the marker.
 
 The start script runs the service in a loop: it restarts it 5 seconds after it exits. It starts the key holders
 first and leaves them running when it stops the service.

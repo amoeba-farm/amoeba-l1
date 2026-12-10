@@ -35,6 +35,13 @@ enum Kind : uint32_t { OBSERVE = 1, RELEASE = 2, FACT = 3
 #if TC_MARKET_TRANSFER
   , TRANSFER_FACT=4, OBSERVE_TRANSFER=5
 #endif
+#if TC_WORM_VM || TC_SPOT
+  // (A spot market's base side takes OBSERVE_AMBA too: core_b_bridge_sink.cuh observe_amba, its spot form.)
+  // Worm stake from bridged AMBA (docs/worm.md; core_b_bridge_sink.cuh observe_amba and
+  // release_amba): an AMBA Ledger (98 bytes) observed into a kind-23 WORM_FUND figure, and an applied FUNDS_OUT
+  // (a kind-21 CONTROL, op 7) released from the AMBA vault.
+  , OBSERVE_AMBA = 6, RELEASE_AMBA = 7
+#endif
 };
 // Which key signs a checked message: the term's hot key (a deposit observation, checked on the chain against
 // the genesis hot keys) or the validator's bridge key (a release, checked by Solana's attester set).
@@ -42,6 +49,11 @@ enum Kind : uint32_t { OBSERVE = 1, RELEASE = 2, FACT = 3
 enum Purpose : uint32_t { HOT_DEPOSIT = 1, BRIDGE_RELEASE = 2, BRIDGE_FACT = 3
 #if TC_MARKET_TRANSFER
   , BRIDGE_TRANSFER_FACT=4, HOT_TRANSFER_IN=5
+#endif
+#if TC_WORM_VM || TC_SPOT
+  // An AMBA observation ("amoeba/bridge/deposit-amba/v1", 80 bytes), signed with the term's hot key as a deposit's.
+  // An AMBA release is a BRIDGE_RELEASE (the same 176-byte message, the AMBA mint in it).
+  , HOT_DEPOSIT_AMBA = 6
 #endif
 };
 // Why a job was refused.
@@ -107,7 +119,14 @@ struct Registry {
   uint32_t count;
 };
 #endif
+#if TC_WORM_VM || TC_SPOT
+// (A spot market's too: its base side's releases are the AMBA vault's.)
+// With the worm VM, the AMBA mint after them (config[96..128]; all zero: no AMBA jobs, NOT_CONFIGURED). The shared-USDC
+// custody check stays on bytes 32..96.
+constexpr uint32_t CONFIG_BYTES = 128;
+#else
 constexpr uint32_t CONFIG_BYTES = 96;
+#endif
 
 __device__ inline uint32_t load_state(const Job& j) {
   return *reinterpret_cast<const volatile uint32_t*>(&j.state);

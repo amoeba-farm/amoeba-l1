@@ -13,6 +13,7 @@
     "TC_NATIVE_WAL_LIBRARY": "/CORE_B_BUNDLE/bin/libastra-tap1-ready-wal-64accbef.so",
     "TC_NATIVE_WAL_MASK": "14",
     "TC_STACK_BYTES": "12288",
+    "TC_STACK_BYTES_CLIENT": "fit",
     "TC_TERM_API_AHEAD_PROPOSALS": "1",
     "TC_TERM_API_BODY_LOOKAHEAD": "1",
     "TC_TERM_API_EARLY_FANOUT": "1",

@@ -74,6 +74,29 @@ pub enum Event {
     Configure,
     /// Anyone: a proven fault (the proof by its hash; not checked here).
     SlashValidator { validator: Id, evidence: [u8; 32] },
+    // ------------------------------- the credit pool's AMBA (`crate::credit`)
+    /// The signer's AMBA grows by `amount` that the credit pool sent here
+    /// (`credit::Event::OracleIn`, applied at the pool log position the
+    /// submission's stamp names: `user::pool_submission`). Only a user
+    /// account's, and only backed by that applied pool line
+    /// (`user::CallNotes::backs`); never a user's own call.
+    FromPool { amount: u64 },
+    /// `amount` of the signer's AMBA (not staked) goes back to the credit
+    /// pool: a [`PoolPayout`] the gateway appends to the pool log once every
+    /// validator's service shows it (`credit::Event::OracleOut`). Only a user
+    /// account's, never locked AMBA, and never more in all than the pool sent
+    /// this list.
+    ToPool { amount: u64 },
+}
+
+/// AMBA this list paid back to the credit pool ([`Event::ToPool`]): the
+/// account (its number on the market chain), the amount, and `n` the
+/// payouts' running total after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct PoolPayout {
+    pub account: u32,
+    pub amount: u64,
+    pub n: u64,
 }
 
 /// What "locked" means (`tensor/release/docs/oracle.md`, section 2; a
@@ -145,6 +168,11 @@ pub struct StakeList {
     /// The list's position of the node being run (set by
     /// [`crate::lists::Lists`], or [`StakeList::at_position`]).
     pub(crate) position: u64,
+    /// AMBA the credit pool sent this list ([`Event::FromPool`]), ever.
+    pool_in: u64,
+    /// AMBA this list paid back to the pool ([`Event::ToPool`]), ever.
+    pool_out: u64,
+    pool_payouts: Vec<PoolPayout>,
 }
 
 impl StakeList {
@@ -172,6 +200,14 @@ impl StakeList {
         )
             .serialize(&mut out)
             .expect("serialize into a Vec");
+        // The credit pool's AMBA, only once some came: a list without it keeps
+        // its fingerprint.
+        if self.pool_in > 0 {
+            out.extend_from_slice(b"pool");
+            (self.pool_in, self.pool_out, &self.pool_payouts)
+                .serialize(&mut out)
+                .expect("serialize into a Vec");
+        }
         out
     }
 
@@ -340,6 +376,40 @@ impl StakeList {
                 validator,
                 ref evidence,
             } => self.slash_validator(&validator, evidence),
+            Event::FromPool { amount } => {
+                nonzero(amount)?;
+                if crate::user::user_account(signer).is_none() {
+                    return Err(Error("the credit pool sends AMBA to a chain account only"));
+                }
+                self.pool_in = add(self.pool_in, amount)?;
+                give(&mut self.amba, signer, amount)
+            }
+            Event::ToPool { amount } => {
+                nonzero(amount)?;
+                let Some(account) = crate::user::user_account(signer) else {
+                    return Err(Error("only a chain account's AMBA goes to the credit pool"));
+                };
+                if self.locked(signer).is_some() {
+                    return Err(Error("locked AMBA cannot be withdrawn"));
+                }
+                let out = add(self.pool_out, amount)?;
+                if out > self.pool_in {
+                    return Err(Error("more than the credit pool sent this list"));
+                }
+                take(
+                    &mut self.amba,
+                    signer,
+                    amount,
+                    "not that much AMBA (unstake first)",
+                )?;
+                self.pool_out = out;
+                self.pool_payouts.push(PoolPayout {
+                    account,
+                    amount,
+                    n: out,
+                });
+                Ok(())
+            }
         }
     }
 
@@ -417,7 +487,29 @@ impl StakeList {
         self.collected.get(account).copied().unwrap_or(0)
     }
 
-    /// All the AMBA in the list. No event changes it.
+    /// AMBA the credit pool sent this list and this list paid back, ever.
+    pub fn pool_moved(&self) -> (u64, u64) {
+        (self.pool_in, self.pool_out)
+    }
+
+    /// The payouts to the credit pool, in order.
+    pub fn pool_payouts(&self) -> &[PoolPayout] {
+        &self.pool_payouts
+    }
+
+    /// `account`'s pointings now: (source, what is pointed there now), those
+    /// above 0.
+    pub fn pointings_of(&self, account: &Id) -> Vec<(Source, u64)> {
+        self.pointings
+            .range((*account, Source::default())..)
+            .take_while(|((who, _), _)| who == account)
+            .map(|((_, s), p)| (*s, p.now()))
+            .filter(|(_, now)| *now > 0)
+            .collect()
+    }
+
+    /// All the AMBA in the list. Only the credit pool's moves change it: it is
+    /// the genesis's plus [`StakeList::pool_moved`]'s in less out.
     pub fn total(&self) -> Res<u64> {
         let mut total = add(self.held, self.award_pool)?;
         for amount in self.amba.values().chain(self.free.values()) {

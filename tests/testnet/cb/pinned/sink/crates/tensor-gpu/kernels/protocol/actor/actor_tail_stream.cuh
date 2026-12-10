@@ -33,6 +33,10 @@ TC_FN bool import_row(const auth::Request& request, settle::RingRow& row) {
 #endif
   TxVector tx; uint32_t market = 0;
   if (!settle::parse_import(request.bytes, request.length, tx, market)) return false;
+#if TC_CREDIT && TC_ORACLE_CASH
+  // The house's revenue has no ring row (settle/chain.cuh OP_HOUSE_REVENUE): never held for one.
+  if (tx.op == settle::OP_HOUSE_REVENUE) return false;
+#endif
   row = {}; row.market = market; row.op = tx.op; row.n = tx.target;
   row.value = settle::row_value(tx); row.source = settle::row_source(tx);
   settle::set_row_account(row, tx.account);

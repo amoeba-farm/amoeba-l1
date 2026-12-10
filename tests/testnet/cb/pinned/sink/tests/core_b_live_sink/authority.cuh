@@ -173,6 +173,11 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
 #if TC_COLLATERAL
   co_rebuild(&m);
 #endif
+#if TC_SPOT
+  // Every carried order's reservation inside its owner's row (both frees >= 0), the totals the rows' sums
+  // (spot_state.check_opening's rule, on the card).
+  if (!co_invariants(&m)) return 6;
+#endif
   m.executed = executed;
   const uint32_t kept = executed < H ? uint32_t(executed) : H;
   for (uint32_t i = 0; i < kept; ++i) { s.receipts[i] = {}; s.receipts[i].root = 2; }
@@ -208,12 +213,27 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
       Sha256 h; sha_init(&h); sha_update(&h, key, crypto::falcon::PUBLIC_BYTES); sha_final(&h, hash);
       if (!auth::equal(hash, v.key, 32)) return 13;
       if (!auth::falcon_key_write(uint32_t(i), uint32_t(way), v.key, key)) return 14;   // its slot is outside the table
+      ++s.pools.falcon;   // the term's Falcon keys (auth.cuh PoolCounts): the carried ones count toward its cap
       at += FALCON_KEY_WORDS;
     }
   }
   s.session_count = uint32_t(count);
   const uint64_t* tail = sessions + session_words;
   uint64_t rem = words - carried;
+#if TC_WORM_VM
+  // Worm VM v2's bank (Slice 3, recovery): a market whose bank was opened carries it, right after the sessions, as its
+  // v2 section (worm_vm/coreb/carry.cuh: magic "WVMBANK1", its length in bytes at word 2), installed below once the
+  // rest of the opening is in place. None: the bank stays as auth::init left it (no opening yet).
+  const uint64_t* vm_section = nullptr;
+  uint64_t vm_bytes = 0;
+  if (rem >= 3 && tail[0] == tc_worm::coreb::SECTION_MAGIC) {
+    vm_bytes = tail[2];
+    if (vm_bytes % 8 || vm_bytes / 8 > rem) return 17;
+    vm_section = tail;
+    tail += vm_bytes / 8;
+    rem -= vm_bytes / 8;
+  }
+#endif
   if (rem && tail[0] != BRIDGE_RECIPIENTS_MARK) {
     if (rem < SETTLE_WORDS) return 4;
     // A Closed or Final market opens Closed or Final with its record (auth::init left it Open): a second close or
@@ -221,7 +241,7 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
     // state holds: Closed (close_pass) sets n alone; Final (settle_scalar) sets every field, k the terms', and every
     // position is paid out (net 0); either has an empty book. The closed and final roots bind the event root of the
     // node built on this state (auth.cuh settle_phase_root): no event yet, so the node starts at the opening position.
-#if TC_SETTLEMENT && TC_FORMAT_B
+#if TC_SETTLEMENT && TC_FORMAT_B && !TC_SPOT
     const uint64_t* w = tail;
     const uint64_t phase = w[0], source = w[1];
     bool held = live == 0 && source <= settle::SOURCE_COUNCIL &&
@@ -263,6 +283,27 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
 #endif
 #if TC_ORACLE_CASH
   if (!oracle_held(s)) return 16;  // the oracle words (tc_live_sink_init) pay out more than ever came in
+#endif
+#if TC_WORM_VM
+  if (vm_section) {
+    // Every check of carry.cuh install_section (the declared manifest head over the manifest, each field one a bank
+    // holds, each blob verified by hash and code statically, appended to this module's arena once, every entry's code
+    // and weights mapped, the installed bank's carried manifest equal to the declared one), then the bank takes the
+    // chain this term signs (chain_name below: the carried chain id, or this genesis for a chain's first term). Refused:
+    // 100 + carry.cuh's reason, and nothing opens. The opening digest (term_end::opening_digest) then binds its head.
+    bool named = false;
+    for (uint32_t i = 0; i < 32; ++i) named = named || chain[i];
+    tc_worm::coreb::CarryWords vm{};
+    uint8_t head[32];
+    tc_worm::coreb::Blobs blobs = auth::worm_vm_blobs();
+    const uint32_t why = tc_worm::coreb::install_section(s.worm_vm, blobs, reinterpret_cast<const uint8_t*>(vm_section),
+                                                         vm_bytes, m.market, executed, named ? chain : g.id, vm, head,
+                                                         auth::worm_vm_carry_scratch);
+    if (why) return 100 + why;
+    auth::worm_vm_blobs_keep(blobs);
+    s.worm_vm_units = vm.units; s.worm_vm_mark_n = vm.mark_n; s.worm_vm_margin_bps = vm.margin_bps;
+    s.worm_vm_open = 1;
+  }
 #endif
   uint8_t root[32];
   if (!auth::consistent(s) || !auth::commitment(s, g, root)) return 9;

@@ -18,6 +18,8 @@ pub struct Entry {
     market: u32,
     upload: Upload,
     state: Vec<u8>,
+    /// Consecutive faulted invocations (`MarketInput::fault_limit`).
+    faults: u32,
 }
 impl Entry {
     pub fn header(&self) -> &WormHeader {
@@ -25,6 +27,9 @@ impl Entry {
     }
     pub fn state(&self) -> &[u8] {
         &self.state
+    }
+    pub fn faults(&self) -> u32 {
+        self.faults
     }
 }
 #[derive(Clone, Debug, Default)]
@@ -34,6 +39,12 @@ pub struct Registry {
 impl Registry {
     pub fn get(&self, id: u64) -> Option<&Entry> {
         self.entries.get(&id)
+    }
+    /// Carry an entry's consecutive-fault count from the enclosing registry.
+    pub fn set_faults(&mut self, id: u64, faults: u32) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.faults = faults;
+        }
     }
     /// Ownership, recorded stake and opening equity come from the authenticated ledger.
     pub fn register(
@@ -69,6 +80,7 @@ impl Registry {
             market,
             upload,
             state,
+            faults: 0,
         });
         Ok(())
     }
@@ -143,6 +155,10 @@ pub struct MarketInput {
     pub trades: [TradeEntry; 8],
     pub ledger: BTreeMap<Account, WormAccountView>,
     pub max_tick_compute_units: u64,
+    /// An enclosing market's penalty (not spec §7): this many consecutive faulted
+    /// invocations set the worm inactive and cancel its orders before clearing, like a
+    /// tripped breaker; 0 for none.
+    pub fault_limit: u32,
 }
 impl Default for MarketInput {
     fn default() -> Self {
@@ -157,6 +173,7 @@ impl Default for MarketInput {
             trades: Default::default(),
             ledger: BTreeMap::new(),
             max_tick_compute_units: 0,
+            fault_limit: 0,
         }
     }
 }
@@ -295,9 +312,36 @@ pub struct TickResult {
     pub positions: BTreeMap<Account, i64>,
     pub trades: [TradeEntry; 8],
     pub subroot: Hash,
+    /// Surviving fresh orders (accepted PLACE/MODIFY remainders and inserted deferred
+    /// post-only orders) in ascending tie priority: the order in which they take FIFO
+    /// ordinals after every opening order.
+    pub fresh: Vec<(Account, u64)>,
+}
+
+/// Predicates an enclosing market adds to intent staging (spec §7 "Intent validation"),
+/// run on each PLACE or MODIFY after the VM layer's own checks and before the order can
+/// contribute a clearing candidate. `book` is the staged book; `replaced` is the MODIFY
+/// target, provisionally removed.
+pub trait Embedding {
+    fn admit(&self, book: &[Order], replaced: Option<usize>, candidate: &Order) -> bool;
+}
+/// No predicates beyond the specification's.
+pub struct Plain;
+impl Embedding for Plain {
+    fn admit(&self, _: &[Order], _: Option<usize>, _: &Order) -> bool {
+        true
+    }
 }
 
 pub fn transition(registry: &mut Registry, input: &MarketInput) -> Result<TickResult, Error> {
+    transition_with(registry, input, &Plain)
+}
+
+pub fn transition_with(
+    registry: &mut Registry,
+    input: &MarketInput,
+    embedding: &dyn Embedding,
+) -> Result<TickResult, Error> {
     if !(1..=10_000).contains(&input.initial_margin_bps) {
         return Err("invalid initial margin bps");
     }
@@ -361,6 +405,15 @@ pub fn transition(registry: &mut Registry, input: &MarketInput) -> Result<TickRe
             &e.state,
         );
         e.state.clone_from(&result.state);
+        e.faults = if result.status == Status::Ok {
+            0
+        } else {
+            e.faults.saturating_add(1)
+        };
+        if input.fault_limit > 0 && e.faults >= input.fault_limit {
+            e.upload.header.active = 0;
+            tripped.insert(Account::Worm(id));
+        }
         executions.insert(id, result);
     }
     let mut book: Vec<_> = input
@@ -381,6 +434,7 @@ pub fn transition(registry: &mut Registry, input: &MarketInput) -> Result<TickRe
                 input.initial_margin_bps,
                 idx as u32,
                 intent,
+                embedding,
             );
             intent_outcomes.push(IntentOutcome {
                 worm_id: id,
@@ -419,6 +473,7 @@ pub fn transition(registry: &mut Registry, input: &MarketInput) -> Result<TickRe
         positions: batch.positions,
         trades,
         subroot: registry.subroot(input.market_id),
+        fresh: batch.fresh,
     })
 }
 

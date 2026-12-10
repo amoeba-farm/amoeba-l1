@@ -28,6 +28,7 @@
 //!   read across is a total that only grows, so an old position can make an
 //!   event do less and can never count anything twice.
 
+pub mod board;
 pub mod collateral;
 pub mod credit;
 pub mod feed;

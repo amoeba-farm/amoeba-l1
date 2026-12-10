@@ -23,6 +23,15 @@ from cb_live_term_openings import (  # noqa: F401
     economics_bytes, add_summary)
 
 
+def market_word_count(layout, live):
+    """The term end's market words (book_readback's) of a sink with this checkpoint layout and `live` resting orders:
+    a futures market's 4 x (1 + accounts + live), a spot market's spot_state.market_words."""
+    if 'spot_layout' in layout:
+        import spot_state
+        return spot_state.market_words(layout['accounts_cap'], live)
+    return 4 * (1 + layout['accounts_cap'] + live)
+
+
 class Checkpointer:
     """Background checkpoints (docs/runtime.md): every `interval` seconds,
     this validator's committed state is written to disk off the ordering, voting and receipt path, so that a whole-box
@@ -44,14 +53,15 @@ class Checkpointer:
       term's end checks here that the host's layout of the committed state equals the card's own export (self_check).
     The next take is asked only after this one is written: a slow disk makes checkpoints rarer, never the chain slower.
     """
-    WORDS = 88            # >= checkpoint_export.LAYOUT_WORDS (85) and the board: 4 (5 with transfers) + a row
+    WORDS = 96            # >= checkpoint_export.READ_WORDS (93: a spot sink's block after LAYOUT_WORDS, 85) and the
+                          # board: 4 (5 with transfers) + a row
     CERT_WAIT_S = 5.0     # a range is certified milliseconds after it executes; past that, written uncertified
     CERT_DOMAIN = b'amoeba/tensor/result-cert/v1'.ljust(32, b'\0')   # core_b_result_certificate.cuh `message`
 
     FALCON_CHUNK = 4096   # Falcon key table entries read in one copy (about 3.9 MB of pinned host memory)
 
     def __init__(self, live, interval):
-        from checkpoint_export import LAYOUT_WORDS, layout_of, opened_keys_bytes
+        from checkpoint_export import READ_WORDS, layout_of, opened_keys_bytes
         self.live, self.interval = live, interval
         gpu, sink = live.source, live.sink
         self.gpu, self.sink = gpu, sink
@@ -84,19 +94,25 @@ class Checkpointer:
         # cuMemAlloc may return a previous module's layout. Older kernels
         # write only their prefix, so clear all optional extension markers.
         gpu.clear(out, 0, 8 * self.WORDS)
-        if LAYOUT_WORDS > self.WORDS:
+        if READ_WORDS > self.WORDS:
             raise RuntimeError('the checkpoint layout outgrew the driver buffer')
         sink.run('tc_live_sink_checkpoint_layout', out)
         # Version 3's words, or version 4's (a TC_CREDIT sink's credit fields), then the Falcon sessions' (words 51..,
         # checkpoint_export.FALCON_LAYOUT: a sink since 6 December), the root pairs' (words 60..,
         # checkpoint_export.ROOT_PAIR_LAYOUT) and a TC_ORACLE_CASH sink's oracle totals (words 72..74,
-        # checkpoint_export.ORACLE_LAYOUT). An older sink leaves the later words zero: no marker, not read.
-        words = (U64 * LAYOUT_WORDS)()
+        # checkpoint_export.ORACLE_LAYOUT) and a TC_SPOT sink's market fields (words 85..92, checkpoint_export.SPOT_LAYOUT).
+        # An older sink leaves the later words zero: no marker, not read.
+        words = (U64 * READ_WORDS)()
         gpu.read(words, out, ctypes.sizeof(words))
         self.layout = layout_of(list(words))
+        # A TC_WORM_VM sink's bank (Slice 3): where the snapshot holds it and the sink's blob arena (worm_vm_host.py).
+        from worm_vm_host import checkpoint_layout as worm_vm_layout
+        self.layout.update(worm_vm_layout(self))
         self.transfer = 'marketTransfer' in live.manifest
         if self.transfer != ('transfer_layout' in self.layout):
             raise RuntimeError('the checkpoint layout disagrees with the transfer profile')
+        if bool(live.manifest.get('spot')) != ('spot_layout' in self.layout):
+            raise RuntimeError('the checkpoint layout disagrees with the market\'s kind (spot or futures)')
         if self.transfer and 5 + self.row_bytes // 8 > self.WORDS:
             raise RuntimeError('checkpoint descriptor exceeds its board')
         if (self.layout['state_bytes'] > self.state_bytes if self.transfer else
@@ -298,11 +314,13 @@ class Checkpointer:
         state = (ctypes.c_char * size).from_address(self.state_host.value)
         falcon = self.falcon_keys(memoryview(state))   # the Falcon sessions' key entries (b'' for none)
         changed = self.changed_keys(memoryview(state))  # the changed slots' changed-key entries (b'' for none)
+        from worm_vm_host import fetch_blobs
+        worm_vm = fetch_blobs(self, memoryview(state))  # an opened v2 bank's code and weights (b'' for none)
         certificate = self.certificate(rows - 1, last) if last['ordered'] == position else b''
         live = self.live
         write_raw_checkpoint(live.bodies.store.parent, live.bodies.role, memoryview(state), memoryview(keys), layout,
                              live.manifest['genesis'], live.manifest.get('market'), self.accounts, last, rows,
-                             certificate, taken_at=time.time(), falcon=falcon, changed=changed)
+                             certificate, taken_at=time.time(), falcon=falcon, changed=changed, worm_vm=worm_vm)
         written = time.monotonic_ns()
         self.stats['written'] += 1
         self.stats['certified' if certificate else 'uncertified'] += 1
@@ -433,12 +451,13 @@ class Checkpointer:
             self.fetch(self.state_host.value+offset, U64(descriptor[1]), length)
             layout = dict(layout, state_bytes=offset+length, transfer_length=length)
         keys = self.opened_keys()  # also joins the preceding state copies on this stream
-        card = ctypes.string_at(ctypes.addressof(values), 8 * (4 * (1 + self.layout['accounts_cap'] + values[2]))) + \
-            bytes(carried)
+        from worm_vm_host import export_section, fetch_blobs
+        card = ctypes.string_at(ctypes.addressof(values), 8 * market_word_count(self.layout, values[2])) + \
+            bytes(carried) + export_section(self.live, self.gpu)
         try:
             state = ctypes.string_at(self.state_host.value, layout['state_bytes'])
             host = export_words(state, keys, layout,
-                                self.falcon_keys(state), self.changed_keys(state))
+                                self.falcon_keys(state), self.changed_keys(state), fetch_blobs(self, state))
         except ValueError as error:
             return dict(equal=False, error=str(error))
         first = next((i // 8 for i in range(0, min(len(card), len(host)), 8) if card[i:i + 8] != host[i:i + 8]), None)

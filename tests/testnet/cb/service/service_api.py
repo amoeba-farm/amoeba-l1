@@ -11,13 +11,17 @@ import struct
 import threading
 import time
 
-from service_wire import APPLIED, KEY, OP_WITHDRAW, OPEN, parse_request, weight_quorum
+from service_wire import (APPLIED, KEY, MALFORMED, OP_WITHDRAW, OPEN, parse_request, weight_quorum, WORM_CONTROL,
+                          WORM_REFUSED, WORM_REGISTER, WORM_UPLOAD_PART, WORM_VM_REFUSALS)
 import fixture as F
 import genesis as G
 import bridge as B
 import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the validators
 import shared_usdc as USDC
 import oracle_gateway as OG  # this folder: the oracle services beside the validators, settlement
+import service_spot as SPOT  # this folder: the AMBA/USDC spot market's replay and shapes
+from service_guard import guard_of, Refused as GuardRefused  # this folder: gateway admission limits
+import spot_state as SP  # pinned/bundle/driver: the spot market's grid and prices
 
 
 # ---- HTTP: tensor-view's shapes (crates/tensor-view/src/api.rs), filled from the readers -------------------------
@@ -40,6 +44,24 @@ def owner_of(account):
 
 def product_id(symbol):
     return symbol.encode().ljust(32, b'\0').hex()
+
+
+def product_of(c):
+    """The product a market chain trades (RAMX for both RAMX and RAMX-27Q1: service.market_name)."""
+    return getattr(c, 'product', None) or c.symbol
+
+
+def label_of(c):
+    """A market's label: its contract's quarter as Solana listed it ("RAMX Q4 26", "RAMX Q1 27"); without an oracle
+    (no expiry) "<SYMBOL> L1" as before."""
+    if getattr(c, 'oracle', None) is None:
+        return f"{c.symbol} L1"
+    return OG.quarter_label(product_of(c), c.oracle.d['expiry'])
+
+
+def quarter_of(c):
+    """The quarter a market's contract settles in ('2027-Q1'), or None without an oracle."""
+    return OG.contract_quarter(c.oracle.d['expiry']) if getattr(c, 'oracle', None) is not None else None
 
 
 class Api:
@@ -99,6 +121,8 @@ class Api:
         return f"{f['genesis'][:8]}-m{c.market_id}-p{f['taker_position']}-f{f['n']}"
 
     def trade_json(self, c, f):
+        if getattr(c, 'spot', False):
+            return SPOT.trade_json(c, f, self.signature(c, f))
         sc = c.scale
         return {"signature": self.signature(c, f), "eventIndex": f['n'], "slot": f['taker_position'],
                 "ts": f['ms'] // 1000, "tsMs": f['ms'], "side": "buy" if f['side'] == 0 else "sell",
@@ -133,16 +157,23 @@ class Api:
         return c.term.market.resting() if c.term else []
 
     def book(self, c):
+        if getattr(c, 'spot', False):
+            return SPOT.book_view(c)
         rest = self.resting(c)
         return {"market": c.key, "slot": c.term.market.position if c.term else 0, "final": True,
                 "orders": [self.order_json(c, r) for r in rest], "ladders": [],
                 "sources": [self.source_json(c.scale, r, True) for r in rest]}
 
     def book_event(self, c):
+        if getattr(c, 'spot', False):
+            return SPOT.book_view(c)
         return {"market": c.key, "slot": c.term.market.position if c.term else 0,
                 "sources": [self.source_json(c.scale, r, False) for r in self.resting(c)]}
 
     def depth(self, c, lo, hi):
+        if getattr(c, 'spot', False):
+            view = SPOT.book_view(c)
+            return {"lo": lo, "hi": hi, "spot": True, "asks": view['asks'], "bids": view['bids']}
         sc = c.scale
         asks, bids = {}, {}
         if lo == 0 and hi == GRID:
@@ -160,6 +191,8 @@ class Api:
                 "asks": levels(sorted(asks.items())), "bids": levels(sorted(bids.items(), reverse=True))}
 
     def market_view(self, c):
+        if getattr(c, 'spot', False):
+            return SPOT.market_view(self, c)
         sc = c.scale
         fills = self.fills(c)
         now = int(time.time() * 1000)
@@ -175,9 +208,13 @@ class Api:
         start_s = term.started_ms // 1000 if term else 0
         o = OG.market_fields(c)                  # the definition, the chain's settlement record, the oracle
         expiry, phase = expiry_of(c), o['phase']
+        # A quarter's market listed ahead of its quarter: its board is open, its orders wait (409 tradingOpensAt).
+        opens = OG.trading_opens(c.oracle.d) if getattr(c, 'oracle', None) else None
         return {
-            "market": c.key, "symbol": c.symbol, "productId": product_id(c.symbol), "expiryTs": expiry,
-            "label": f"{c.symbol} L1", "status": phase, "tradable": bool(term and term.open) and phase == 'open',
+            "market": c.key, "symbol": c.symbol, "product": product_of(c), "productId": product_id(product_of(c)),
+            "quarter": quarter_of(c), "expiryTs": expiry,
+            "label": label_of(c), "status": phase,
+            "tradable": bool(term and term.open) and phase == 'open' and opens is None, "tradingOpensAt": opens,
             "closed": phase != 'open',
             "retired": False, "period": f"l1-{c.symbol.lower()}-{expiry}",
             "periodState": {"status": o['periodStatus'] or "live", "plannedListingTs": o['listingTs'] or start_s,
@@ -213,7 +250,25 @@ class Api:
                    "committedPosition": term.market.position if term else 0, "tentativePosition": None,
                    "liveOrders": term.market.book.orders if term else 0, "verified": term is not None and term.error is None,
                    "settlement": o['settlement']},
+            # Worm VM v2 (a VM-on market; null on any other): the bank as this gateway's replies show it.
+            "wormVm": self.worm_vm(c),
         }
+
+    @staticmethod
+    def worm_vm(c):
+        """A VM-on market's Worm VM v2 bank as this gateway's reply stream shows it (service_market.WormVm.view: worms
+        with owner, sub-account, stake and status; owners' worm-stake funds; allocations; the v2 rows committed and
+        refused here), with this term's v2 counters; None for a market with no v2 opening and no v2 row. Read-only.
+        Hub lock held (the HTTP handler's)."""
+        term = c.term
+        if term is None:
+            return {"vm": True, "term": None} if getattr(c, 'worm_vm_spec', None) else None
+        vm = c.worm_vm_model(term)
+        if vm is None:
+            return None
+        return dict(vm.view(term.market.position), term=term.number,
+                    unproven=term.vm_unproven, mismatchedAfterTicks=term.vm_mismatches,
+                    firstMismatchAfterTicks=term.vm_first_mismatch, leaderRowsPassed=term.vm_passed)
 
     def account(self, who):
         markets = []
@@ -225,6 +280,9 @@ class Api:
                 account = None
         for c in self.hub.chains:
             if account is None or not 0 <= account < G.ACCOUNTS or not c.term:
+                continue
+            if getattr(c, 'spot', False):
+                markets.append(SPOT.account_view(c, account))     # both assets, held and free, and its orders
                 continue
             m = c.term.market
             sc = c.scale
@@ -248,8 +306,9 @@ class Api:
             # The credit owner's row holds its cash plus the line (docs/markets.md).
             line = m.book.credit_limit if account == m.book.credit_owner else 0
             markets.append({
-                "market": c.key, "symbol": c.symbol, "label": f"{c.symbol} L1", "expiryTs": expiry_of(c), "status": phase,
-                "tradable": bool(c.term.open) and phase == 'open', "retired": False,
+                "market": c.key, "symbol": c.symbol, "product": product_of(c), "label": label_of(c),
+                "expiryTs": expiry_of(c), "status": phase,
+                "tradable": bool(c.term.open) and phase == 'open' and not self.not_trading(c), "retired": False,
                 "markValue": sc.value(m.mark()) if m.mark() is not None else None,
                 # free: USDC atoms no order holds (the cash units: 1 a USDC atom). paidOut: what the settlement paid
                 # this account (net x per lot, in collateral units; negative: it paid).
@@ -272,6 +331,15 @@ class Api:
             out['amba'] = self.account_stake(owner_of(account))
         return out
 
+    def gateway_limits(self, c):
+        """The market's gatewayLimits view (service_guard.py), or None: a fault there never fails the status."""
+        try:
+            with self.hub.lock:
+                return guard_of(c).view(c)
+        except Exception as error:      # noqa: BLE001
+            c.log('gateway-limit-error', error=repr(error), where='status')
+            return None
+
     def market_status(self, c):
         term = c.term
         return {"id": c.market_id, "symbol": c.symbol, "market": c.key, "term": term.number if term else None,
@@ -285,6 +353,8 @@ class Api:
                               "rangesTracked": len(term.ranges) if term else 0,
                               "busyRefusals": term.busy if term else 0,  # TC/api-busy/v1 this term (resent)
                               "fills": len(term.market.fills) if term else 0},
+                # The chain's per-term budgets as the gateway admits into them (service_guard.py; market-wide only).
+                "gatewayLimits": self.gateway_limits(c),
                 # Validators sitting this term out (no hot-key grant: their key holder lost the key the previous term
                 # named); the term ends by itself once their holders are back (rejoin-rollover). watch.py alerts.
                 "sitOut": list(term.absent) if term else [],
@@ -304,6 +374,12 @@ class Api:
                                "firstMismatch": term.error if term else None,
                                # Open clients: other clients' positions the replay skipped (it never sees them).
                                "otherClientsPositions": term.foreign if term else 0,
+                               # Worm VM v2: the first applied TICK or SLOT (from there the replay's book lacks the
+                               # worms' orders), and outcome differences after it, counted apart from `mismatched`.
+                               "wormVm": ({"bookReplayedBefore": term.market.worm_vm.book_from,
+                                           "mismatched": term.vm_mismatches, "firstMismatch": term.vm_first_mismatch,
+                                           "unproven": term.vm_unproven}
+                                          if term and term.market.worm_vm is not None else None),
                                # The last term end: source chain (four identical validator exports), recovered
                                # (a quorum by weight of identical exports after a term that did not end cleanly),
                                # opening (nothing executed) or none (halted: they differed, or no quorum).
@@ -345,11 +421,23 @@ class Api:
 
     def oracle_encode(self, body):
         """POST /v1/l1/oracle/encode {market, account, call|stake}: a user's request (JSON, tensor_model::user_json)
-        as bytes on this chain, with the digest the user's call note carries."""
+        as bytes on this chain, with the digest the user's call note carries. AMBA from the credit pool into the
+        market's staking list, {market, account, poolIn: {amount}}: what the account's root signs for it
+        (credit_gateway.stake_message, action oracleIn), then sent to POST /v1/stake. Back out to the pool is a user's
+        call: {stake: {ToPool: {amount}}}."""
         try:
             c = self.user_oracle(body)
         except LookupError as e:
             return 404, {"error": str(e)}
+        if 'poolIn' in body:
+            if self.hub.credit is None:
+                return 404, {"error": "no credit pool behind this gateway (--credit)"}
+            if c.oracle.board_locked():
+                return 400, {"error": f"{c.symbol}'s board is the house's locked bootstrap: AMBA backs heads from the "
+                                      "next quarter's board"}
+            pool_in = body['poolIn'] if isinstance(body['poolIn'], dict) else {}
+            return self.hub.credit.oracle_in_message(dict(account=body.get('account'), market=c.symbol,
+                                                          amount=pool_in.get('amount', 0), chain=body.get('chain')))
         return c.oracle.encode(body)
 
     def oracle_submit(self, body):
@@ -373,7 +461,16 @@ class Api:
             return 404, {"error": str(e)}
         who = q.get('account')
         account = None if who in (None, '') else int(str(who).removeprefix('l1-account-'))
-        return 200, c.oracle.user_view(account)
+        out = c.oracle.user_view(account)
+        credit = self.hub.credit
+        if credit is not None and account is not None:
+            # The account's AMBA in the credit pool beside its staking-list AMBA (users.accounts): free there, and
+            # what it moved to staking lists (oracleIn) and got back (ToPool).
+            pid = credit.account_id(c, account)
+            mine = credit.account(pid) if pid else None
+            out = dict(out, pool={k: mine[k] for k in ('id', 'amba', 'toOracle', 'fromOracle', 'signedEvents')}
+                       if mine else None)
+        return 200, out
 
     @staticmethod
     def certificate_status(c):
@@ -434,14 +531,21 @@ class Api:
                        # chainId: the id every request of the market chain signs (its first term's genesis id;
                        # docs/runtime.md), the same in every term.
                        "markets": [{"id": c.key, "marketId": c.market_id, "symbol": c.symbol,
+                                    "product": product_of(c), "quarter": quarter_of(c), "label": label_of(c),
                                     "chainId": c.term.chain.hex() if c.term else None, "expiryTs": expiry_of(c),
-                                    "oracle": c.oracle is not None} for c in self.hub.chains],
+                                    "oracle": c.oracle is not None,
+                                    **({"kind": "spot", "base": "AMBA", "quote": "USDC",
+                                        "expiryTs": None, "label": f"{c.symbol}/USDC L1"}
+                                       if getattr(c, 'spot', False) else {})} for c in self.hub.chains],
                        # The browser signs its own requests and sends them through /v1/l1/submit.
                        "relay": self.relay_on,
                        "accounts": sorted({owner_of(a) for a in self.hub.accounts.values()})}}
 
     def candles(self, c, resolution, start, end):
-        """Candles of the fills' entries as index values (the Solana views' numbers), their lots."""
+        """Candles of the fills' entries as index values (the Solana views' numbers), their lots; a spot market's in
+        USDC per AMBA from each fill's own cost."""
+        if getattr(c, 'spot', False):
+            return self.spot_candles(c, resolution, start, end)
         sc = c.scale
         end = end or int(time.time())
         start = start or end - 500 * resolution
@@ -457,6 +561,21 @@ class Api:
                                                       "c": sc.number(cl), "v": v}
                                                      for t, (o, h, l, cl, v) in sorted(buckets.items())]}
 
+    def spot_candles(self, c, resolution, start, end):
+        end = end or int(time.time())
+        start = start or end - 500 * resolution
+        buckets = {}
+        for f in self.fills(c):
+            t = f['ms'] // 1000
+            if t < start or t > end:
+                continue
+            b = t // resolution * resolution
+            e = buckets.setdefault(b, [f['cost']] * 4 + [0])
+            e[1], e[2], e[3], e[4] = max(e[1], f['cost']), min(e[2], f['cost']), f['cost'], e[4] + f['qty']
+        return {"resolution": resolution, "spot": True,
+                "candles": [{"t": t, "o": SP.usdc_per_amba(o), "h": SP.usdc_per_amba(h), "l": SP.usdc_per_amba(l),
+                             "c": SP.usdc_per_amba(cl), "v": v} for t, (o, h, l, cl, v) in sorted(buckets.items())]}
+
     # -- actions --
     def chain_of(self, body):
         c = self.hub.chain(body.get('market')) if body.get('market') else self.hub.chains[0]
@@ -464,8 +583,20 @@ class Api:
             raise ValueError(f"unknown market; one of {[c.key for c in self.hub.chains]}")
         return c
 
+    def not_trading(self, c):
+        """Why `c` takes no order yet (a quarter's market listed ahead: its board is open, its trading opens with the
+        quarter), or None."""
+        d = c.oracle.d if getattr(c, 'oracle', None) else None
+        opens = OG.trading_opens(d) if d else None
+        if opens is None:
+            return None
+        return {"error": f"{c.symbol}: trading opens at the quarter's start; its oracle board (heads, sources, "
+                         "claims) is open now", "tradingOpensAt": opens}
+
     def place(self, body):
         c = self.chain_of(body)
+        if self.not_trading(c):
+            return 409, self.not_trading(c)
         account = self.resolve_account(body)
         side = {'buy': 0, 'long': 0, 'sell': 1, 'short': 1}.get(str(body.get('side')).lower())
         price, lots = int(body.get('price', -1)), int(body.get('lots', 0))
@@ -506,13 +637,18 @@ class Api:
             return 400, {"error": f"the request names market {r['market']}; {c.key} is market {c.market_id}"}
         if not 0 <= r['account'] < G.ACCOUNTS:
             return 400, {"error": "no such account slot"}
+        if r['kind'] == F.TRADE and request[F.HEADER_BYTES + 1] == F.OP_LIMIT and self.not_trading(c):
+            # A limit order before the quarter (cancels, and the call notes the board's users send as cancels, pass).
+            return 409, self.not_trading(c)
         with self.hub.lock:
             if not (c.term and c.term.open):
                 return 503, {"error": "the chain is between terms; try again in a moment"}
             source_chain = c.term.chain
         what = 'relay-' + {F.GRANT: 'grant', F.GRANT_KEYED: 'grant', F.REVOKE: 'revoke', F.TRADE: 'trade',
                            F.CASH: 'cash', OPEN: 'open', KEY: 'key', F.SLH_PART: 'slh-part',
-                           F.ROOT_CHANGE: 'root-change', F.OPEN_PAIR: 'open', BV.TRANSFER_KIND: 'transfer-in'}[r['kind']]
+                           F.ROOT_CHANGE: 'root-change', F.OPEN_PAIR: 'open', BV.TRANSFER_KIND: 'transfer-in',
+                           WORM_UPLOAD_PART: 'worm-part', WORM_REGISTER: 'worm-register',
+                           WORM_CONTROL: 'worm-control'}[r['kind']]
         if what == 'relay-transfer-in' or (r['kind'] == F.CASH and request[105] == 12):
             if not (getattr(self.hub, 'shared', None) and self.hub.shared.capability()):
                 return 503, dict(error='shared USDC unavailable', code='unavailable')
@@ -524,7 +660,11 @@ class Api:
         if r['kind'] == KEY:
             with self.hub.lock:
                 c.note_key(request)
-        pend = c._submit(r['account'], request, what)
+        try:
+            pend = c._submit(r['account'], request, what, client=True)
+        except GuardRefused as refused:
+            # One of the chain's per-term budgets is at its gateway limit (service_guard.py): not sent.
+            return refused.status, dict(refused.body, identity=hashlib.sha256(request).hexdigest())
         status, out = self.finish(c, pend, r['account'])
         return status, dict(out, identity=pend.identity.hex())
 
@@ -627,9 +767,11 @@ class Api:
             claimed |= {int(x) for x in hub.bridge.state['accounts']}
         if a is not None:      # slots where a key waits to open (its KEY parts sent, its opening deposit to come)
             claimed |= {e['slot'] for bucket in a.pending.values() for e in bucket}
-        rows = c.term.market.book.rows if c.term else None
+        # Keyless and bound to no key's funding (an OPEN's ACCOUNT_TAKEN, an opening deposit's binding). Not
+        # open_target's empty-slot rule: that is an opening transfer's (bridge_chain.cuh, TC_MARKET_TRANSFER builds:
+        # the shared path above), and an unbacked chain gives every slot, the keyless ones too, the test allocation.
         free = next((s for s in range(start, G.ACCOUNTS)
-                     if s not in claimed and not (a and not a.open_target(s, rows[s][1]))), None)
+                     if s not in claimed and not (a and (a.keyed(s) or a.funded_for(s)))), None)
         if free is None:
             return 404, {"error": "no free account slot"}
         return 200, {"market": c.key, "account": owner_of(free), "index": free, "opened": False}
@@ -708,9 +850,8 @@ class Api:
         """A withdrawal's destination and the wallet whose token account it is, if any: `destination` (a token
         account), else `wallet`'s derived token account. Both checked as Solana addresses (base58, 32 bytes) before
         anything is signed, sent or recorded (ValueError: 400; a name that is no address stopped every later release:
-        review of 1 December, finding 1). The wallet's token account is only computed here, never made: it is made
-        when the committed, checked withdrawal is released (finding 2: made here, before the signed request was checked,
-        anyone could drain the payer with rent)."""
+        review of 1 December, finding 1). The wallet's token account is only computed here, never made: the wallet
+        opens it and pays its rent (`unopened`; a payer that made it was drained: finding 2 of 1 December, 12-08)."""
         destination, wallet = str(body.get('destination') or ''), body.get('wallet')
         derived = None
         if wallet is not None:
@@ -725,9 +866,21 @@ class Api:
         B.address(destination)
         return destination, (wallet if derived is not None and destination == derived else None)
 
+    @staticmethod
+    def unopened(bridge, asset, destination):
+        """A 409 before anything is sent when the destination token account does not exist: the bridge never makes
+        one (B.token_account_missing), so the withdrawal would wait with the account debited. None to go on."""
+        try:
+            missing = B.token_account_missing(bridge.source, asset, destination)
+        except Exception:
+            return 503, {"error": "could not check the destination's token account on Solana; try again in a moment"}
+        if missing:
+            return 409, {"error": B.NO_TOKEN_ACCOUNT, "code": "no-token-account", "destination": destination}
+        return None
+
     def withdraw(self, body):
         """Bridge: cash out to Solana (asset USDC or AMBA, amount in base units) to `destination` (a token account)
-        or to `wallet`'s own token account (made, if it has none, when the withdrawal is released); with `market`, the
+        or to `wallet`'s own token account (which must exist: the bridge never pays to make one); with `market`, the
         amount first leaves that market's free collateral for cash."""
         bridge = self.hub.bridge
         if bridge is None:
@@ -739,6 +892,9 @@ class Api:
         if asset not in B.ASSETS:
             return 400, {"error": f"asset is one of {sorted(B.ASSETS)}"}
         destination, wallet = self.destination(bridge, body, asset)
+        refused = self.unopened(bridge, asset, destination)
+        if refused:
+            return refused
         try:
             request = None
             if not self.hub.legacy_signing and not body.get('market'):
@@ -778,12 +934,20 @@ class Api:
                     or header['account'] != account):
                 return 400, dict(error='withdrawal scope differs from signed header',code='wrong-market')
             body = dict(body,market=source.key)
-        if asset != B.MARKET_ASSET or not body.get('market'):
-            return 400, {"error": f"a withdrawal leaves a market ({B.MARKET_ASSET}): name the market"}
+        spot = bool(body.get('market')) and getattr(self.chain_of(body), 'spot', False)
+        if asset == 'AMBA' and not spot:
+            return self.withdraw_amba_validators(bridge, body, account)
+        if asset not in (B.MARKET_ASSET, 'AMBA') or not body.get('market'):
+            return 400, {"error": f"a withdrawal leaves a market ({B.MARKET_ASSET}, or AMBA from a spot market): name "
+                                  "the market"}
         c = self.chain_of(body)
         destination, wallet = self.destination(bridge, body, asset)
+        refused = self.unopened(bridge, asset, destination)
+        if refused:
+            return refused
         try:
-            pend, w = bridge.withdraw_market(account, c, amount, destination, self.signed(body), wallet=wallet)
+            pend, w = bridge.withdraw_market(account, c, amount, destination, self.signed(body), wallet=wallet,
+                                             asset=asset)
         except B.Refused as error:
             return 409, {"error": str(error)}
         if pend is None:
@@ -799,6 +963,40 @@ class Api:
             out = dict(out, chainOutcome=pend.reply.get('chain'))
         return 200, dict(out, withdrawal={k: v for k, v in w.items() if k != 'request'})
 
+    def withdraw_amba_validators(self, bridge, body, account):
+        """Validators mode, worm stake (docs/worm.md): the owner's own signed FUNDS_OUT
+        (`request`, hex: a kind-21 CONTROL, op 7, worm id 0: amount, after, destination; `pieces`, a paired root's 12
+        SLH_PART requests) out of a VM-on `market`'s bank, to the destination it names (`destination` or `wallet`, if
+        given, must name the same token account). Once the chain applied it (its committed row), the validators sign
+        its release from that row and it is sent to Solana for the AMBA mint (B.ValidatorBridge.withdraw_amba). 409:
+        the chain did not apply it (a v2 refusal is named: insufficient-funds, wrong-total, ...)."""
+        if not body.get('market') or 'request' not in body:
+            return 400, {"error": "market and request (the owner's signed FUNDS_OUT, hex)"}
+        c = self.chain_of(body)
+        request = bytes.fromhex(str(body['request']))
+        try:
+            f = BV.parse_funds_out(request)
+        except ValueError as error:
+            return 400, {"error": str(error)}
+        if body.get('amount') and int(body['amount']) != f['amount']:
+            return 400, {"error": "the FUNDS_OUT names another amount"}
+        if not body.get('destination') and body.get('wallet') is None:
+            body = dict(body, destination=B.b58encode(f['destination']))
+        destination, wallet = self.destination(bridge, body, 'AMBA')
+        refused = self.unopened(bridge, 'AMBA', destination)
+        if refused:
+            return refused
+        try:
+            pend, w = bridge.withdraw_amba(account, c, request, destination, wallet=wallet, pieces=self.pieces(body))
+        except B.Refused as error:
+            return 409, {"error": str(error)}
+        if pend is None:
+            return 503, {"error": "the chain is between terms; try again in a moment"}
+        status, out = self.finish(c, pend, account)
+        if w is None:
+            return (409 if status == 200 else status), dict(out, error="the chain did not apply that FUNDS_OUT")
+        return 200, dict(out, withdrawal={k: v for k, v in w.items() if k not in ('request', 'piece')})
+
     def release(self, body):
         """Validators mode: pay out a committed withdraw (any account's, signed by its root and relayed): its
         market, position, request (hex) and the destination it commits to. The request must be a withdraw of this
@@ -808,10 +1006,16 @@ class Api:
         if getattr(bridge, 'mode', None) != 'validators':
             return 404, {"error": "releases are the validators' in validators mode only"}
         c = self.chain_of(body)
+        request = bytes.fromhex(str(body['request']))
+        # The asset is the request's: a spot market's withdraw names it in its side (service_spot.py; the site's
+        # passkey withdraw of AMBA asks here by position), any other market's is USDC. `asset`, when given, must agree.
+        asset = 'AMBA' if (getattr(c, 'spot', False) and len(request) > F.HEADER_BYTES + 2 and
+                           request[F.HEADER_BYTES + 2] == 1) else B.MARKET_ASSET
+        if str(body.get('asset') or asset).upper() != asset:
+            return 400, {"error": f"the request withdraws {asset}", "code": "wrong-asset"}
         # `wallet`: the owner of `destination` when it is that wallet's token account, made when released (as a
         # withdraw's; self.destination checks both and names the wallet only for its own derived account).
-        destination, wallet = self.destination(bridge, body, B.MARKET_ASSET)
-        request = bytes.fromhex(str(body['request']))
+        destination, wallet = self.destination(bridge, body, asset)
         try:
             bridge.check_signed(c, request)
             w = bridge.release_request(c, int(body['position']), request, destination, wallet=wallet)
@@ -829,7 +1033,29 @@ class Api:
         asset, amount = str(body.get('asset', 'USDC')).upper(), int(body.get('amount', 0))
         if asset not in B.ASSETS or amount <= 0:
             return 400, {"error": "asset USDC or AMBA, amount > 0 (base units)"}
-        if getattr(bridge, 'mode', None) == 'validators':
+        if getattr(bridge, 'mode', None) == 'validators' and asset == 'AMBA':
+            # Worm stake from bridged AMBA (docs/worm.md): the account's ledger on the AMBA mint,
+            # its recipient the market chain's (v2), on a VM-on market only; no opening form (AMBA funds a keyed owner).
+            if not body.get('market'):
+                return 400, {"error": "an AMBA deposit names its market (a spot market's base side, or a VM-on "
+                                      "market's worm stake)"}
+            c = self.chain_of(body)
+            if not bridge.amba_on(c):
+                return 400, {"error": "AMBA deposits go to a spot market or a VM-on market (worm stake)",
+                             "code": "no-worm-vm"}
+            if opening and not getattr(c, 'spot', False):
+                return 400, {"error": "worm stake funds a keyed owner: an AMBA opening deposit opens a spot market's "
+                                      "slot only", "code": "no-opening"}
+            try:
+                # A spot market's AMBA opening deposit (a keyless slot, `root` its key waiting there): the key's
+                # recipient on that chain, as a USDC opening deposit's.
+                who = opening[1] if opening else bridge.recipient_of(account, c)
+            except B.Refused as error:
+                return 400, dict(error=str(error), code='unknown-recipient')
+            with self.hub.lock:
+                bridge.touch(account)            # its ledger read first by the validators' observers (hint)
+                bridge.save()
+        elif getattr(bridge, 'mode', None) == 'validators':
             if getattr(self.hub, 'shared', None) and 'market' not in body:
                 config = self.hub.shared.capability()
                 if not config:
@@ -957,6 +1183,12 @@ class Api:
         if reply.get('proof'):
             out['proof'] = reply['proof']     # the row checked against the certificate's receipt root
         if reply['admission'] != APPLIED:
+            control = (reply.get('chain') or {}).get('control') or 0
+            if reply['admission'] == WORM_REFUSED or (reply['admission'] == MALFORMED and control):
+                # A v2 refusal names its class and code (no position, no nonce used: the request may be sent again once
+                # fixed): class 2 a v2 rule (WORM_VM_REFUSALS), class 1 a malformed v2 body.
+                out['refusal'] = {"control": control, "class": control >> 8, "code": control & 0xff,
+                                  "name": WORM_VM_REFUSALS.get(control & 0xff) if control >> 8 == 2 else None}
             return 409, dict(out, status="refused")
         outcome = reply.get('outcome')
         if outcome is None and pend.request[:32] == BV.XFER_REQUEST:

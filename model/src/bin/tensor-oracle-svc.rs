@@ -12,17 +12,18 @@
 //! and leaves each close or settle import in its outbox once every validator's notes of the batch that produced
 //! it are committed.
 //!
-//! The clock: `--clock host` is the host's clock, a STAND-IN for the validator's own clock (owner, 15 November:
-//! "host for now"); `--clock test:WALL0_MS:LOG0_MS:SPEED` is a TEST clock that runs the log's timeline at SPEED
+//! The clock: `--clock host` is the host's clock, a STAND-IN for the validator's own clock (the host's
+//! for now); `--clock test:WALL0_MS:LOG0_MS:SPEED` is a TEST clock that runs the log's timeline at SPEED
 //! from WALL0 (the stand-in tests compress the 7 calendar days before expiry into seconds). Events: the fetcher
-//! stand-in is the test sequencer's log (`--log`; fake prices, owner 17 November: "fake price info is fine"):
+//! stand-in is the test sequencer's log (`--log`; fake prices are fine for a stand-in):
 //! the leader takes each event when its clock reaches the event's time.
 //!
 //!   tensor-oracle-svc run --me V --conf FILE --dir DIR --ring FILE --feed FILE --outbox DIR --peers DIR,...
 //!       --note-secret FILE [--leader] [--clock host|test:W:L:S] [--first-nonce N] [--status FILE] [--inbox FILE]
-//!       [--price-rows [--price-max-age S]]
+//!       [--board FILE] [--price-rows [--price-max-age S]] [--pool-log FILE]
 //!   tensor-oracle-svc make-log OUT --product TICKER --market M --t0 S --expiry S --terms LO,VPT,K
-//!       [--scenario oracle|fallback|live] [--seed N] [--level V] [--base V] [--test-users N,CASH,AMBA (TEST)]
+//!       [--scenario oracle|fallback|live] [--board FILE] [--seed N] [--level V] [--base V]
+//!       [--test-users N,CASH,AMBA (TEST)]
 //!       (--base: the board's base, the contract's value at its listing at 6 decimals; default 1,000,000; the service's
 //!       markets.json gives 100,000,000: index 100 = tick 500 on the terms 0,200000,2000)
 //!   tensor-oracle-svc encode < JSON        a user's request from its JSON (`tensor_model::user_json`): its bytes
@@ -36,9 +37,21 @@
 //! user's call in it is backed by that user's call note. The status shows each call's state and result, the
 //! product's heads and claims, and the users' cash and stake.
 //!
+//! AMBA FROM THE CREDIT POOL (`run --pool-log FILE`, the credit pool's log, `tensor_model::credit`): this service
+//! replays the pool log itself (`credit::PoolFeed`, the pool's own rules) and takes each `oracle_in` line for its
+//! market and chain that the pool applied (the account's root signed it; the pool debited that free AMBA at that log
+//! position): the leader submits it as the account's `FromPool` stamped with that position
+//! (`user::pool_submission`), and every service notes a batch only when each `FromPool` in it is such a line of
+//! its own replay (`CallNotes::backs`). Back out: the user's own `ToPool` call (a call note) pays the account's
+//! staking-list AMBA back to the pool; the status lists each payout (`users.amba.payouts`) and the gateway appends
+//! its `oracle_out` line once every service shows it.
+//!
 //! LIVE (`make-log --scenario live`, `run --inbox FILE`): the log holds the genesis and the sources' setup only, and
 //! the leader takes the index reporter's values from FILE at its clock (`tensor_model::intake`): each new value a
 //! bonded claim on the feed's source, through the oracle's rules unchanged, else a poke that moves the oracle's clock.
+//! `--board FILE` (both commands, live only): the board as a definition (`tensor_model::board`, tensor/model/boards/):
+//! its items, components, parameters and sources in the genesis, and one inbox line per source (`TICKER.KEY VALUE
+//! [TS]`) feeding that source's head.
 //! `--price-rows` (a TC_WORM_GUARD sink): the contract's live value as oracle price rows (op 5, `Pipe::price_row`) in
 //! the ring file and, from the leader, imported (the newest, while the source's newest print is at most
 //! `--price-max-age` seconds old): the house worm's mark.
@@ -48,7 +61,11 @@
 //! per validator in order. FEED: records of u64 position, u32 length, request (little-endian), appended.
 //! OUTBOX: `notes-SEQ-vV.bin` (four requests, each u32 length then bytes) and `import-OP-N.bin` (one), written
 //! once each (temporary file, renamed); the gateway submits them.
-use std::collections::{BTreeMap, BTreeSet};
+//!
+//! RING: the validator's ring file outlives a chain (a re-anchored chain's service appends to the same file), so a
+//! row is written once per chain, not once per file ([`RingFile`]; `ring-from` in DIR says where this chain's rows
+//! start).
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -183,6 +200,84 @@ fn unframed(bytes: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+/// The validator's ring file (`--ring`, 64-byte rows appended; its driver posts every row into the card's ring and
+/// counts them in `RING.posted`), as one chain's service writes it.
+///
+/// The file outlives a chain: a re-anchored chain's service appends to the same file. A row carries no chain id and
+/// n restarts on a new chain (the oracle position, the feed number), so a new chain's row can be byte-equal to a dead
+/// chain's. Compared with the whole file, such a row was never appended: the card's ring (the newest rows) did not
+/// hold it, the leader dropped its import (not in ring) and the market's oracle price stalled.
+///
+/// So a row is written once per chain: it is compared only with the rows from `from`, the file's length when this
+/// chain's service first opened it, kept in its own directory (`ring-from`, written once, before it appends anything).
+/// `rows` counts the whole file, every chain's rows, as the driver's `RING.posted` does.
+struct RingFile {
+    file: std::fs::File,
+    /// Whole rows in the file.
+    rows: usize,
+    /// The first of this chain's rows.
+    from: usize,
+    /// This chain's rows (the file's from `from` on).
+    mine: HashSet<[u8; 64]>,
+}
+
+impl RingFile {
+    /// `ring` the file, `from_path` this chain's `ring-from`. `earlier`: when there is no `ring-from` yet, whether this
+    /// chain's service ran here before (files in its outbox or store): a service that predates `ring-from` left its rows
+    /// among the older chains' with no boundary, so the whole file counts as its own (as before; a dead chain's rows
+    /// zeroed in place never equal a row). Otherwise the chain is new here and its rows start at the file's end.
+    fn open(ring: &Path, from_path: &Path, earlier: bool) -> Self {
+        let rows: Vec<[u8; 64]> = std::fs::read(ring)
+            .unwrap_or_default()
+            .chunks_exact(64)
+            .map(|c| c.try_into().unwrap())
+            .collect();
+        let kept = std::fs::read_to_string(from_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let from = match kept {
+            Some(n) => n.min(rows.len()),
+            None => {
+                let n = if earlier { 0 } else { rows.len() };
+                let tmp = from_path.with_extension("tmp");
+                std::fs::File::create(&tmp)
+                    .and_then(|mut f| {
+                        f.write_all(format!("{n}\n").as_bytes())?;
+                        f.sync_all()
+                    })
+                    .and_then(|_| std::fs::rename(&tmp, from_path))
+                    .expect("write ring-from");
+                n
+            }
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ring)
+            .expect("the ring file");
+        Self {
+            file,
+            mine: rows[from..].iter().copied().collect(),
+            rows: rows.len(),
+            from,
+        }
+    }
+
+    /// Appends `row` unless this chain wrote it already; true when appended (not yet synced).
+    fn post(&mut self, row: [u8; 64]) -> bool {
+        if !self.mine.insert(row) {
+            return false;
+        }
+        self.file.write_all(&row).expect("append to the ring file");
+        self.rows += 1;
+        true
+    }
+
+    fn sync(&self) {
+        self.file.sync_all().expect("sync the ring file");
+    }
+}
+
 fn read_number(path: &Path) -> u64 {
     std::fs::read_to_string(path)
         .ok()
@@ -243,6 +338,18 @@ fn make_log(args: &[String]) {
             .collect();
         assert_eq!(f.len(), 3, "--test-users N,CASH,AMBA");
         cfg.test_users = Some((f[0] as u32, f[1], f[2]));
+    }
+    if let Some(path) = opt.get("--board") {
+        // LIVE: the board as a definition (tensor/model/boards/*.json): its items, sources and parameters.
+        let board = tensor_model::board::BoardDef::read(Path::new(path))
+            .unwrap_or_else(|e| panic!("--board {path}: {e}"));
+        assert_eq!(board.product_id(), cfg.product, "--board is for --product");
+        assert_eq!(
+            cfg.scenario,
+            Scenario::Live,
+            "--board needs --scenario live"
+        );
+        cfg.board = Some(board);
     }
     let log = feed::test_log(&cfg).unwrap_or_else(|e| panic!("the test sequencer: {e}"));
     std::fs::write(&out, log.to_bytes()).expect("write the log");
@@ -356,6 +463,12 @@ fn run(args: &[String]) {
     let mut p = Pipe::with_store(conf.g.clone(), me, &log.genesis, store).expect("a service");
     // LIVE, a TC_WORM_GUARD sink: the oracle price rows (op 5, the house worm's mark) to the ring and imported.
     p.prices = opt.contains_key("--price-rows");
+    // A locked board (the house's bootstrap quarter) takes no user call but a CashOut (user::CallNotes::locked).
+    p.calls.locked = opt.get("--board").is_some_and(|b| {
+        tensor_model::board::BoardDef::read(Path::new(b))
+            .unwrap_or_else(|e| panic!("--board {b}: {e}"))
+            .locked
+    });
     let price_max_age: Option<u64> = opt
         .get("--price-max-age")
         .map(|s| s.parse().expect("--price-max-age SECONDS"));
@@ -389,11 +502,30 @@ fn run(args: &[String]) {
     let mut intake = opt
         .get("--inbox")
         .filter(|_| leader)
-        .map(|f| tensor_model::intake::Intake::new(Path::new(f), &dir, product_expiry.0));
+        .map(|f| match opt.get("--board") {
+            // A board definition's sources: one `TICKER.KEY` line each.
+            Some(b) => {
+                let board = tensor_model::board::BoardDef::read(Path::new(b))
+                    .unwrap_or_else(|e| panic!("--board {b}: {e}"));
+                assert_eq!(
+                    board.product_id(),
+                    product_expiry.0,
+                    "--board is for this market's product"
+                );
+                tensor_model::intake::Intake::for_board(Path::new(f), &dir, &board)
+            }
+            None => tensor_model::intake::Intake::new(Path::new(f), &dir, product_expiry.0),
+        });
     // Users' calls (`--calls DIR`): each call note's state, by its position.
     let calls_dir = opt.get("--calls").map(PathBuf::from);
     let mut user_calls: BTreeMap<u64, (u32, Digest32, String)> = BTreeMap::new();
     let mut deposits_seen = 0u64;
+    // AMBA from the credit pool (`--pool-log`): the pool log replayed here, its applied moves into this chain's list.
+    let pool_log = opt.get("--pool-log").map(PathBuf::from);
+    let mut pool_feed = tensor_model::credit::PoolFeed::new();
+    let mut pool_len = 0u64;
+    let mut pool_ins_seen = 0u64;
+    let mut revenue_seen = 0u64;
     // Every account the users' view shows (a call note's or a deposit's), newest last.
     let mut user_accounts: Vec<u32> = Vec::new();
     let ticks = if leader {
@@ -402,16 +534,10 @@ fn run(args: &[String]) {
         Vec::new()
     };
     let mut tick = 0usize;
-    let mut file_rows: Vec<[u8; 64]> = std::fs::read(&ring_path)
-        .unwrap_or_default()
-        .chunks_exact(64)
-        .map(|c| c.try_into().unwrap())
-        .collect();
-    let mut ring = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&ring_path)
-        .expect("the ring file");
+    // This chain's service ran here before when its outbox or its store holds anything (RingFile::open).
+    let stored = std::fs::read_dir(dir.join("batches")).is_ok_and(|mut d| d.next().is_some());
+    let earlier = !noted_seqs.is_empty() || !imports_written.is_empty() || stored;
+    let mut ring = RingFile::open(&ring_path, &dir.join("ring-from"), earlier);
     let mut feed_at = 0u64;
     let mut feed_records = 0u64;
     let mut known = BTreeMap::new();
@@ -453,14 +579,10 @@ fn run(args: &[String]) {
             .collect();
         let mut appended = false;
         for b in derived {
-            if !file_rows.contains(&b) {
-                ring.write_all(&b).expect("append to the ring file");
-                file_rows.push(b);
-                appended = true;
-            }
+            appended |= ring.post(b);
         }
         if appended {
-            ring.sync_all().expect("sync the ring file");
+            ring.sync();
         }
         // 4. The leader takes each event when its clock reaches it (leader-stamped: the receipt clock).
         while leader && tick < ticks.len() && ticks[tick].0 <= now {
@@ -483,6 +605,48 @@ fn run(args: &[String]) {
                     .submit(now, user::deposit_submission(position, account, amount));
             }
             deposits_seen += 1;
+            user_accounts.retain(|a| *a != account);
+            user_accounts.push(account);
+        }
+        // AMBA from the credit pool: each applied oracle_in line of this market and chain, read from this service's own
+        // replay of the pool log; the leader takes it as the account's FromPool, every service checks it against this.
+        if let Some(path) = &pool_log {
+            let len = std::fs::metadata(path).map_or(0, |m| m.len());
+            if len != pool_len {
+                pool_len = len;
+                let bytes = std::fs::read(path).unwrap_or_default();
+                for (position, account, amount) in pool_feed.read(&bytes, market, &conf.g.chain) {
+                    p.calls.pool_ins.insert(position, (account, amount));
+                    if leader {
+                        p.orderer
+                            .submit(now, user::pool_submission(position, account, amount));
+                    }
+                    pool_ins_seen += 1;
+                    user_accounts.retain(|a| *a != account);
+                    user_accounts.push(account);
+                }
+            }
+        }
+        // The house's revenue (docs/oracle.md): the leader takes each applied OP_HOUSE_REVENUE
+        // import as a HouseRevenue of this market's board, stamped with its position; every service checks it against
+        // the same import (CallNotes::backs).
+        for (position, account, amount) in p.new_revenue.drain(..) {
+            if leader {
+                p.orderer.submit(
+                    now,
+                    user::revenue_submission(
+                        position,
+                        account,
+                        if p.calls.locked {
+                            [0; 32]
+                        } else {
+                            product_expiry.0
+                        },
+                        amount,
+                    ),
+                );
+            }
+            revenue_seen += 1;
             user_accounts.retain(|a| *a != account);
             user_accounts.push(account);
         }
@@ -541,14 +705,10 @@ fn run(args: &[String]) {
                 if !noted_seqs.contains(&seq) && !p.noted_by_me.contains(&d) {
                     if let Some(notes) = p.note(&d, now, &mut |m| sign(m)) {
                         for r in p.ring.iter().filter(|r| p.ring_op(r.op)) {
-                            let b = r.bytes();
-                            if !file_rows.contains(&b) {
-                                ring.write_all(&b).expect("append to the ring file");
-                                file_rows.push(b);
-                            }
+                            ring.post(r.bytes());
                         }
-                        ring.sync_all().expect("sync the ring file");
-                        waiting = Some((seq, notes, file_rows.len()));
+                        ring.sync();
+                        waiting = Some((seq, notes, ring.rows));
                     }
                 }
             }
@@ -643,28 +803,51 @@ fn run(args: &[String]) {
                 .lists
                 .oracle_now()
                 .head(&product_expiry.0, tensor_model::intake::HEAD);
+            let oracle_now = p.orderer.service.lists.oracle_now();
             let feed = intake.as_ref().map_or("null".to_string(), |i| {
+                // Every source the intake feeds (a board definition's: one per key).
+                let sources: Vec<String> = i
+                    .feeds
+                    .iter()
+                    .map(|f| {
+                        let h = oracle_now.head(&product_expiry.0, f.head);
+                        serde_json::json!({
+                            "key": f.key,
+                            "head": f.head,
+                            "fed": f.fed,
+                            "fedTs": f.fed_ts,
+                            "claims": f.claims,
+                            "value": h.as_ref().map(|h| h.value),
+                            "status": h.as_ref().map_or("none".to_string(), |h| format!("{:?}", h.status)),
+                            "sourceTs": h.as_ref().map(|h| h.value_source_ts),
+                            "openClaims": h.as_ref().map_or(0, |h| h.open_claims),
+                        })
+                        .to_string()
+                    })
+                    .collect();
                 format!(
-                    "{{\"seq\":{},\"fed\":{},\"claims\":{},\"pokes\":{},\"took\":\"{}\",\"headValue\":{},\"headStatus\":\"{}\",\"headSourceTs\":{},\"openClaims\":{}}}",
+                    "{{\"seq\":{},\"fed\":{},\"claims\":{},\"pokes\":{},\"took\":\"{}\",\"headValue\":{},\"headStatus\":\"{}\",\"headSourceTs\":{},\"openClaims\":{},\"sources\":[{}]}}",
                     i.seq,
                     i.fed.map_or("null".to_string(), |v| v.to_string()),
                     i.claims,
                     i.pokes,
                     match i.took {
                         Some(tensor_model::intake::Took::Claim { .. }) => "claim",
+                        Some(tensor_model::intake::Took::Claims { .. }) => "claims",
                         Some(tensor_model::intake::Took::Poke) => "poke",
                         None => "",
                     },
                     head.as_ref().map_or("null".to_string(), |h| h.value.to_string()),
                     head.as_ref().map_or("none".to_string(), |h| format!("{:?}", h.status)),
                     head.as_ref().map_or("null".to_string(), |h| h.value_source_ts.to_string()),
-                    head.as_ref().map_or(0, |h| h.open_claims)
+                    head.as_ref().map_or(0, |h| h.open_claims),
+                    sources.join(",")
                 )
             });
             let status = format!(
                 "{{\"me\":{me},\"market\":{market},\"leader\":{leader},\"clock\":\"{}\",\"feedRecords\":{feed_records},\
                  \"seq\":{},\"accepted\":{},\"skipped\":{},\"forged\":{},\"pendingEvents\":{},\"eventsTaken\":{tick},\
-                 \"eventsTotal\":{},\"noted\":{},\"ringRows\":{},\"posted\":{},\"fingerprint\":\"{}\",\
+                 \"eventsTotal\":{},\"noted\":{},\"ringRows\":{},\"ringFrom\":{},\"posted\":{},\"fingerprint\":\"{}\",\
                  \"oracleTime\":{},\"expiry\":{},\"period\":{},\"liveValue\":{},\"pricesPassed\":{prices_passed},\"lastPrice\":{},\"feed\":{},\"rows\":[{}],\"imports\":[{}]}}",
                 if matches!(clock, Clock::Host) { "host (stand-in for the validator's clock)" } else { "TEST" },
                 p.orderer.seq,
@@ -674,7 +857,8 @@ fn run(args: &[String]) {
                 p.orderer.pending(),
                 ticks.len(),
                 noted_seqs.len(),
-                file_rows.len(),
+                ring.rows,
+                ring.from,
                 read_number(&posted_path),
                 hex(&p.fingerprint()),
                 p.orderer.service.lists.oracle_time(),
@@ -717,9 +901,22 @@ fn run(args: &[String]) {
                 let mut accounts = serde_json::Map::new();
                 for account in user_accounts.iter().rev().take(256) {
                     let id = user::account_id(*account);
+                    // The account's staking-list AMBA: not staked (amba), staked and pointed at nothing (freeStake),
+                    // pointed at sources now (pointed, by source).
+                    let pointings: Vec<serde_json::Value> = stake
+                        .pointings_of(&id)
+                        .iter()
+                        .map(|(s, now)| {
+                            serde_json::json!({"product": user_json::product_name(&s.product), "head": s.head,
+                                               "spec": hex(&s.spec), "pointed": now})
+                        })
+                        .collect();
+                    let pointed: u64 = stake.pointings_of(&id).iter().map(|(_, n)| n).sum();
                     accounts.insert(
                         account.to_string(),
-                        serde_json::json!({"cash": oracle.cash(&id), "amba": stake.amba(&id), "freeStake": stake.free(&id)}),
+                        serde_json::json!({"cash": oracle.cash(&id), "amba": stake.amba(&id), "freeStake": stake.free(&id),
+                                           "pointed": pointed, "staked": stake.free(&id).saturating_add(pointed),
+                                           "pointings": pointings}),
                     );
                 }
                 let heads: Vec<serde_json::Value> = (0u32..)
@@ -733,6 +930,16 @@ fn run(args: &[String]) {
                     })
                     .collect();
                 let (cash_in, cash_out) = oracle.cash_moved();
+                let (amba_in, amba_out) = stake.pool_moved();
+                let amba_payouts: Vec<serde_json::Value> = stake
+                    .pool_payouts()
+                    .iter()
+                    .rev()
+                    .take(256)
+                    .map(
+                        |q| serde_json::json!({"account": q.account, "amount": q.amount, "n": q.n}),
+                    )
+                    .collect();
                 let payouts: Vec<serde_json::Value> = oracle
                     .payouts()
                     .iter()
@@ -745,6 +952,16 @@ fn run(args: &[String]) {
                 serde_json::json!({
                     "product": user_json::product_name(&product_expiry.0),
                     "cash": {"in": cash_in, "out": cash_out, "deposits": deposits_seen, "payouts": payouts},
+                    "amba": {"in": amba_in, "out": amba_out, "moves": pool_ins_seen, "payouts": amba_payouts,
+                             "poolLog": pool_log.is_some(), "poolStopped": pool_feed.stopped()},
+                    "revenue": {
+                        "imports": revenue_seen,
+                        "board": oracle.board(&product_expiry.0).map(|b| serde_json::json!({
+                            "prizeFunded": b.prize_funded, "delegatorFunded": b.delegator_funded,
+                            "reserve": b.reserve, "liveDelegation": b.live_delegation,
+                            "rewardIndex": b.reward_index.to_string(),
+                        })),
+                    },
                     "unbacked": p.unbacked,
                     "piecesDropped": p.calls.dropped,
                     "calls": calls,
@@ -813,5 +1030,166 @@ fn main() {
         Some("encode") => encode(),
         Some("decode") => decode(args.get(1).expect("decode HEX")),
         _ => panic!("tensor-oracle-svc run ... | make-log OUT ... | encode < JSON | decode HEX"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The ring file across a re-anchor: two chains' services on one validator's ring file.
+    use super::*;
+    use tensor_model::service::Row;
+
+    /// A fresh directory: the ring file, the dead chain's and the new chain's service directories.
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("oracle-svc-ring-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("chain-a")).unwrap();
+        std::fs::create_dir_all(d.join("chain-b")).unwrap();
+        d
+    }
+
+    /// An oracle price row (op 5) of market 1 at the fixed feed's value: what both chains derive at n.
+    fn price(n: u64) -> [u8; 64] {
+        Row {
+            market: 1,
+            op: OP_ORACLE_PRICE,
+            source: 0,
+            n,
+            value: 100_000_000,
+            account: 0,
+        }
+        .bytes()
+    }
+
+    fn file_rows(path: &Path) -> Vec<[u8; 64]> {
+        std::fs::read(path)
+            .unwrap_or_default()
+            .chunks_exact(64)
+            .map(|c| c.try_into().unwrap())
+            .collect()
+    }
+
+    /// The card's import ring (16 rows) after a term starts on the file's newest rows and its driver posts what is
+    /// appended (oracle_ring.py, rules 1 and 2), and `ring_check` on it for `row`: the newest row for its (market, op,
+    /// n) is the same row ("match"), another ("other"), or none ("absent": the leader drops the import).
+    fn card_check(file: &[[u8; 64]], started_at: usize, row: &[u8; 64]) -> &'static str {
+        let posted = &file[started_at.saturating_sub(16)..];
+        let ring = &posted[posted.len().saturating_sub(16)..];
+        let key = |r: &[u8; 64]| (r[0..5].to_vec(), r[8..16].to_vec());
+        match ring.iter().rev().find(|r| key(r) == key(row)) {
+            Some(r) if r == row => "match",
+            Some(_) => "other",
+            None => "absent",
+        }
+    }
+
+    #[test]
+    fn a_new_chain_appends_a_row_a_dead_chain_wrote() {
+        let d = scratch("two-chains");
+        let ring = d.join("ring-0.bin");
+        // The dead chain: its first price (n 8) and 20 later prints.
+        let mut a = RingFile::open(&ring, &d.join("chain-a/ring-from"), false);
+        assert_eq!(a.from, 0);
+        assert!(a.post(price(8)));
+        for n in 9..29 {
+            assert!(a.post(price(n)));
+        }
+        a.sync();
+        drop(a);
+        let dead = file_rows(&ring);
+        assert_eq!(dead.len(), 21);
+        // The re-anchored chain: its first price is byte-equal to the dead chain's (the reproduction's premise).
+        assert!(dead.contains(&price(8)));
+        let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), false);
+        assert_eq!((b.from, b.rows), (21, 21));
+        // The whole-file comparison skipped this row; the per-chain one appends it.
+        assert!(
+            b.post(price(8)),
+            "the new chain's row equal to a dead chain's was skipped"
+        );
+        b.sync();
+        assert_eq!(b.rows, 22);
+        let file = file_rows(&ring);
+        assert_eq!(file.len(), 22);
+        assert_eq!(file[21], price(8));
+        // Importable: the card's ring, started on the newest 16 rows at the new chain's term and then posted the
+        // appended row, holds it. Without it the dead chain's row is too old for the ring.
+        assert_eq!(card_check(&file, 21, &price(8)), "match");
+        assert_eq!(card_check(&dead, 21, &price(8)), "absent");
+        // A second row of the new chain equal to a dead chain's row still in the card's ring is appended too.
+        assert!(b.post(price(20)));
+        assert!(!b.post(price(8)), "a row this chain wrote is written once");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_restart_on_the_same_chain_writes_nothing_twice() {
+        let d = scratch("restart");
+        let ring = d.join("ring-0.bin");
+        let mut a = RingFile::open(&ring, &d.join("chain-a/ring-from"), false);
+        a.post(price(8));
+        a.sync();
+        drop(a);
+        let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), false);
+        b.post(price(8));
+        b.post(price(9));
+        b.sync();
+        drop(b);
+        // The new chain's service starts again: ring-from is kept, its rows are its own.
+        let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), true);
+        assert_eq!((b.from, b.rows), (1, 3));
+        assert!(!b.post(price(8)) && !b.post(price(9)));
+        assert!(b.post(price(10)));
+        b.sync();
+        assert_eq!(file_rows(&ring).len(), 4);
+        assert_eq!(
+            std::fs::read_to_string(d.join("chain-b/ring-from")).unwrap(),
+            "1\n"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_written_before_ring_from_still_works() {
+        let d = scratch("legacy");
+        let ring = d.join("ring-0.bin");
+        // Two dead chains' rows zeroed in place, then the running chain's rows, all written by a service without
+        // ring-from.
+        let mut bytes = vec![0u8; 64 * 5];
+        bytes.extend(price(8));
+        bytes.extend(price(9));
+        std::fs::write(&ring, &bytes).unwrap();
+        // The running chain's service, started again on this build (it ran before: earlier): the whole file is its own.
+        let mut a = RingFile::open(&ring, &d.join("chain-a/ring-from"), true);
+        assert_eq!((a.from, a.rows), (0, 7));
+        assert!(!a.post(price(8)) && !a.post(price(9)), "nothing twice");
+        assert!(a.post(price(10)));
+        a.sync();
+        drop(a);
+        assert_eq!(
+            std::fs::read_to_string(d.join("chain-a/ring-from")).unwrap(),
+            "0\n"
+        );
+        // The next re-anchor: its rows start at the file's end.
+        let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), false);
+        assert_eq!((b.from, b.rows), (8, 8));
+        assert!(b.post(price(8)));
+        b.sync();
+        let file = file_rows(&ring);
+        assert_eq!(file.len(), 9);
+        assert_eq!(card_check(&file, 8, &price(8)), "match");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_ring_from_past_the_file_end_is_the_end() {
+        let d = scratch("short");
+        let ring = d.join("ring-0.bin");
+        std::fs::write(d.join("chain-b/ring-from"), "40\n").unwrap();
+        std::fs::write(&ring, price(8)).unwrap();
+        let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), true);
+        assert_eq!((b.from, b.rows), (1, 1));
+        assert!(b.post(price(8)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -40,6 +40,12 @@ constexpr uint8_t OP_CREDIT = 7;
 // reserved bytes 0..4 of its ring row), target n = oracle_out after it, reserved[0] = the amount.
 constexpr uint8_t OP_ORACLE_OUT = 8;
 #endif
+#if TC_CREDIT && TC_ORACLE_CASH
+// The house's revenue into the oracle (the sink's settle/chain.cuh executes it and checks its amount against the
+// market's own state): no ring row backs it, so the leader places it on its form alone
+// (core_b_external_api_receive.cuh imports::refusal).
+constexpr uint8_t OP_HOUSE_REVENUE = 9;
+#endif
 // An import request's kind in the auth header (reference.ORACLE_IMPORT).
 constexpr uint32_t IMPORT_KIND = 7;
 constexpr uint32_t IMPORT_BYTES = 104 + 64 + 2;  // header, the row, a zero signature length
@@ -198,6 +204,9 @@ TC_FN bool parse_import(const uint8_t* bytes, uint32_t length, TxVector& tx, uin
 #endif
 #if TC_ORACLE_CASH
   known = known || tx.op == OP_ORACLE_OUT;
+#endif
+#if TC_CREDIT && TC_ORACLE_CASH
+  known = known || tx.op == OP_HOUSE_REVENUE;
 #endif
   return known && tx.market == market;
 }

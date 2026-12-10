@@ -44,6 +44,8 @@ struct VerificationFact {
   // Admission still needs to authorize the grant before using that key.
   uint32_t session, session_pad;
   const auth::SessionTable* grant_table;
+  const uint8_t* falcon_key_ptr;  // Valid only during the joined exec_facts verification wave.
+  TC_FN const uint8_t* falcon_key() const { return falcon_key_ptr ? falcon_key_ptr : key; }
   static constexpr uint32_t FROZEN = 1u << 31;
   TC_FN bool falcon_verified() const {
     return profile == FALCON_SESSION_PROFILE && (session_pad & ~FROZEN) == FALCON_VERIFIED;
@@ -56,11 +58,12 @@ struct VerificationFact {
     frame = nullptr;
     profile = valid = session_pad = 0;
 #else
-    if (borrowed()) {
+    if (borrowed() || (profile == FALCON_SESSION_PROFILE && falcon_key_ptr)) {
       profile = valid = session_pad = 0;
       request.length = 0;
     }
 #endif
+    falcon_key_ptr = nullptr;
   }
   __host__ __device__ inline const auth::Request& wire() const {
 #if TC_CB_FRAME_FACTS
@@ -119,7 +122,8 @@ struct FactVerification {
   // the check itself (auth::falcon_session_valid).
   TC_FN bool falcon_session(const uint8_t* key,const uint8_t* bytes,uint32_t length,const auth::Parsed& p,
                             auth::FalconScratch& scratch) {
-    if (fact.falcon_verified()) {
+    // A later grant can replace bytes at the very same pool address.
+    if (fact.falcon_verified() && !fact.falcon_key_ptr) {
       const auto& wire = fact.wire();
       if (wire.length == length && auth::same_bytes(fact.key, key, crypto::falcon::PUBLIC_BYTES) &&
           (wire.bytes == bytes || auth::same_bytes(wire.bytes, bytes, length))) {
@@ -171,9 +175,9 @@ TC_FN void vonce_remember(const uint8_t d[32]) {
 // exact key used for the memo digest, with no decoded-key cache.
 enum class FalconStart { invalid, remembered, decoded };
 static __device__ __noinline__ FalconStart start_falcon(const uint8_t* key, const auth::Request& wire,
-                                                        auth::Scratch& row, bool lookup) {
+                                                        auth::Scratch& row, bool lookup, bool already_parsed = false) {
   auto& p = row.parsed;
-  if (!auth::parse(wire.bytes, wire.length, p) || p.signature_len < 2 || p.signature[0] != 0xb9 ||
+  if ((!already_parsed && !auth::parse(wire.bytes, wire.length, p)) || p.signature_len < 2 || p.signature[0] != 0xb9 ||
       p.signature[1] != 0 || key[0] != 9) return FalconStart::invalid;
 #if TC_VERIFY_ONCE
   if (lookup) {
@@ -184,7 +188,8 @@ static __device__ __noinline__ FalconStart start_falcon(const uint8_t* key, cons
       return FalconStart::remembered;
     }
   }
-  atomicAdd(&tc_vonce_counts[2], 1ull);
+  const unsigned mask = __activemask();
+  if ((threadIdx.x & 31) == unsigned(__ffs(mask) - 1)) atomicAdd(&tc_vonce_counts[2], (unsigned long long)__popc(mask));
 #endif
   return falcon_hash_decode(wire.bytes, p.signed_len, p.signature, p.signature_len, row.falcon)
       ? FalconStart::decoded : FalconStart::invalid;
@@ -625,14 +630,25 @@ TC_FN bool worm_verified(FactVerification& v, const uint8_t* key, const uint8_t*
 template<bool Frozen = false,uint32_t R,uint32_t S,uint32_t H>
 TC_FN void prepare_fact(const auth::State<R,S,H>& parent,const auth::Genesis<R>& genesis,
     const auth::Request* requests,uint32_t index,VerificationFact& fact,const SessionIndex<S>* directory=nullptr,
-    const GrantIndex<H>* grants=nullptr, bool frozen_falcon=Frozen) {
+    const GrantIndex<H>* grants=nullptr, bool frozen_falcon=Frozen, bool borrow_falcon_key=false,
+    auth::Parsed* parsed_out=nullptr) {
+  fact.falcon_key_ptr = nullptr;
   fact.session_pad = 0;   // FROZEN (a frozen trade's) or FALCON_VERIFIED (a checked Falcon session fact): neither yet
 #if TC_CB_ADAPTIVE_OPENING_VERIFY
   fact.verified_opening_trade = 0;
 #endif
-  fact.profile=fact.valid=0;fact.session=S;fact.grant_table=nullptr;auth::Parsed p;
+  fact.profile=fact.valid=0;fact.session=S;fact.grant_table=nullptr;auth::Parsed p{};
   const auto& request=requests[index];
   const uint32_t request_length=request.length;
+  auto save_parse = [&] {
+    if (!parsed_out || (fact.profile != 1 && fact.profile != FALCON_SESSION_PROFILE)) return;
+    *parsed_out = p;
+    // A value-owned fact may outlive the input row. Bind both views to
+    // exactly the bytes that start_falcon will hash.
+    const auto* bytes = fact.wire().bytes;
+    parsed_out->body = bytes + auth::HEADER_BYTES;
+    parsed_out->signature = bytes + p.signed_len + 2;
+  };
 #if TC_WORM_GUARD
   if (worm::is_worm(request.bytes, request_length)) { worm_fact(parent, request, index, fact); return; }
 #endif
@@ -641,32 +657,45 @@ TC_FN void prepare_fact(const auth::State<R,S,H>& parent,const auth::Genesis<R>&
   const bool indexed = grants && grants->source == requests;
   if (indexed && p.kind == auth::GRANT) fact.grant_table = grants->table(index);
   if (p.kind == auth::KEY || p.kind == auth::OPEN) return;  // apply_key verifies an OPEN with its joined key
+#if TC_WORM_VM
+  // Worm VM v2: parts and the leader's rows are unsigned (no fact); a hot WORM_CONTROL (authority byte 0) is signed by
+  // its session like a trade, by the signed byte, never by its signature's length.
+  if (auth::worm_vm_kind(p.kind) && auth::unsigned_kind(p.kind)) return;
+  if (!session_signed_kind(p.kind) && !(p.kind == auth::WORM_CONTROL && p.body[1] == 0)) {
+    key = auth::root_key(parent, genesis, p.account); if (!key) return;
+  }
+#else
   if (!session_signed_kind(p.kind)) { key = auth::root_key(parent, genesis, p.account); if (!key) return; }
+#endif
   else {
     fact.session=fact_session<true>(parent,p,directory);
     if(fact.session<S&&auth::session_falcon(parent.sessions[fact.session])) {
       const auto& signer = parent.sessions[fact.session];
       auth::FalconKeyRead read;
       if (!auth::falcon_key_read(signer, fact.session, read)) return;
-      static_assert(offsetof(auth::FalconKey, key) % 4 == 0 && offsetof(VerificationFact, key) % 4 == 0);
-      auto* dst = reinterpret_cast<uint32_t*>(fact.key);
-      const auto* src = reinterpret_cast<const uint32_t*>(read.key);
-      constexpr uint32_t words = crypto::falcon::PUBLIC_BYTES / 4;
-      // Freeze the key too: the verifier and scalar fallback can outlive this seqlock read.
-      // The two ABIs guarantee word alignment, but their 16-byte offsets can differ.
-      uint32_t i = 0;
-      for (; reinterpret_cast<uintptr_t>(dst + i) % alignof(uint4); ++i) dst[i] = src[i];
-      for (; i + 4 <= words; i += 4) {
-        uint4 chunk;
-        __builtin_memcpy(&chunk, src + i, sizeof(chunk));
-        *reinterpret_cast<uint4*>(dst + i) = chunk;
+      if (!borrow_falcon_key) {
+        static_assert(offsetof(auth::FalconKey, key) % 4 == 0 && offsetof(VerificationFact, key) % 4 == 0);
+        auto* dst = reinterpret_cast<uint32_t*>(fact.key);
+        const auto* src = reinterpret_cast<const uint32_t*>(read.key);
+        constexpr uint32_t words = crypto::falcon::PUBLIC_BYTES / 4;
+        // Freeze the key too: the verifier and scalar fallback can outlive this seqlock read.
+        // The two ABIs guarantee word alignment, but their 16-byte offsets can differ.
+        uint32_t i = 0;
+        for (; reinterpret_cast<uintptr_t>(dst + i) % alignof(uint4); ++i) dst[i] = src[i];
+        for (; i + 4 <= words; i += 4) {
+          uint4 chunk;
+          __builtin_memcpy(&chunk, src + i, sizeof(chunk));
+          *reinterpret_cast<uint4*>(dst + i) = chunk;
+        }
+        for (; i < words; ++i) dst[i] = src[i];
+        for (uint32_t i = words * 4; i < crypto::falcon::PUBLIC_BYTES; ++i) fact.key[i] = read.key[i];
       }
-      for (; i < words; ++i) dst[i] = src[i];
-      for (uint32_t i = words * 4; i < crypto::falcon::PUBLIC_BYTES; ++i) fact.key[i] = read.key[i];
       if (!auth::falcon_key_kept(read)) return;
+      if (borrow_falcon_key) fact.falcon_key_ptr = read.key;
       __builtin_memcpy(fact.key_hash, signer.key, sizeof(fact.key_hash));
       fact.bind_request(request, frozen_falcon && p.kind == auth::TRADE);
       fact.profile=FALCON_SESSION_PROFILE;
+      save_parse();
       return;
     }
     // Facts are Ed25519 for the other sessions (profile 2): a signature an Ed25519 session cannot have (not 64 bytes)
@@ -695,6 +724,7 @@ TC_FN void prepare_fact(const auth::State<R,S,H>& parent,const auth::Genesis<R>&
   if(!key)return;
   fact.profile = session_signed_kind(p.kind) ? 2 : 1;
   fact.bind_request(request, Frozen && p.kind == auth::TRADE);
+  save_parse();
   auto length=fact.profile==1?crypto::falcon::PUBLIC_BYTES:32u;
   for(unsigned i=0;i<length;++i)fact.key[i]=key[i];
 }
@@ -708,15 +738,15 @@ TC_FN void verify_falcon_session_fact(VerificationFact& f, auth::Scratch& scratc
   if (f.profile == FALCON_SESSION_PROFILE && auth::parse(wire.bytes, wire.length, p)) {
 #if TC_VERIFY_ONCE
     uint8_t d[32];
-    vonce_digest(f.key, crypto::falcon::PUBLIC_BYTES, wire.bytes, p.signed_len, p.signature, p.signature_len, d);
+    vonce_digest(f.falcon_key(), crypto::falcon::PUBLIC_BYTES, wire.bytes, p.signed_len, p.signature, p.signature_len, d);
     if (vonce_known(d)) { ok = true; atomicAdd(&tc_vonce_counts[1], 1ull); }
     else {
       atomicAdd(&tc_vonce_counts[2], 1ull);
-      ok = auth::falcon_session_valid(f.key, wire.bytes, p, scratch.falcon);
+      ok = auth::falcon_session_valid(f.falcon_key(), wire.bytes, p, scratch.falcon);
       if (ok) vonce_remember(d);
     }
 #else
-    ok = auth::falcon_session_valid(f.key, wire.bytes, p, scratch.falcon);
+    ok = auth::falcon_session_valid(f.falcon_key(), wire.bytes, p, scratch.falcon);
 #endif
   }
   f.valid = ok;
@@ -771,6 +801,17 @@ __device__ __noinline__ void preverify(const auth::State<R,S,H>& parent,const au
   }
   group.sync();
 }
+#if TC_ADMIT_PAR
+namespace wadmit {
+struct ReceiptLease;
+template<uint32_t R,uint32_t S,uint32_t H> struct Work;
+template<bool Deferred,uint32_t R,uint32_t S,uint32_t H,typename Out,typename W>
+static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Genesis<R>* genesis, const auth::Request* requests,
+    uint32_t begin, uint32_t end, Out outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid,
+    ReceiptLease* lease=nullptr, uint32_t prepared_slots=0, bool cached_falcon_parses=false);
+template<uint32_t R,uint32_t S,uint32_t H> TC_FN void work_reset(Work<R,S,H>& a);
+}
+#endif
 #if defined(TC_ADMIT_REPLAY) && TC_ADMIT_REPLAY
 // P4.4 (TC_ADMIT_REPLAY): a follower's replay admits a proposal's requests with the execution job's
 // parallel admission (admit.cuh, included at the end of this file), on the same candidate, to the
@@ -778,13 +819,6 @@ __device__ __noinline__ void preverify(const auth::State<R,S,H>& parent,const au
 #if !TC_S5A_WALK || !(defined(TC_ADMIT_PAR) && TC_ADMIT_PAR)
 #error "TC_ADMIT_REPLAY needs the S5a walk (the replay's deferred trades) and TC_ADMIT_PAR (admit.cuh)"
 #endif
-namespace wadmit {
-template<uint32_t R,uint32_t S,uint32_t H> struct Work;
-template<bool Deferred,uint32_t R,uint32_t S,uint32_t H,typename Out,typename W>
-static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Genesis<R>* genesis, const auth::Request* requests,
-    uint32_t begin, uint32_t end, Out* outputs, W* w, const VerificationFact* facts, auth::Scratch* scratch, GridGroup grid);
-template<uint32_t R,uint32_t S,uint32_t H> TC_FN void work_reset(Work<R,S,H>& a);
-}
 struct ReplayOut { auth::Result result; auth::Admission admission; uint8_t hash[32]; uint32_t error; };
 template<typename G> struct IsGrid { static constexpr bool value = false; };
 template<> struct IsGrid<GridGroup> { static constexpr bool value = true; };
@@ -824,7 +858,9 @@ template<uint32_t R,uint32_t S,uint32_t H,uint32_t Tile> struct ReplayWork {
   alignas(16) wadmit::Work<R,S,H> admit;
   ReplayOut outs[Tile];
   uint64_t applications;
-  uint64_t event_positions[Tile];uint32_t event_trades[Tile];  // execute_prefixes' bookkeeping: named, never written here (window<false>)
+#if !TC_CB_SLIM_LIVE_SINK
+  uint64_t event_positions[Tile];uint32_t event_trades[Tile];
+#endif  // The slim replay uses window<false>, which has no prefix outputs.
 #endif
 };
 template<typename Work> struct DeferredExecution {

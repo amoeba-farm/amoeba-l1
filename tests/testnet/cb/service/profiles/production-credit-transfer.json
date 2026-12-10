@@ -18,7 +18,7 @@
   "TC_CREDIT": "1",
   "TC_ORACLE_CASH": "1",
   "TC_MARKET_TRANSFER": "1",
-  "MAX_TRANSFER_MARKETS": "4"
+  "MAX_TRANSFER_MARKETS": "64"
  },
  "compiled": {
   "TC_TEST_FAUCET": {
@@ -597,14 +597,15 @@
   }
  },
  "transfer_on": {
-  "why": "One USDC balance across the markets (the shared-USDC spec): the build's TC_MARKET_TRANSFER=1 (kind-13 transfers between the markets' own chains, the v7 state with the transfer section X) and MAX_TRANSFER_MARKETS=4 (the registry's allocation: RAMX, NANDX and room for two more without a rebuild). No disk on the voting path stays: each validator publishes a transfer's signed fact only after one of its own certified checkpoints holds the debit (bridge_validators.BoardHost.covered), at most about one TC_TERM_CHECKPOINT_S later; the order path is unchanged.",
+  "why": "One USDC balance across the markets (the shared-USDC spec): the build's TC_MARKET_TRANSFER=1 (kind-13 transfers between the markets' own chains, the v7 state with the transfer section X) and MAX_TRANSFER_MARKETS=64 (the registry's allocation dimension, 9 December 2026: a registry upgrade only adds markets and a settled market stays in it until its obligations are discharged, so N counts every market that ever joined: RAMX and NANDX, then up to three a quarter (RAMX, NANDX, BATX) for about 20 quarters; about 1.8 KB of device memory a market a validator process, about 0.1 MB at 64; a transfer hashes the N actual entries, not the allocation). No disk on the voting path stays: each validator publishes a transfer's signed fact only after one of its own certified checkpoints holds the debit (bridge_validators.BoardHost.covered), at most about one TC_TERM_CHECKPOINT_S later; the order path is unchanged.",
   "build": {
    "TC_MARKET_TRANSFER": "1",
-   "MAX_TRANSFER_MARKETS": "4"
+   "MAX_TRANSFER_MARKETS": "64"
   },
   "service_flags": [
    "--market-transfer GROUP (the fleet's approved binary registry: bridge_validators.transfer_group over the markets' chain ids, the Solana cluster, the bridge program, the USDC mint and the four validators' bridge keys)"
   ],
+  "upgrade": "more markets join an activated fleet by a registry upgrade (docs/markets.md): transfer_registry.py --upgrade G --market SYMBOL=ID ... makes G' (G and the new markets, ids above every registered one); one restart with --market-transfer G' and no --transfer-hold for them; each activated chain's next term end signs its successor opening with G' (tc_live_sink_upgrade_transfer, this profile's bundle), each new market activates on G' at its own (the base bundle's tc_live_sink_activate_transfer); service.py refuses a registry larger than the bundle's max_transfer_markets.",
   "activation": "a running chain takes it at a term end, in two restarts: first the production-credit profile's bundle built from this tree (it holds tc_live_sink_activate_transfer) with --market-transfer GROUP on a term whose opening has no transfer section, whose end statement signs the extended successor opening (TC_TERM_TRANSFER_ACTIVATION); then this profile's bundle from the next term on (service.py refuses a bundle whose format differs from the term's opening). A chain's first term cannot carry it."
  }
 }

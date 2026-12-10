@@ -18,3 +18,4 @@ pub mod market;
 pub mod mirror;
 pub mod report;
 pub mod server;
+pub mod worm;

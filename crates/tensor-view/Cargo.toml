@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 serde_json = { workspace = true }
 sha2 = "0.10"
+tensor-worm-vm = { path = "../tensor-worm-vm" }
 tiny_http = "0.12"

@@ -270,6 +270,17 @@ pub enum Call {
     CashOut {
         amount: u64,
     },
+    // ------------------------- the house's revenue (docs/oracle.md)
+    /// The house maker's revenue on this market chain, which the chain moved from the credit owner's row into the
+    /// oracle once its contract settled (import `OP_HOUSE_REVENUE`, `crate::user`): the signer's (the credit owner's
+    /// account) oracle cash grows by `amount`, as a CashIn's, and the same amount funds `product`'s board, as a Fund
+    /// (Heads spec section 4: the prize cut to this month's prize pool, the rest to the delegators of live sources).
+    /// Only the leader's service submits it, backed by that import at its position (`crate::user::CallNotes::backs`);
+    /// no user's call note may carry one.
+    HouseRevenue {
+        product: [u8; 32],
+        amount: u64,
+    },
 }
 
 /// The operator's old human choices, now the stakers' (`Call::Propose`).
@@ -566,5 +577,6 @@ pub(crate) fn run(o: &mut Oracle<'_>, ctx: &Ctx, call: &Call, stake: &dyn StakeV
         Call::RollOverPrizes { product, month } => rewards::roll_over_prizes(o, product, *month),
         Call::CashIn { amount } => o.list.take_in(who, *amount),
         Call::CashOut { amount } => o.list.pay_out(who, *amount),
+        Call::HouseRevenue { product, amount } => rewards::house_revenue(o, who, product, *amount),
     }
 }

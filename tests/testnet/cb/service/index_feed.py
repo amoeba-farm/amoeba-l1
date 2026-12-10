@@ -24,13 +24,30 @@ SOURCE:
                      modification time; null: none, the leader's clock stamps the claim).
   fixed:RAMX=100,NANDX=100   fixed values, each read a fresh print stamped by the leader's clock (production's default:
                      fixed at 100, as on Solana).
+  board              each market's board definition (service.py --oracle-boards; amoeba.l1.board.v1): every source
+                     read by its own `fetch` kind (FETCHERS below: cfm, file, fixed), one inbox line per source
+                     (`PRODUCT.KEY VALUE TS`), feeding that source's head. The definitions say what is read; this file
+                     only knows how to read each kind.
+
+FETCH KINDS (a board source's `fetch`):
+  cfm     {"series": N, "label": L, "category": URL, ...}: CFM's (memorymarket.com) public "Latest" price of series N
+          from its category page (one read per page per round, cached --oracle-fetch-every), the row's label checked
+          against L, the source time the publisher's update time on the page. If the site does not answer, the latest
+          copy the Wayback Machine holds of that page (same parser, same publisher time). Values in USD at 6 decimals.
+  file    {"path": P, "key": K}: P's JSON {K: "12.5" | {"value": "12.5", "ts": T}} (no K: no value yet).
+  fixed   {"value": "12.5"}: a fixed value, stamped by the leader's clock.
 
   python3 index_feed.py read SOURCE          what the source gives now (no chain)
+  python3 index_feed.py read-board FILE      what a board definition's sources give now (no chain)
 """
+import calendar
+import html
 import json
 import os
+import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -106,14 +123,153 @@ class Fixed:
         return {k: (v, 0) for k, v in self.values.items()}
 
 
-def source(spec):
+# ---------------------------------------------------------------- board definitions: fetch kinds
+
+WAYBACK_CDX = 'https://web.archive.org/cdx/search/cdx'
+
+
+def _get(url, timeout=30):
+    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if r.status != 200:
+            raise RuntimeError(f'{url}: HTTP {r.status}')
+        return r.read().decode('utf-8', errors='replace')
+
+
+CFM_ROW = re.compile(r'/price/[a-z]+/(\d+)">([^<]+)</a></b></td> <td><b class="new-price[^"]*">\s*([0-9,]+(?:\.[0-9]+)?)\s*<')
+CFM_TIME = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \(UTC\+0\)')
+
+
+def cfm_rows(page):
+    """{series: (label, price text, publisher time)} of a CFM category page. Each row's time is the page's update stamp
+    nearest before it (a page with several sections carries one per section), else the page's first."""
+    text = ' '.join(page.split())
+    times = [(m.start(), calendar.timegm(time.strptime(m[1], '%Y-%m-%d %H:%M'))) for m in CFM_TIME.finditer(text)]
+    out = {}
+    for m in CFM_ROW.finditer(text):
+        before = [t for at, t in times if at < m.start()]
+        ts = before[-1] if before else (times[0][1] if times else 0)
+        out[int(m[1])] = (' '.join(html.unescape(m[2]).split()), m[3].replace(',', ''), ts)
+    return out
+
+
+class CfmPages:
+    """CFM category pages, each read at most once per `every` seconds (direct, else the Wayback Machine's newest
+    copy). A shared cache: every board's cfm sources on one page cost one read."""
+
+    def __init__(self, every=900.0, get=_get):
+        self.every, self.get = float(every), get
+        self.cache = {}             # url -> (read at, rows, via)
+
+    def wayback(self, url):
+        stripped = url.split('://', 1)[1]
+        cdx = self.get(f'{WAYBACK_CDX}?url={urllib.parse.quote(stripped)}&filter=statuscode:200'
+                              f'&fl=timestamp&limit=-1', timeout=60)
+        stamps = [line.strip() for line in cdx.splitlines() if line.strip().isdigit()]
+        if not stamps:
+            raise RuntimeError(f'{url}: no Wayback copy')
+        return self.get(f'https://web.archive.org/web/{stamps[-1]}id_/{url}', timeout=60), f'wayback:{stamps[-1]}'
+
+    def rows(self, url):
+        now = time.time()
+        hit = self.cache.get(url)
+        if hit and now - hit[0] < self.every:
+            return hit[1]
+        try:
+            page, via = self.get(url), 'direct'
+        except Exception as direct:  # noqa: BLE001 - the archive's copy instead
+            try:
+                page, via = self.wayback(url)
+            except Exception as archived:  # noqa: BLE001
+                if hit:             # the last good read stands (its publisher time says how old it is)
+                    return hit[1]
+                raise RuntimeError(f'{url}: {direct!r}; Wayback: {archived!r}') from None
+        rows = cfm_rows(page)
+        if not rows:
+            raise RuntimeError(f'{url} ({via}): no CFM price rows on the page')
+        self.cache[url] = (now, rows, via)
+        return rows
+
+
+def fetch_cfm(f, pages):
+    rows = pages.rows(f['category'])
+    got = rows.get(int(f['series']))
+    if got is None:
+        raise RuntimeError(f'CFM series {f["series"]} is not on {f["category"]}')
+    label, price, ts = got
+    if label != ' '.join(f['label'].split()):
+        raise RuntimeError(f'CFM series {f["series"]}: the page says {label!r}, the board {f["label"]!r}')
+    return atoms(price), ts
+
+
+def fetch_file(f, _pages):
+    v = json.loads(Path(f['path']).read_text()).get(f['key'])
+    if v is None:
+        return None             # nothing for this source yet
+    if isinstance(v, dict):
+        return atoms(v['value']), int(v.get('ts') or 0)
+    return atoms(v), int(Path(f['path']).stat().st_mtime)
+
+
+def fetch_fixed(f, _pages):
+    return atoms(f['value']), 0
+
+
+FETCHERS = {'cfm': fetch_cfm, 'file': fetch_file, 'fixed': fetch_fixed}
+
+
+class BoardSource:
+    """Each market's board definition (the copy its oracle adopted: oracle_gateway.adopt_board): every source read
+    by its fetch kind. A source that fails is left out of the file (its head keeps its last print) and logged."""
+    name = 'board'
+    per_market = True
+
+    def __init__(self, fetch_every=900.0, pages=None):
+        self.pages = pages or CfmPages(fetch_every)
+        self.boards = {}            # path -> definition
+        self.errors = {}            # (product, key) -> last error
+
+    def board(self, path):
+        if path not in self.boards:
+            self.boards[path] = json.loads(Path(path).read_text())
+        return self.boards[path]
+
+    def read_market(self, path, log=None):
+        b = self.board(path)
+        out = {}
+        for s in b['sources']:
+            f = s.get('fetch') or {}
+            fetcher = FETCHERS.get(f.get('kind'))
+            where = (b['product'], s['key'])
+            try:
+                if fetcher is None:
+                    raise RuntimeError(f'no fetcher for kind {f.get("kind")!r}')
+                got = fetcher(f, self.pages)        # None: no value yet (not an error)
+                if got is not None:
+                    out[s['key']] = got
+                if self.errors.pop(where, None) and log:
+                    log('index-feed-recovered', market=b['product'], source=s['key'])
+            except Exception as error:  # noqa: BLE001 - the others still go out
+                text = repr(error)[:200]
+                if self.errors.get(where) != text and log:
+                    log('index-feed-error', market=b['product'], source=s['key'], error=text)
+                self.errors[where] = text
+        return out
+
+    def read(self):
+        raise RuntimeError('a board source is read per market (Reporter)')
+
+
+def source(spec, fetch_every=900.0):
+    if spec == 'board':
+        return BoardSource(fetch_every)
     if spec == 'solana-api' or spec.startswith('solana-api='):
         return SolanaApi(spec.partition('=')[2] or SOLANA_API)
     if spec.startswith('file:'):
         return FileSource(spec[len('file:'):])
     if spec.startswith('fixed:'):
         return Fixed(spec[len('fixed:'):])
-    raise SystemExit(f'--oracle-feed: solana-api[=URL] | file:PATH | fixed:SYM=V,..., not {spec!r}')
+    raise SystemExit(f'--oracle-feed: solana-api[=URL] | file:PATH | fixed:SYM=V,... | board, not {spec!r}')
 
 
 class Reporter:
@@ -128,6 +284,8 @@ class Reporter:
         self.rounds = 0
 
     def once(self):
+        if getattr(self.src, 'per_market', False):
+            return self.once_boards()
         try:
             values = self.src.read()
             if self.error:
@@ -142,7 +300,8 @@ class Reporter:
             o = c.oracle
             if o is None or not o.live:
                 continue
-            got = values.get(c.symbol)
+            # A source names products (RAMX); a quarter's market (RAMX-27Q1) reads its product's value.
+            got = values.get(c.symbol) or values.get(getattr(c, 'product', None) or c.symbol)
             try:
                 o.feed_value(got[0] if got else None, got[1] if got else None)
             except Exception as error:  # noqa: BLE001
@@ -152,6 +311,29 @@ class Reporter:
                 self.last[c.symbol] = got
                 self.log('index-feed', market=c.symbol, source=self.src.name, value=got[0], decimals=DECIMALS,
                          sourceTs=got[1])
+        self.rounds += 1
+
+    def once_boards(self):
+        """Each live market with a board definition: its sources' values, one line each (a heartbeat when none)."""
+        for c in self.chains:
+            o = c.oracle
+            if o is None or not o.live:
+                continue
+            if not getattr(o, 'board', None):
+                o.feed_value(None)        # a heartbeat: no definition, nothing to read for it
+                continue
+            values = self.src.read_market(o.board, log=self.log)
+            try:
+                o.feed_values(values)
+            except Exception as error:  # noqa: BLE001
+                self.log('index-feed-error', market=c.symbol, error=repr(error)[:200])
+                continue
+            moved = {k: v for k, v in values.items() if self.last.get((c.symbol, k)) != v}
+            for k, v in moved.items():
+                self.last[(c.symbol, k)] = v
+            if moved:
+                self.log('index-feed', market=c.symbol, source=self.src.name, values={k: v[0] for k, v in moved.items()},
+                         decimals=DECIMALS, sources=len(values))
         self.rounds += 1
 
     def run(self):
@@ -166,6 +348,15 @@ class Reporter:
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == 'read-board':
+        # What a board definition's sources give now (no chain): python3 index_feed.py read-board FILE
+        src = BoardSource()
+        b = src.board(sys.argv[2])
+        for key, (value, ts) in sorted(src.read_market(sys.argv[2], log=lambda e, **f: print(json.dumps(dict(event=e, **f)))).items()):
+            print(json.dumps(dict(product=b['product'], key=key, value=value, decimals=DECIMALS,
+                                  display=str(Decimal(value).scaleb(-DECIMALS)), sourceTs=ts,
+                                  sourceAgeS=int(time.time()) - ts if ts else None)))
+        return
     if len(sys.argv) != 3 or sys.argv[1] != 'read':
         raise SystemExit(__doc__)
     src = source(sys.argv[2])

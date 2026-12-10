@@ -30,6 +30,7 @@
 // with TC_MAKER_SLOTS (execute_prefixes' slots path is walk_slots_window, which does not check).
 #include "../state_commitment.cuh"
 #include "group.cuh"
+#include <type_traits>
 
 namespace tc::parallel::book {
 constexpr uint32_t LISTS = 2 * TICKS + 1;      // list L < 2*TICKS: levels[L / TICKS][L % TICKS]; 2*TICKS: free

@@ -1,4 +1,7 @@
 #pragma once
+#if TC_SPOT && defined(TC_ENGINE) && TC_ENGINE
+#error "TC_SPOT: the engine's contested matcher (engine/contested.cuh) is not ported to the spot rows yet (docs/markets.md)"
+#endif
 #if TC_CO_CAPACITY_TILES
 #include "capacity_transfer.cuh"
 #if !TC_COLLATERAL || !TC_INDEX_PAR || !TC_CO_MARGIN_BOUND || !TC_CO_PREFIX_SCAN || !TC_CO_CONTESTED || TC_MAKER_SLOTS
@@ -220,11 +223,17 @@ static __device__ __noinline__ bool co_margin_proves(const MarketState* market, 
     const uint32_t ticks = x.side == BID ? x.price : uint32_t(CO_TOP) - x.price;
     atomicAdd((x.side == BID ? bids : asks) + x.account, (unsigned long long)x.qty * ticks);
   }
-  if (max_qty) atomicMax(bids + ACCOUNTS, (unsigned long long)max_qty);
+  const unsigned mask = __activemask();
+  max_qty = __reduce_max_sync(mask, max_qty);
+  const bool cash_op = certified && __any_sync(mask, tight);
+  if ((threadIdx.x & 31) == unsigned(__ffs(mask) - 1)) {
+    if (max_qty) atomicMax(bids + ACCOUNTS, (unsigned long long)max_qty);
+    if (cash_op) atomicOr(asks + ACCOUNTS, 1ull);
+  }
   sync();
   // Cash changes the opening bounds. A certificate for any individual
   // account is only used in a window consisting entirely of book activity.
-  if (certified && any(tight)) {
+  if (certified && asks[ACCOUNTS]) {
     for (uint32_t idx = rank; idx < span; idx += threads) {
       const uint32_t a = active_accounts ? active_accounts[idx] : idx;
       certified[a] = 0;

@@ -21,6 +21,11 @@ enum Admission : uint32_t {
   SCHEME_REFUSED = 19,
   // An SLH_PART with no open backup context to take it (the execution tree's auth.cuh).
   BACKUP_REFUSED = 20
+#if TC_WORM_VM
+  // Worm VM v2's refusal, the execution tree's number (its auth/sessions.cuh; 21 there is UNFUNDED): the reply rows
+  // carry its class and code (tests/core_b_external_api.cuh capture_fields).
+  , WORM_REFUSED = 22
+#endif
 };
 // NO_FREE_SLOT (decided 12 November): a grant with every session slot held
 // by an active session is a market rejection: it takes its position, uses its
@@ -129,7 +134,13 @@ template<uint32_t Roots> struct Genesis {
   uint8_t slh[Roots][SLH_KEY_BYTES];
   // The schemes this market's genesis starts with deprecated (the execution tree's field; read by nothing here).
   uint32_t deprecated, deprecated_pad;
-#if TC_COLLATERAL
+#if TC_SPOT
+  // The spot market at genesis (the execution tree's layout: each root's base and quote, the grid, the faucet flag).
+  uint8_t base[Roots][8], quote[Roots][8];
+  uint8_t grid_lo[8], grid_step[8], grid_lot[8];
+  uint8_t test_faucet;
+  uint8_t spot_pad[7];
+#elif TC_COLLATERAL
   // Collateral at genesis (collateral spec section 4.1: a test network may
   // allocate collateral to accounts; the faucet flag lets deposits credit).
   // Bound by the genesis state's root (the rows and the total), not by the
@@ -389,7 +400,21 @@ TC_FN void init(State<R,S,H>& s, const Genesis<R>& genesis, uint32_t market) {
   static_assert(R && R <= ACCOUNTS && S && H, "nonempty prototype storage and valid account indices");
   s = {};
   market_init(&s.market, market);
-#if TC_COLLATERAL
+#if TC_SPOT
+  {
+    // The spot market's genesis (the execution tree's init).
+    uint64_t base = 0, quote = 0;
+    for (uint32_t a = 0; a < R; ++a) {
+      const uint64_t b = read64(genesis.base[a]), q = read64(genesis.quote[a]);
+      s.market.accounts[a].base = int64_t(b); s.market.accounts[a].quote = int64_t(q);
+      base += b; quote += q;
+    }
+    s.market.total_base = base; s.market.total_quote = quote;
+    s.market.grid_lo = read64(genesis.grid_lo); s.market.grid_step = read64(genesis.grid_step);
+    s.market.grid_lot = read64(genesis.grid_lot);
+    s.market.test_faucet = genesis.test_faucet;
+  }
+#elif TC_COLLATERAL
   {
     uint64_t total = 0;
     for (uint32_t a = 0; a < R; ++a) {

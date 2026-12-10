@@ -46,44 +46,25 @@ static_assert(TC_COLLATERAL && TC_CB_C2_PACK_WORDS && !TC_MAKER_SLOTS &&
 struct ContiguousAccountLeaf {
   const MarketState* market;
   TC_FN void operator()(unsigned group, uint8_t* out) const {
-    static_assert(sizeof(Balance) == 32 && offsetof(Balance, net_lots) == 0 &&
-                  offsetof(Balance, collateral) == 8 && offsetof(Balance, sent) == 16 &&
-                  offsetof(Balance, received) == 24);
-    const char domain[32] = "amoeba/tensor/accounts-leaf/c1";
-    Sha256 hash;
-    sha_init(&hash);
-    sha_update(&hash, domain, 32);
-    hash_u32(hash, group);
-    sha_update(&hash, market->accounts + group * GROUP, GROUP * sizeof(Balance));
-    sha_final(&hash, out);
-  }
-};
-struct PreparedPriceGroupLeaf {
-  const Work* work;
-  unsigned side;
-  TC_FN void operator()(unsigned group, uint8_t* out) const {
-    const auto& payload = work->group_payload[side * LEVEL_GROUPS + group];
-    sha_domain_words(reinterpret_cast<const uint8_t*>(LEVELS_LEAF_DOMAIN_V3),
-                     reinterpret_cast<const uint8_t*>(payload), sizeof(payload), out);
+    accounts_leaf_words(*market, group, out);
   }
 };
 // A single CTA owns this complete tree. Unmarked children retain their parent-bank
 // digests. Each height reads the hashes produced before its CTA barrier.
 template<class Leaf> TC_FN void finish_tree(Tree<64>& tree, bool follows, Leaf leaf) {
-  const uint64_t dirty = follows && tree.built ? tree.dirty[0] : ~uint64_t(0);
-  const unsigned lane = threadIdx.x;
-  if (lane < 64 && ((dirty >> lane) & 1u)) leaf(lane, tree.nodes[64 + lane]);
+  fold_tile(tree, 0, follows && tree.built, leaf);
   __syncthreads();
-  for (unsigned width = 32, span = 2; width; width >>= 1, span <<= 1) {
-    const uint64_t mask = span == 64 ? ~uint64_t(0) : (uint64_t(1) << span) - 1;
-    if (lane < width && ((dirty >> (lane * span)) & mask)) {
-      const unsigned parent = width + lane;
-      tc::consensus::tree_tiles::hash_pair(tree.nodes[2 * parent], tree.nodes[2 * parent + 1],
-                                           tree.nodes[parent]);
-    }
-    __syncthreads();
+  if (!threadIdx.x) {
+    tree.dirty[0] = 0;
+    tree.built = 1;
   }
-  if (!lane) {
+}
+
+TC_FN void finish_tree_prehashed(Tree<64>& tree, bool follows) {
+  const uint64_t bits = follows && tree.built ? tree.dirty[0] : ~uint64_t(0);
+  if (!bits) return;  // already built and clean
+  fold_tile_prehashed(tree, 0, bits);  // final CTA barrier precedes clearing the mask
+  if (!threadIdx.x) {
     tree.dirty[0] = 0;
     tree.built = 1;
   }
@@ -94,30 +75,10 @@ static __device__ __noinline__ void finish_tree_grid(Tree<N>& tree, bool follows
   static_assert(N > 64 && (N & (N - 1)) == 0 && N % 64 == 0);
   const unsigned rank = grid.rank(), stride = grid.size();
   const bool incremental = follows && tree.built;
-  for (unsigned g = rank; g < N; g += stride) {
-    if (!incremental || ((tree.dirty[g / 64] >> (g % 64)) & 1u)) leaf(g, tree.nodes[N + g]);
-  }
+  grid_tree_leaves(tree, incremental, leaf, grid);
   grid.sync();
-  for (unsigned width = N / 2, span = 2; width; width >>= 1, span <<= 1) {
-    for (unsigned i = rank; i < width; i += stride) {
-      bool dirty = !incremental;
-      if (!dirty) {
-        if (span <= 64) {
-          const uint64_t mask = span == 64 ? ~uint64_t(0) : (uint64_t(1) << span) - 1;
-          dirty = ((tree.dirty[(i * span) / 64] >> ((i * span) % 64)) & mask) != 0;
-        } else {
-          const unsigned lo = (i * span) / 64, hi = ((i + 1) * span) / 64;
-          for (unsigned w = lo; w < hi; ++w) {
-            if (tree.dirty[w]) { dirty = true; break; }
-          }
-        }
-      }
-      if (dirty) {
-        const unsigned parent = width + i;
-        tc::consensus::tree_tiles::hash_pair(tree.nodes[2 * parent], tree.nodes[2 * parent + 1],
-                                             tree.nodes[parent]);
-      }
-    }
+  for (unsigned width = N / 2; width; width >>= 1) {
+    grid_tree_layer(tree, width, incremental, grid);
     grid.sync();
   }
   for (unsigned w = rank; w < N / 64; w += stride) tree.dirty[w] = 0;
@@ -235,8 +196,8 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
       const unsigned used = min(CHUNK, work.count[p] - CHUNK * q);
 #if TC_CB_C2_PACK_WORDS
       const unsigned start = 4 * (i + work.records_base[p / GROUP] + work.record_local[p] + q * CHUNK);
-      sha_domain_words(reinterpret_cast<const uint8_t *>(CHUNK_DOMAIN_V3),
-                       reinterpret_cast<const uint8_t *>(work.payload + start), 16 + 16 * used, work.digest(0, i));
+      sha_domain_words_aligned(reinterpret_cast<const uint32_t*>(CHUNK_DOMAIN_V3),
+                               work.payload + start, 4 + 4 * used, work.digest(0, i));
 #else
       chunk_digest_v3(market, p / TICKS, p % TICKS, q, work.chunk_first[i], used, work.digest(0, i));
 #endif
@@ -254,7 +215,7 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
       const auto *left = work.digest(current, base + 2 * q);
       auto *dest = work.digest(current ^ 1, i);
       if (2 * q + 1 < children)
-        sha_domain_words(reinterpret_cast<const uint8_t *>(QUEUE_NODE_DOMAIN_V3), left, 64, dest);
+        sha_fixed_words<16>(QUEUE_NODE_DOMAIN_V3, [&](unsigned j) { return sha_load_be_aligned(left + 4 * j); }, dest);
       else
         copy32(dest, left);
 #else
@@ -288,34 +249,16 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
   }
   grid.sync();
 #endif
-#if TC_CB_DISJOINT_ROOT_FORESTS
-  if (finish) {
-    // group_payload is complete after the preceding grid barrier. These CTAs
-    // write separate trees in the exclusive candidate bank.
-#if TC_MARKET_ACCOUNTS <= 1024
-    if (!blockIdx.x) finish_tree(finish->trees.accounts, !rebuild, ContiguousAccountLeaf{&market});
-    if (blockIdx.x == 1) finish_tree(finish->trees.levels[BID], !rebuild, PreparedPriceGroupLeaf{&work, BID});
-    if (blockIdx.x == 2) finish_tree(finish->trees.levels[ASK], !rebuild, PreparedPriceGroupLeaf{&work, ASK});
-    grid.sync();
-#else
-    if (blockIdx.x == 1) finish_tree(finish->trees.levels[BID], !rebuild, PreparedPriceGroupLeaf{&work, BID});
-    if (blockIdx.x == 2) finish_tree(finish->trees.levels[ASK], !rebuild, PreparedPriceGroupLeaf{&work, ASK});
-    grid.sync();
-    finish_tree_grid(finish->trees.accounts, !rebuild, ContiguousAccountLeaf{&market}, grid);
-    grid.sync();
-#endif
-    if (!rank) kept_name(*finish, market);
-    grid.sync();
-    return;
-  }
-#endif
-  for (unsigned group = rank; group < GROUPS; group += stride) {
+  // Stripe the expensive leaf hashes by CTA even when GROUPS fits in one block.
+  for (unsigned group = grid.task_rank(); group < GROUPS; group += stride) {
     if (!work.dirty[group]) continue;
-    uint8_t *out = work.packed.leaves[group];
+    uint8_t* out = work.packed.leaves[group];
+#if TC_CB_DISJOINT_ROOT_FORESTS
+    if (finish) out = finish->trees.levels[group / LEVEL_GROUPS].nodes[LEVEL_GROUPS + group % LEVEL_GROUPS];
+#endif
 #if TC_CB_C2_PACK_WORDS
-    sha_domain_words(reinterpret_cast<const uint8_t *>(LEVELS_LEAF_DOMAIN_V3),
-                     reinterpret_cast<const uint8_t *>(work.group_payload[group]),
-                     sizeof(work.group_payload[group]), out);
+    sha_domain_words_aligned(reinterpret_cast<const uint32_t*>(LEVELS_LEAF_DOMAIN_V3),
+                             work.group_payload[group], 2 + 9 * GROUP, out);
 #else
     Sha256 h;
     sha_init(&h);
@@ -338,6 +281,34 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
     sha_final(&h, out);
 #endif
   }
+#if TC_CB_DISJOINT_ROOT_FORESTS
+  if (finish) {
+    auto& accounts = finish->trees.accounts;
+    const ContiguousAccountLeaf leaf{&market};
+#if TC_MARKET_ACCOUNTS > 1024
+    if (gridDim.x >= 3 && blockDim.x >= 64) {
+      const bool incremental = !rebuild && accounts.built;
+      for (unsigned t = blockIdx.x; t < ACCOUNT_GROUPS / 64; t += gridDim.x)
+        fold_tile(accounts, t, incremental, leaf);
+      grid.sync();
+      if (blockIdx.x == 0) fold_tile_roots(accounts, incremental);
+    } else {
+      finish_tree_grid(accounts, !rebuild, leaf, grid);
+    }
+#else
+    if (!blockIdx.x) finish_tree(accounts, !rebuild, leaf);
+    grid.sync();
+#endif
+    // The three CTA jobs write disjoint trees, including their bookkeeping.
+    for (unsigned side = 0; side < 2; ++side)
+      if (blockIdx.x == (1 + side) % gridDim.x)
+        finish_tree_prehashed(finish->trees.levels[side], !rebuild);
+    grid.sync();
+    if (!rank) kept_name(*finish, market);
+    grid.sync();
+    return;
+  }
+#endif
   grid.sync();
 }
 } // namespace tc::merkle::chunk_grid

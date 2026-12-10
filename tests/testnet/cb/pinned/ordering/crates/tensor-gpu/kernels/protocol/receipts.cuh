@@ -422,6 +422,12 @@ TC_FN bool receipt_kind_known(uint32_t kind) {
 #if TC_WORM_GUARD
   if (kind == worm::WORM_KIND || kind == worm::PLACE_KIND) return true;
 #endif
+#if TC_WORM_VM
+  // Worm VM v2 (auth_wire.cuh 19-23): parts, registrations, controls and the leader's tick group rows.
+  if (auth::worm_vm_kind(kind)) return true;
+  // WORM_FUND (23): bridged AMBA into an owner's worm-stake funds (docs/worm.md).
+  if (kind == auth::WORM_FUND) return true;
+#endif
   return kind == auth::CASH;
 }
 #endif

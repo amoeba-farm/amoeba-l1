@@ -20,13 +20,16 @@ from service_wire import (
     VALIDATORS, verify_certificate
 )
 from service_market import (
-    carried_roots, credit_of, deprecated_from, Market, oracle_of, Pending, reanchor_recipients, StateMismatch, Term
+    carried_roots, credit_of, deprecated_from, Market, oracle_of, Pending, reanchor_recipients, StateMismatch, Term,
+    transfer_moved, WormVm
 )
 import fixture as F
 import genesis as G
 import bridge as B
 import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the validators
 import service_state as SS  # pinned/bundle/driver: the validators' state exports
+import worm_vm_section as WV  # pinned/bundle/driver: a TC_WORM_VM market's carried v2 bank (Slice 3)
+import spot_state as SP  # pinned/bundle/driver: the AMBA/USDC spot market's export, grid roll and opening
 import oracle_gateway as OG  # this folder: the oracle services beside the validators, settlement
 import multihost as MH  # pinned/bundle/driver: validators on separate hosts, the roster
 
@@ -89,6 +92,15 @@ class ChainTerms:
             # the term before it, whose ticks its positions and resting orders are in; genesis.TERMS only for a market
             # with no term yet.
             opening['terms'] = before['terms']
+        if getattr(self, 'spot', False) and not opening.get('spot'):
+            # A spot chain's first term (service_spot.first_opening): the grid centred on --spot-centre, the opener's
+            # placement (design section 8 question 2), never a feed. Every later term carries its rolled grid.
+            if before is not None:
+                raise RuntimeError(f'term {number}: a later term of the spot market {self.symbol} carries no spot section')
+            if self.spot_centre is None:
+                raise RuntimeError(f'{self.symbol}: a spot chain\'s first term needs --spot-centre (USDC per AMBA)')
+            import service_spot as SPOT
+            opening.update(SPOT.first_opening(G.ACCOUNTS, self.spot_centre, allocation=self.allocation))
         if opening.get('collateral') is None:
             opening['collateral'] = [self.allocation] * G.ACCOUNTS
         if opening.get('keyless_from') is None and number == 1:
@@ -114,11 +126,14 @@ class ChainTerms:
                 # Schemes deprecated at a chain's genesis (docs/keys-and-identity.md): one-way, the later
                 # terms carry them; with Ed25519 deprecated the bootstrap grants Falcon sessions (genesis.py).
                 opening['deprecated'] = int(opening.get('deprecated') or 0) | deprecate
-        if getattr(self.args, 'credit', None) and opening.get('credit_owner') is None:
+        # A spot market (service_spot.py, TC_SPOT) has no credit line or oracle cash: its sink exports neither, so its
+        # opening names neither, whatever the futures markets beside it run (the first card run, 10 December: a spot
+        # term's every export was refused for the credit and oracle words its opening asked the driver for).
+        if getattr(self.args, 'credit', None) and opening.get('credit_owner') is None and not self.spot:
             # The credit pool (docs/markets.md): the house worm's account may borrow; the
             # line starts at 0 and comes by the pool's imports. Later terms carry it from the validators' export.
             opening.update(credit_owner=self.args.house_worm, credit_limit=0, short_d=0, short_r=0)
-        if getattr(self.args, 'oracle_cash', False) and opening.get('oracle_in') is None:
+        if getattr(self.args, 'oracle_cash', False) and opening.get('oracle_in') is None and not self.spot:
             # Oracle cash (docs/oracle.md; a TC_ORACLE_CASH bundle): the two totals start at 0 in a
             # chain's first term with them; later terms carry them from the validators' export.
             opening.update(oracle_in=0, oracle_out=0)
@@ -409,9 +424,9 @@ class ChainTerms:
                 # registry names (a re-anchor since the others activated), and it moves no transfers until released.
                 self.hub.shared.configure(self,term,self.hub.fixture_transfer_keys)
                 env['TC_TRANSFER_PUBLIC_ROWS'] = str(term.run_dir / 'certified-rows')
-                if self.args.fake_chain:
-                    env['TC_TERM_MARKET_TRANSFER'] = '1' if term.market.transfer else '0'
-            config = self.bridge_config()
+            if getattr(self.hub, 'shared', None) and self.args.fake_chain:
+                env['TC_TERM_MARKET_TRANSFER'] = '1' if term.market.transfer else '0'   # held ones too
+            config = self.bridge_config(manifest)
             if getattr(self.args, 'market_transfer', None):
                 if bool(manifest.get('marketTransfer')) != (env.get('TC_TERM_MARKET_TRANSFER') == '1'):
                     raise ValueError('this term needs the bundle for its certified opening format')
@@ -419,6 +434,11 @@ class ChainTerms:
                     registry = BV.parse_group(self.args.market_transfer.read_bytes())
                     if registry['home'] != self.hub.chains[0].market_id:
                         raise ValueError('the first configured market must be home at activation')
+                    env['TC_TERM_TRANSFER_ACTIVATION'] = str(self.args.market_transfer.resolve())
+                elif self.transfer_upgrade(manifest) is not None:
+                    # An activated chain whose approved registry has grown (docs/markets.md
+                    # section 2a): its validators sign the successor opening with G' at this term's end (the driver's
+                    # tc_live_sink_upgrade_transfer for a v7 predecessor; fake_chain.py sign_end).
                     env['TC_TERM_TRANSFER_ACTIVATION'] = str(self.args.market_transfer.resolve())
             (directory / 'bridge-config.json').write_text(json.dumps(config))
             env['TC_BRIDGE_CONFIG'] = str(directory / 'bridge-config.json')
@@ -441,11 +461,7 @@ class ChainTerms:
         term.proc = subprocess.Popen(command, cwd=driver, env=env, stdout=log, stderr=subprocess.STDOUT,
                                      start_new_session=True)
         (self.root / 'term.pid').write_text(str(term.proc.pid))
-        with self.hub.lock:
-            self.term = term
-            self.nonces = {}
-            self.pending = {}
-            self.reset_queues()
+        self.install_term(term)
         deadline = time.monotonic() + self.args.start_timeout
         while not (term.run_dir / 'public-0.json').exists() or len(list(term.run_dir.glob('ready-*'))) < 5:
             if term.proc.poll() is not None:
@@ -531,7 +547,43 @@ class ChainTerms:
             self.oracle.on_term_open(term)
         self.hub.bump()
 
-    def bridge_config(self):
+    def transfer_upgrade(self, manifest):
+        """The approved registry G' (--market-transfer) when the term `manifest` opens is on an older registry G that G'
+        upgrades (docs/markets.md: only additions; bridge_validators.group_upgrade
+        refuses anything else, and the service then refuses the term): its end takes G'. None when the term is not
+        activated, is held, or already runs on G'."""
+        approved = getattr(self.args, 'market_transfer', None)
+        transfer = manifest.get('marketTransfer')
+        if not approved or not transfer or self.symbol in (getattr(self.args, 'transfer_hold', None) or ()):
+            return None
+        group, running = approved.read_bytes(), bytes.fromhex(transfer['group'])
+        if group == running:
+            return None
+        BV.group_upgrade(running, group)
+        return group
+
+    def install_term(self, term):
+        """Replies and requests go to `term` from here on (its process has just started).
+
+        A rollover requested before this point belonged to the previous term, and that term's end has answered it, so
+        the request is cleared here. ChainLink.commit asks for the ranges-low rollover on every reply while a term's
+        ranges are low, including the replies and certificates that arrive while that term is ending (after
+        supervise has cleared the request). Without this clear, the next term ended as soon as it opened. The 9
+        December card run showed it: every term after a ranges-low term ended at its term-open, with two ranges
+        (position 1,026). An admin rollover posted while a term ends is likewise answered by that end.
+        Commit takes the hub lock to read self.term, so any request made after this swap belongs to `term`; that
+        includes the shared-USDC activation's rollover at term open."""
+        with self.hub.lock:
+            self.term = term
+            self.nonces = {}
+            self.pending = {}
+            self.reset_queues()
+            self.rollover_wanted.clear()
+
+    def bridge_config(self, manifest):
+        """The validators' bridge configuration for the term `manifest` opens. Its chainId is the chain that term's
+        requests and withdraw facts sign (its manifest's), not bridge.chain_id: while a term starts, the running term
+        is still the previous one (another chain across a re-anchor) or, the first term after a restart, none."""
         bridge, args = self.hub.bridge, self.args
         if args.bridge_sources:
             sources = args.bridge_sources.split(',')
@@ -542,7 +594,10 @@ class ChainTerms:
         else:
             sources = ['rpc:' + bridge.source.rpc_spec] * 4
         group = {}
-        if getattr(args, 'market_transfer', None):
+        held = self.symbol in (getattr(args, 'transfer_hold', None) or ())
+        # A held market's base-format term names no registry; the stand-in's TEST registry may not exist yet then
+        # (SharedUsdc.configure makes it from the unheld markets' first terms).
+        if getattr(args, 'market_transfer', None) and (not held or args.market_transfer.exists()):
             raw = args.market_transfer.read_bytes()
             registry = BV.parse_group(raw)
             roster, threshold = bridge.attesters()
@@ -553,11 +608,30 @@ class ChainTerms:
                 cluster = BV.b58encode(BV.sha(b'FAKE Solana genesis'))
             if cluster and BV.b58encode(registry['genesis']) != cluster:
                 raise ValueError('transfer group names another Solana cluster')
-            group['transferGroup'] = BV.sha(raw).hex()
+            # The registry the term's opening names (its board's peers): the approved one, or for an activated chain
+            # still on the registry it upgrades, that one, with the upgrade its end signs (transfer_upgrade).
+            upgrade = self.transfer_upgrade(manifest)
+            group['transferGroup'] = BV.sha(bytes.fromhex(manifest['marketTransfer']['group']) if upgrade else raw).hex()
+            if upgrade is not None:
+                group['transferUpgrade'] = BV.sha(upgrade).hex()
+        # Worm stake from bridged AMBA (docs/worm.md): a VM-on market's validators also observe
+        # the AMBA ledgers and release FUNDS_OUT from the AMBA vault, the AMBA mint the sink's config[96..128]
+        # (core_b_bridge_board.cuh CONFIG_BYTES 128). Named only where the bridge's source has an AMBA mint.
+        amba = {}
+        if getattr(self, 'worm_vm_spec', None) or manifest.get('worm_vm') or manifest.get('spot'):
+            # The spot market's base side too (service_spot.py): its validators observe AMBA ledgers (kind 23's form,
+            # into the base; "spot": also the keys waiting in keyless slots, AMBA opening deposits) and release a CASH
+            # withdraw of AMBA from the AMBA vault.
+            try:
+                amba['ambaMint'] = bridge.source.mint('AMBA').hex()
+            except (KeyError, ValueError):
+                pass
+            if manifest.get('spot'):
+                amba['spot'] = True
         # Mainnet: four providers (mainnet_source_refusals), and each observer offers a deposit only when a second
         # provider returns the same Ledger bytes (bridge_validators.Observer, crossCheck).
-        return dict(chainId=bridge.chain_id(self).hex(), program=bridge.source.program().hex(), **group,
-                    mint=bridge.source.mint(B.MARKET_ASSET).hex(), sources=sources,
+        return dict(chainId=BV.term_chain(manifest).hex(), program=bridge.source.program().hex(), **group,
+                    mint=bridge.source.mint(B.MARKET_ASSET).hex(), **amba, sources=sources,
                     pollS=2.0 if args.bridge.startswith('fake:') else 6.0,
                     **({'crossCheck': True} if args.bridge.startswith('mainnet:') else {}))
 
@@ -725,10 +799,14 @@ class ChainTerms:
         else:
             verdict = SS.recovery_verdict(run, weights)
         checkpoint, from_opening = None, False
-        if verdict['status'] == 'lost' and 'marketTransfer' not in manifest and getattr(self.args, 'recover_checkpoint', False):
+        held = self.symbol in (getattr(self.args, 'transfer_hold', None) or ())
+        if verdict['status'] == 'lost' and ('marketTransfer' not in manifest or held) and \
+                getattr(self.args, 'recover_checkpoint', False):
             # The manual fallback after a whole-box power loss (docs/runtime.md): no quorum of validators left the
             # term's state, so the operator opens the next chain from
             # the newest checkpoint a quorum certified. What was final after it is lost; it is logged, not refused.
+            # A transfer market (v7) only when held (--transfer-hold): the new chain's id is in no transfer registry,
+            # so it reopens on the base format, which resume_point allows only when no transfer ever moved.
             checkpoint = self.checkpoint_state(directory, manifest, run, weights)
             if checkpoint is not None and checkpoint['status'] in ('recovered', 'mismatch'):
                 verdict = checkpoint
@@ -764,7 +842,10 @@ class ChainTerms:
         chain = None
         if verdict['status'] in ('agreed', 'recovered') and verdict['raw'] is not None:
             group = manifest.get('marketTransfer')
-            if bool(group) != (header['format'] == SS.FORMAT_V7):
+            # A spot export keeps its format with a transfer section (spot_state.py): its header names the section.
+            sectioned = bool(header.get('transferGroup')) if header['format'] == SS.FORMAT_SPOT else \
+                header['format'] == SS.FORMAT_V7
+            if bool(group) != sectioned:
                 raise StateMismatch('transfer profile changed within the term', dict(state, halt='state-mismatch'))
             chain = SS.parse(verdict['raw'], header['accounts'], G.ACCOUNTS, market=manifest['market'],
                              group=bytes.fromhex(group['group']) if group else None)
@@ -820,7 +901,7 @@ class ChainTerms:
             self.log('state-lost', term=manifest['term'], validators=verdict['present'], reason=reason)
             (directory / 'state-lost.json').write_text(json.dumps(state) + '\n')
             raise StateMismatch(reason, state)
-        mark, k = market.mark() or 0, market.book.k
+        mark, k = market.mark() or 0, getattr(market.book, 'k', 0)      # (a spot book has no k: never settled)
         link = None
         if chain is not None:
             raw = verdict['raw']
@@ -830,6 +911,13 @@ class ChainTerms:
                                                               weights, state)
             rows, resting = chain['rows'], chain['resting']
             cursors, sessions, opened = chain['cursors'], chain['sessions'], chain['opened']
+            # A TC_WORM_VM market's v2 bank (Slice 3): its section as the validators exported it, carried into the
+            # next opening (staged parts and the open tick group are not in it: term-local).
+            chain_vm = chain.get('worm_vm')
+            if chain_vm is None and manifest.get('worm_vm'):
+                raise StateMismatch('the export of a market with a v2 bank carries none',
+                                    dict(state, source='none', agreed=False, halt='state-mismatch',
+                                         firstDifference='the export carries no v2 bank'))
             settlement = chain.get('settlement')      # the market's phase and record (export v4; None: Open)
             credit = credit_of(chain)                 # a TC_CREDIT market's line (docs/markets.md)
             if credit is None and credit_of(manifest) is not None:
@@ -846,9 +934,11 @@ class ChainTerms:
             state.update(source=source, sha256=header['sha256'], position=header['position'], node=header['node'],
                          stateRoot=header['state_root'])
             replay = market.state_words(header['accounts'])
-            state['replayMatches'] = raw == replay
-            if raw != replay:
-                state['replayFirstDifference'] = SS.first_word_difference(raw, replay, header['accounts'])
+            # The gateway's replay holds no v2 bank: it is compared with the export's words before the v2 section.
+            words_only = WV.split(raw)[0]
+            state['replayMatches'] = words_only == replay
+            if words_only != replay:
+                state['replayFirstDifference'] = SS.first_word_difference(words_only, replay, header['accounts'])
                 self.log('replay-mismatch', term=manifest['term'], first_difference=state['replayFirstDifference'])
             if source == 'recovered' or state['stopped']:
                 self.log('state-recovered', term=manifest['term'], validators=verdict['validators'],
@@ -857,10 +947,12 @@ class ChainTerms:
             # Nothing executed by a quorum: the next term replaces this one: the same opening, after the same previous
             # term and anchor, proved by the same statements (this term's own link).
             m = manifest
-            rows = [[n, c, s_, r] for n, c, s_, r in zip(m['net'], m['collateral'], m['sent'], m['received'],
-                                                          strict=True)]
+            rows = (SP.rows_of(m) if m.get('spot') else
+                    [[n, c, s_, r] for n, c, s_, r in zip(m['net'], m['collateral'], m['sent'], m['received'],
+                                                          strict=True)])
             resting, cursors, sessions = m.get('resting') or [], m.get('cursors') or {}, m.get('sessions') or []
             opened = {}
+            chain_vm = m.get('worm_vm')               # the replaced term's own carried v2 bank (none: none)
             settlement = m.get('settlement')
             credit = credit_of(m)
             oracle = oracle_of(m)
@@ -879,9 +971,38 @@ class ChainTerms:
             successor = (chain or manifest).get('marketTransfer')
             if (successor is None and link and getattr(self.args, 'market_transfer', None) and
                     self.symbol not in (getattr(self.args, 'transfer_hold', None) or ())):   # a held market did not activate
-                successor = SS.initial_transfer(self.args.market_transfer.read_bytes(), 6 if oracle else 5 if credit else 4)
-            opening = dict(collateral=[r[1] for r in rows], net=[r[0] for r in rows], received=[r[3] for r in rows],
-                           sent=[r[2] for r in rows], resting=resting, chain=carried,
+                successor = SS.initial_transfer(self.args.market_transfer.read_bytes(),
+                                                SP.TRANSFER_BASE if manifest.get('spot') else 6 if oracle else 5 if credit
+                                                else 4)
+            elif successor is not None and chain is not None and link and (upgrade := self.transfer_upgrade(manifest)):
+                # The end statements signed the successor with the upgraded registry (end_link checked them).
+                successor = SS.upgrade_transfer(successor, upgrade)
+                self.log('transfer-registry-upgraded', term=manifest['term'] + 1, groupId=BV.sha(upgrade).hex(),
+                         added=[m for m, _, _ in BV.parse_group(upgrade)['peers']
+                                if m not in {lane['marketId'] for lane in manifest['marketTransfer']['lanes']}])
+            economics = dict(collateral=[r[1] for r in rows], net=[r[0] for r in rows], received=[r[3] for r in rows],
+                             sent=[r[2] for r in rows], resting=resting)
+            if manifest.get('spot'):
+                # The spot market (service_spot.py): the quote side in the futures' columns, the base side and the
+                # grid in `spot`; the grid rolled at this end from the export the validators signed (spot_state.roll,
+                # design section 3), or, when nothing executed, this term's own opening again (its statements signed it).
+                if chain is not None:
+                    fields, dropped = SP.next_opening(chain)
+                else:
+                    fields, dropped = {k: manifest[k] for k in ('collateral', 'net', 'received', 'sent', 'spot')}, []
+                    fields['resting'] = resting
+                economics = dict(collateral=fields['collateral'], net=fields['net'], received=fields['received'],
+                                 sent=fields['sent'], resting=fields['resting'], spot=fields['spot'],
+                                 spotDropped=dropped)
+                if fields['spot']['grid'] != manifest['spot']['grid']:
+                    self.log('spot-grid-rolled', term=manifest['term'] + 1, grid=fields['spot']['grid'],
+                             before=manifest['spot']['grid'])
+                if dropped:
+                    # Orders the new grid has no tick for: not placed; their owners' free rose by what they reserved.
+                    self.log('spot-orders-not-placed', term=manifest['term'] + 1,
+                             orders=[dict(account=o['account'], position=o['position'], side=o['side'],
+                                          price=o['price'], remaining=o['remaining']) for o in dropped])
+            opening = dict(**economics, chain=carried,
                            executed=executed, cursors=cursors, sessions=sessions,
                            keyless_from=manifest.get('keyless_from'),
                            chain_nonce=manifest.get('chain_nonce'), service_root=manifest.get('service_root'),
@@ -890,14 +1011,18 @@ class ChainTerms:
                            **carried_roots(manifest, chain if chain is not None else dict(opened=opened),
                                            authority=authority_bytes,
                                            chain_id=bytes.fromhex(carried) if carried else None),
-                           **({'deprecated': deprecated} if (deprecated := (chain or manifest).get('deprecated')) else {}))
+                           **({'deprecated': deprecated} if (deprecated := (chain or manifest).get('deprecated')) else {}),
+                           **({'worm_vm': chain_vm} if chain_vm else {}))
         else:
             # A sink without the opening (no TC_SERVICE_OPENING): positions settled into collateral at the last trade
             # price; the book, the authority and the chain id do not carry (every term is a chain of its own).
             opening = dict(collateral=[r[1] + r[0] * mark * k for r in rows], net=[0] * len(rows), received=None,
                            sent=None, resting=[])
         with self.hub.lock:
-            self.last_counters = ([r[3] for r in rows], [r[2] for r in rows])
+            if manifest.get('spot'):
+                self.last_counters = ([r[SP.QUOTE_RECEIVED] for r in rows], [r[SP.QUOTE_SENT] for r in rows])
+            else:
+                self.last_counters = ([r[3] for r in rows], [r[2] for r in rows])
         return opening, anchor, state, link
 
     def checkpoint_state(self, directory, manifest, run, weights):
@@ -948,7 +1073,8 @@ class ChainTerms:
         held = self.symbol in (getattr(self.args, 'transfer_hold', None) or ())
         activation = approved.read_bytes() if approved and 'marketTransfer' not in manifest and not held else None
         export_hash = SS.opening_hash_of_export(raw, header['accounts'], G.ACCOUNTS, chain, self.test_faucet,
-                                                bridge_recipients=br or None, deprecated=deprecated, activation=activation)
+                                                bridge_recipients=br or None, deprecated=deprecated, activation=activation,
+                                                upgrade=self.transfer_upgrade(manifest))
         good, other = [], []
         for v in validators:
             if v not in statements:
@@ -1088,6 +1214,9 @@ class ChainTerms:
                 raise SystemExit(f'{last}: the state has {len(end["collateral"])} accounts, the bundles {G.ACCOUNTS}')
             grow = G.ACCOUNTS - len(end['collateral'])
             lists = [None if v is None else v + [self.allocation if i == 0 else 0] * grow for i, v in enumerate(lists)]
+            if end.get('spot'):        # a spot market's base side grows with its rows
+                end = dict(end, spot=dict(end['spot'], **{k: end['spot'][k] + [0] * grow
+                                                          for k in ('base', 'baseReceived', 'baseSent')}))
             self.log('accounts-grown', term=end['term'], accounts=G.ACCOUNTS, before=G.ACCOUNTS - grow)
         collateral, net, received, sent = lists
         if received is not None:
@@ -1104,6 +1233,25 @@ class ChainTerms:
                              firstDifference='the last term end carries no term-end statements: start with --reanchor-chain to open a new chain from it')
                 self.last_state = dict(state, term=end['term'])
                 raise StateMismatch(state['firstDifference'], state)
+            transfer = end.get('marketTransfer')
+            if transfer is not None:
+                # A transfer market's new chain (the shared-USDC spec, "Transition": a new chain starts in its base
+                # format): its lanes and registry name the old chain id, which the new chain does not have, so no sink
+                # could open it with the section. A held market (--transfer-hold) that moved nothing between markets
+                # (every lane zero, no par) opens on the base format; it activates again only with a registry that
+                # names its new chain. Otherwise it halts: dropping a lane that moved would lose that money.
+                moved = transfer_moved(transfer)
+                if moved or self.symbol not in (getattr(self.args, 'transfer_hold', None) or ()):
+                    reason = (f'a re-anchored transfer market cannot leave its transfer section: {moved}' if moved else
+                              'a re-anchored transfer market opens on the base format only when held: start with '
+                              f'--transfer-hold {self.symbol}')
+                    state = dict(source='none', halt='opening-unprovable', agreed=False, firstDifference=reason)
+                    self.last_state = dict(state, term=end['term'])
+                    raise StateMismatch(reason, state)
+                end = {k: v for k, v in end.items() if k != 'marketTransfer'}
+                self.log('transfer-section-dropped', term=end['term'] + 1,
+                         group=hashlib.sha256(bytes.fromhex(transfer.get('group') or '')).hexdigest(),
+                         lanes=[lane['marketId'] for lane in transfer.get('lanes') or ()])
             self.log('chain-re-anchored', term=end['term'] + 1, old_chain=end.get('chain'))
             # Bridged money stays reachable (docs/bridge.md): an
             # account's Solana recipient names the chain id, and the new chain has another. Every keyed account that
@@ -1129,7 +1277,8 @@ class ChainTerms:
                        chain=end.get('chain'), executed=end.get('executed', end.get('end_position') or 0),
                        cursors=end.get('cursors') or {}, sessions=end.get('sessions') or [],
                        keyless_from=end.get('keyless_from'), opened=end.get('opened') or {},
-                       **{k: end[k] for k in ('changed', 'root_slh', 'deprecated', 'bridge_recipients', 'marketTransfer') if end.get(k)},
+                       **{k: end[k] for k in ('changed', 'root_slh', 'deprecated', 'bridge_recipients', 'marketTransfer',
+                                              'worm_vm', 'spot', 'spotDropped') if end.get(k)},
                        chain_nonce=end.get('chain_nonce'), service_root=end.get('service_root'),
                        settlement=end.get('settlement'), **(credit_of(end) or {}), **(oracle_of(end) or {}))
         return end['term'] + 1, opening, previous, anchor, end.get('mark'), link
@@ -1140,6 +1289,15 @@ class ChainTerms:
         the positions between them are other clients' (skipped, as the live replay skips them)."""
         manifest = json.loads((directory / 'genesis' / 'manifest.json').read_text())
         market = Market.of(manifest)
+        if manifest.get('worm_vm'):
+            # A term that opened with a carried v2 bank (Slice 3): the replay's view starts from it, as the live one
+            # does (ChainLink.worm_vm_model), so the gateway's bank survives a rollover and a restart. A section it
+            # cannot read leaves an empty view (carryError), never a stop.
+            try:
+                market.worm_vm = WormVm.from_carried(manifest['worm_vm'], manifest.get('market'))
+            except (ImportError, ValueError, KeyError, TypeError, struct.error) as error:
+                market.worm_vm = WormVm()
+                market.worm_vm.carry_error = str(error) or type(error).__name__
         if (directory / 'worm-slots.json').exists():
             from house_worm import install_from        # a term the house worm quoted in (TC_WORM_GUARD)
             install_from(directory, market, manifest)
@@ -1157,5 +1315,5 @@ class ChainTerms:
         if not end.exists():
             return None
         summary = {k: v for k, v in json.loads(end.read_text()).items()
-                   if k not in ('collateral', 'net', 'received', 'sent', 'resting', 'anchor')}
+                   if k not in ('collateral', 'net', 'received', 'sent', 'resting', 'anchor', 'spot')}
         return dict(summary, fills=self.replay_market(directory, open_clients=self.open_clients).fills)
