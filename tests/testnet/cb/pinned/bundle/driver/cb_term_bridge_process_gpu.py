@@ -190,6 +190,9 @@ def endpoint(args):
                 os.environ.setdefault(k, val)
     with Gpu(args.cubin) as gpu, Bridge(args.bridge, gpu.context, ports, bind=bridge_bind, cpu=rx_cpu,
                                         out_mode=out_mode, out_capacity=capacity, in_capacity=inbound) as service:
+        # Host idle (host_idle.py): the driver's polling threads share this bridge library's activity clock.
+        import host_idle
+        host_idle.use(service.lib)
         if api_sockets > 1:
             # Only this bridge's API ring: the leader's transmit-only child bridges open one socket each.
             for name in ('TC_BRIDGE_RX_STRIPES', 'TC_BRIDGE_STRIPE_RING', 'TC_BRIDGE_RX_REUSEPORT'):

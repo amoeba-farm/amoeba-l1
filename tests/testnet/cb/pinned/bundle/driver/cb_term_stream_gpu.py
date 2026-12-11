@@ -18,6 +18,7 @@ import time
 
 from cb_term_bridge_gpu import expected_roots, stored_footer
 from gpu_fixture_driver import U32, U64
+import host_idle
 
 
 # This file is the entry point; its code is split by topic into the modules below (tensor/release/docs/code-map.md).
@@ -1310,6 +1311,10 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
                                          recheck_ns=bulk_idle_us * 1000)
         cleanup.callback(bulk_worker.close)
     stop_began = stop_change = stop_seen = None
+    # Host idle (host_idle.py): while this process moves datagrams or the card progresses, the turns run back to
+    # back as before (or with the explicit TC_TERM_LIVE_POLL_SLEEP_US / observer quiet sleeps); once it has been
+    # quiet for the spin window, the loop waits for activity (or the wait ladder's step) before its next turn.
+    idle_gate = host_idle.gate(host_idle.TURN)
     stop_poll = 0.0
     if service:
         SERVICE_STOP.phase = 'loop'
@@ -1496,9 +1501,27 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
                 if funded:
                     sink = dict(rows=len(funded.rows), submitted=getattr(funded, 'submitted_drains', None),
                                 retired=getattr(funded, 'retired_drains', None), pending=bool(getattr(funded, 'pending', None)))
+                # Host idle (host_idle.py): this process's waits by loop, and which progress words ended quiet spells.
+                idle_now = host_idle.stats() if idle_gate is not None else None
+                if idle_now is not None:
+                    idle_now['turn_progress_changes'] = idle_gate.changed
+                    # The receive side, for a datagram lost before the card (card run 12101704): the receive thread's
+                    # longest gap between passes, per inbound ring the kernel's drops on its sockets, their fullest
+                    # queue, and the card's longest consumption stall.
+                    try:
+                        d1, d2 = bridge.rx_diag(), bridge.rx_diag2()
+                        idle_now['rx'] = dict(pass_gap_max_us=d1['pass_gap_max_us'],     # the receive thread's
+                                              pass_gaps_over_ms=d1['pass_gaps_over_ms'],  # longest absence
+                                              socket_capacity=[r['capacity'] for r in d1['rings']],
+                                              kernel_drops=[r['kernel_drops'] for r in d1['rings']],
+                                              queue_high_bytes=[r['queue_high_bytes'] for r in d1['rings']],
+                                              card_stall_ms=[round(r['card_stall_ns'] / 1e6, 1) for r in d2['rings']],
+                                              in_full_stops=bridge.counters().get('in_full_stops'))
+                    except (AttributeError, RuntimeError, KeyError):
+                        pass
                 host_files.post(dict(t=round(time.time(), 3), row=row, tips=local_tips,
                                      in_use=int(progress[18]) if compact_poll else None,
-                                     finished=finished, sink=sink, disk=disk))
+                                     finished=finished, sink=sink, disk=disk, host_idle=idle_now))
         # The ordinary progress snapshot already carries the GPU's range limit.
         # Read the terminal accounting once the finite leader trims its spares
         # or exhausts them. Keep synchronous status kernels off the live path.
@@ -2033,6 +2056,12 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
                 audit['bridge_tx'] = {name: x.tx_diag() for name, x in
                                       (('main', bridge), ('bulk', child), ('reply', reply_bridge)) if x}
             audit['main_loop'] = dict(loop_diag, phases=loop_phases, launch_gaps=launch_gaps)
+            idle_stats = host_idle.stats()   # host idle (host_idle.py): this process's waits by loop
+            if idle_stats is not None:
+                audit['host_idle'] = dict(idle_stats, turn_waits=idle_gate.waits if idle_gate else None,
+                                          turn_woken=idle_gate.woken if idle_gate else None,
+                                          turn_progress_changes=idle_gate.changed if idle_gate else None,
+                                          timeline=host_idle.timeline())
             if funded and role < 4:
                 try:
                     gpu.run('tc_term_funded_body_rx_diag', scratch)
@@ -2366,7 +2395,11 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
                 except RuntimeError:
                     pass
             raise RuntimeError(f'stream endpoint {role} timed out: {row}; bodies={list(counts[:8])}; bridge: {bridge.counters()}; recovery={recovery_counts}')
-        if observer_quiet_us:
+        if (idle_gate is not None and time.monotonic_ns() - idle_gate.last.value >= idle_gate.half_ns
+                and idle_gate.rest(progress)):
+            if observer_quiet_us:
+                observer_idle_turns += 1
+        elif observer_quiet_us:
             # The bridge reports only opaque DMA progress. Work already on
             # the device still gets a fresh lease after the bounded timer.
             if finished or bridge.counters()['copied_in'] <= row[13]:

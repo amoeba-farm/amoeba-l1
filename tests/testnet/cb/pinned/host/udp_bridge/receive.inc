@@ -158,6 +158,9 @@ void commit(Bridge* b, InRing& r, uint64_t n) {
   r.filled += n;
   if (b->copier) {
     r.staged.store(r.filled, std::memory_order_release);
+    // Host idle (idle.inc): a sleeping copier wakes now. Only when something sleeps (one load on a busy process): this
+    // pass's own note, after it, refreshes the clock and closes the race with a copier just going to sleep.
+    if (idle::hub().words[1].load(std::memory_order_relaxed)) idle::note(now_ns());
     return;
   }
   timed_push(b, r, n);

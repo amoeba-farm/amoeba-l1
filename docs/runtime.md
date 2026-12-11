@@ -159,6 +159,12 @@ between the GPU's rings and UDP sockets.
   memory itself, is built into the bundle but off in production (`TC_TERM_RX_MAPPED` unset).
 - A test-only impairment layer (loss, delay, duplication, reordering, cut peers) exists only under
   `-DTC_BRIDGE_IMPAIR`, which no production build sets.
+- Host idle (`udp_bridge/idle.inc`, `driver/host_idle.py`): the bridge's
+  threads poll while their process moved anything within the last 10 ms (`TC_HOST_IDLE_SPIN_US`), as they always
+  did; after that they sleep on their sockets and a wake descriptor that any activity in the process writes. The
+  driver's service loop shares the same activity clock; its CUDA launch workers poll as before unless
+  `TC_HOST_IDLE_WORKER=1` (they watch counters the card writes, which nothing notes). `TC_HOST_IDLE=0` keeps
+  everything polling.
 
 ### 3.2 Vote file writer (`nodisk_vote.c`, built as `libnodisk-vote.so`)
 
@@ -168,7 +174,8 @@ Production runs with **no disk on the voting path** (`TC_TERM_NODISK=1`). Every 
    `written` counter. It has already acknowledged, signed and sent the vote. It never waits for the writer.
 2. A background thread copies the slots in sequence order into a preallocated file, `vote-slots.bin`, with
    `RWF_DSYNC` writes and a readback. It publishes how far it got (`completed`), which is read only as a lag
-   diagnostic.
+   diagnostic. It looks for new records every 25 us while they arrive and, after 10 ms without one, less and less
+   often, down to every millisecond.
 3. The file is a ring of the same number of records. If the card laps a record before the thread copies it,
    that record is a gap in the file (header word 10, `gaps`), not a wait. A disk error is counted
    (`write_errors`, header word 13) and the writer goes on. Only a protocol fault (a sequence out of order, an

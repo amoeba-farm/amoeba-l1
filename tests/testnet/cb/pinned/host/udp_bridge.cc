@@ -16,6 +16,11 @@
 // outbound datagrams (a cut also drops inbound datagrams from that peer). Hosts that run in
 // containers have no tc netem; this stands in for it.
 //
+// Host idle (udp_bridge/idle.inc): every thread here polls while its process moved
+// anything within the last 10 ms, then sleeps on its sockets and a wake descriptor that any activity in the process
+// writes (TC_HOST_IDLE=0: polling always, as before). Thread names: bridge-io, bridge-rx, bridge-tx, bridge-txchild,
+// bridge-copy, bridge-peer, bridge-relay, bridge-relayhb.
+//
 // Receive side (all off unless the environment asks):
 // - TC_BRIDGE_RX_STRIPES=S: ring TC_BRIDGE_STRIPE_RING (default 1, the body lane) reads S sockets,
 //   each on its own port (tc_bridge_stripe_ports). The sending card chooses the port of every
@@ -54,6 +59,8 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -85,6 +92,8 @@ static_assert(TC_RX_SLOT_BYTES == TC_WIRE_RECORD_BYTES, "a mapped slot is a devi
 namespace {
 
 #include "udp_bridge/bridge_state.inc"
+
+#include "udp_bridge/idle.inc"
 
 #include "udp_bridge/receive.inc"
 

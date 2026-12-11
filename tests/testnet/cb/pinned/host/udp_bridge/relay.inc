@@ -107,6 +107,7 @@ uint64_t relay_frag_hash(const uint8_t* body_id, uint32_t frag_idx, uint8_t dst_
 
 void* relay_leader_hb_worker(void* arg) {
   Bridge* b = static_cast<Bridge*>(arg);
+  pthread_setname_np(pthread_self(), "bridge-relayhb");
   auto& rl = b->relay;
   uint8_t buf[64];
   while (!rl.stop.load(std::memory_order_relaxed)) {
@@ -149,6 +150,7 @@ bool relay_follower_push_local(Bridge* b, const uint8_t* frame, uint32_t flen, c
   if (flen >= 42 && relay_get32(slot.bytes + 30) != uint32_t(rl.self_id) + 1u)
     relay_patch_dst(slot.bytes, uint32_t(rl.self_id) + 1u);
   rl.in_head.store(head + 1, std::memory_order_release);
+  idle::note(now_ns());  // host idle: the bridge thread that drains this ring wakes now (idle.inc)
   return true;
 }
 
@@ -195,6 +197,7 @@ void relay_flush_fwd(Bridge* b, Out* o, unsigned n) {
 
 void* relay_follower_rx_worker(void* arg) {
   Bridge* b = static_cast<Bridge*>(arg);
+  pthread_setname_np(pthread_self(), "bridge-relay");
   auto& rl = b->relay;
   constexpr unsigned RBATCH = 16;
   constexpr size_t RBUF = 65536;
@@ -213,6 +216,11 @@ void* relay_follower_rx_worker(void* arg) {
   uint8_t fwd_buf[TC_WIRE_FRAME_MAX];
   uint64_t last_hb = 0;
   unsigned idle = 0;
+  // Host idle (idle.inc): once the process is quiet, the 20 us naps become a wait on the relay socket (the
+  // heartbeat, every 100 ms, is sent after at most the longest wait, TC_HOST_IDLE_RELAY_MAX_US, default 20 ms).
+  idle::Backoff idle_rest(idle::RELAY);
+  auto relay_fd = [&rl](pollfd* out, uint64_t&) -> int { out[0] = {rl.fd, POLLIN, 0}; return 1; };
+  auto stopping = [&rl] { return rl.stop.load(std::memory_order_relaxed); };
 
   auto flush_peer_fwd = [&](unsigned p) {
     const unsigned cnt = fwd_cnt[p];
@@ -266,13 +274,14 @@ void* relay_follower_rx_worker(void* arg) {
 #if defined(__x86_64__) || defined(__i386__)
         _mm_pause();
 #endif
-      } else {
+      } else if (idle_rest.rest(now, relay_fd, stopping) == idle::Phase::hot) {
         timespec ts{0, 20000};  // 20 us idle sleep
         nanosleep(&ts, nullptr);
       }
       continue;
     }
     idle = 0;
+    idle_rest.worked(now);  // the bridge thread drains the local ring, the per-peer senders the forwards
     for (int i = 0; i < got; ++i) {
       const uint32_t from_ip = senders[i].sin_addr.s_addr;
       const bool from_leader = (from_ip == rl.leader_addr);

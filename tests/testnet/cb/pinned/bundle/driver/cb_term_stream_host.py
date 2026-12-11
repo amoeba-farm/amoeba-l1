@@ -13,6 +13,7 @@ import struct
 import time
 
 from gpu_fixture_driver import U32, U64
+import host_idle
 
 
 # A service term that does not end cleanly (docs/runtime.md):
@@ -217,7 +218,13 @@ class IngressGraphCredit:
 
 
 class OpaqueLaunchWorker:
-    """CUDA launch service for opaque GPU wake counters."""
+    """CUDA launch service for opaque GPU wake counters.
+
+    Host idle (host_idle.py): the worker polls every min(interval/8, 125 us) as before. Only with
+    TC_HOST_IDLE_WORKER=1, once the process has been quiet for the spin window, does it wait on the process's wake
+    descriptor instead (TC_HOST_IDLE_WORKER_*: 50 us doubling to 10 ms), its rechecks then once a wait; activity
+    anywhere in the process (a datagram, the card's progress) ends the wait at once, but the card's own launch
+    counter does not, so it is off by default."""
     def __init__(self, gpu, stream, activity, initial, launch, interval_ns, name, queued=False,
                  recheck_ns=None, credit=None):
         self.gpu = gpu
@@ -231,6 +238,7 @@ class OpaqueLaunchWorker:
         self.rechecks = 0
         self.failure = None
         self.stop = Event()
+        self.gate = host_idle.gate(host_idle.WORKER)
         handle = ctypes.c_void_p
         self.bind = gpu.api('cuCtxSetCurrent', handle)
         self.worker = Thread(target=self.run, name=name)
@@ -239,6 +247,7 @@ class OpaqueLaunchWorker:
     def run(self):
         last = 0
         stamp = self.initial
+        host_idle.name_thread(self.worker.name)   # top -H shows the worker by its name
         try:
             self.bind(self.gpu.context)
             try:
@@ -257,7 +266,10 @@ class OpaqueLaunchWorker:
                             self.signals += signal
                             self.rechecks += not signal
                             stamp, last = notice, now
-                    self.stop.wait(min(self.interval_ns / 8_000_000_000, 0.000125))
+                    if self.gate is not None and self.gate.idle():
+                        self.gate.wait()   # the process is quiet: until activity, or the wait ladder's step
+                    else:
+                        self.stop.wait(min(self.interval_ns / 8_000_000_000, 0.000125))
             finally:
                 self.bind(None)
         except Exception as error:
@@ -269,6 +281,8 @@ class OpaqueLaunchWorker:
 
     def close(self):
         self.stop.set()
+        if self.gate is not None:
+            host_idle.wake()     # out of an idle wait now, not at the end of its step
         self.worker.join()
 
 

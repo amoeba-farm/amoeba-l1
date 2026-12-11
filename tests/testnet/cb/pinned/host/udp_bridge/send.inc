@@ -320,8 +320,16 @@ void send_all(Bridge* b, Out* o, unsigned n) { send_all_ex(b, nullptr, o, n); }
 void* peer_tx_worker(void* arg) {
   auto* p = static_cast<Bridge::PeerTx*>(arg);
   Bridge* b = p->owner;
+  pthread_setname_np(pthread_self(), "bridge-peer");
   Out batch[BATCH];
   unsigned idle = 0;
+  // Host idle (idle.inc): the 20 us naps below while the process is busy; once it is quiet, a wait the
+  // producer's note ends (the transmit or relay thread notes every batch it queues).
+  idle::Backoff idle_rest(idle::PEER);
+  auto queued = [b, p] {
+    return b->peer_tx_stop.load(std::memory_order_relaxed) ||
+           p->head.load(std::memory_order_acquire) != p->tail.load(std::memory_order_relaxed);
+  };
   for (;;) {
     const uint64_t head = p->head.load(std::memory_order_acquire);
     uint64_t tail = p->tail.load(std::memory_order_relaxed);
@@ -332,7 +340,7 @@ void* peer_tx_worker(void* arg) {
 #if defined(__x86_64__) || defined(__i386__)
         _mm_pause();
 #endif
-      } else {
+      } else if (idle_rest.rest(now_ns(), idle::no_fds, queued) == idle::Phase::hot) {
         timespec ts{0, 20000};  // 20 us idle sleep (low range-boundary wakeup jitter)
         nanosleep(&ts, nullptr);
       }
@@ -491,6 +499,9 @@ unsigned peer_tx_enqueue_batch(Bridge* b, Bridge::PeerTx* p, const PeerPacket* c
       if (d.shared) memcpy(slot.bytes + prefix_len + first, d.shared, d.len - first);
     }
     p->head.store(head, std::memory_order_release);
+    // Host idle (idle.inc): a sender asleep on an empty queue wakes now, not when its wait runs out (this thread may
+    // go on to wait for room in that very queue, peer_tx_wait_room, and must not wait for a sleeping drain).
+    idle::note(now_ns());
   }
   return n;
 }
@@ -519,6 +530,7 @@ uint32_t peer_tx_key_for(const Out& d) {
 
 void stop_peer_tx(Bridge* b) {
   b->peer_tx_stop.store(true, std::memory_order_release);
+  idle::wake_all();  // a sender asleep on its queue sees the stop now
   const unsigned n = b->peer_tx_count.load(std::memory_order_acquire);
   for (unsigned i = 0; i < n; ++i) {
     if (b->peer_tx[i] && b->peer_tx[i]->started) {

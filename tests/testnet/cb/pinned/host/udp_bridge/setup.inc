@@ -355,6 +355,7 @@ bool start_relay_if_needed(Bridge* b, bool is_bulk_child) {
 void stop_relay_if_needed(Bridge* b) {
   auto& rl = b->relay;
   rl.stop.store(true, std::memory_order_release);
+  idle::wake_all();  // the relay's receive thread, if asleep, sees the stop now
   if (rl.rx_started) {
     pthread_join(rl.rx_thread, nullptr);
     rl.rx_started = false;

@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "bootstrap_tcp.h"
@@ -136,8 +137,12 @@ struct Request {
 
 struct Submission {
   size_t range{}, first{}, count{};
+  // The signed requests' account (header word at byte 72: kind, market, account), or MixedAccounts when a grouped
+  // datagram carries several: what TC_API_BENCH_SEND_THREADS shards on.
+  uint32_t account{};
   std::vector<uint8_t> datagram;
 };
+constexpr uint32_t MixedAccounts = std::numeric_limits<uint32_t>::max();
 
 struct DuplicateGroup {
   struct ArchiveReply {
@@ -168,6 +173,9 @@ struct Corpus {
     return duplicate_group_by_request.empty() ? NoDuplicateGroup : duplicate_group_by_request[index];
   }
   std::vector<Submission> submissions;
+  // Every account whose requests share a grouped datagram with another account's (TC_API_BENCH_SEND_THREADS pins
+  // these to one sender, so each account keeps its order); duplicates allowed.
+  std::vector<uint32_t> shared_accounts;
   // One sentinel makes all range bounds explicit, including the final range.
   std::vector<size_t> begins{0};
   std::vector<size_t> submission_begins{0};
@@ -427,6 +435,16 @@ Corpus load(const char* path, size_t group, bool body_replies, bool arrival, boo
     }
     Request& request = corpus.requests.emplace_back();
     auto& submission = corpus.submissions.back();
+    {
+      const uint32_t account = size >= 76 ? get32le(signed_bytes.data() + 72) : 0;
+      if (!submission.count) {
+        submission.account = account;
+      } else if (submission.account != account) {
+        if (submission.account != MixedAccounts) corpus.shared_accounts.push_back(submission.account);
+        submission.account = MixedAccounts;
+        corpus.shared_accounts.push_back(account);
+      }
+    }
     auto& bytes = submission.datagram;
     if (compact) bytes.insert(bytes.end(), packed.begin(), packed.end());
     else bytes.insert(bytes.end(), signed_bytes.data(), signed_bytes.data() + size);
@@ -1198,9 +1216,131 @@ void receive(int fd, Corpus& corpus, uint64_t deadline, const std::atomic<bool>&
   }
 }
 
+// TC_API_BENCH_SEND_THREADS=N (bench only; default 1, the single sender below): the funded datagrams are sent by N
+// threads, each the datagrams of the accounts with account % N its own, in corpus order, on the same schedule and the
+// same socket. One account's requests keep their order (one thread sends them); different accounts' interleave as
+// independent senders' would (the leader orders by arrival either way). The bootstrap is sent and awaited first, by
+// the single sender. Plain UDP only (no GSO, no TCP). A grouped datagram carrying several accounts' requests (the
+// corpora group some trades: 192 of F100L's 1,051,262 funded datagrams) goes to thread 0, and so does every request
+// of every account any such datagram carries, so each account is still sent by one thread, in order.
+// The chain-speed bench's 300k-450k rungs ran a sender of this kind (account-sharded, sendmmsg).
+unsigned send_threads() {
+  const char* v = std::getenv("TC_API_BENCH_SEND_THREADS");
+  const unsigned n = v && *v ? unsigned(std::stoul(v)) : 1;
+  if (!n || n > 64) throw std::runtime_error("TC_API_BENCH_SEND_THREADS: 1..64");
+  return n;
+}
+
+int send_shard(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t origin, uint64_t deadline,
+               uint64_t spin_ns, uint64_t catchup_rate, unsigned shards, const std::vector<size_t>& mine,
+               Transmissions& stats, Progress& progress, std::vector<std::atomic<size_t>>& left) {
+  std::array<iovec, Burst> payloads{};
+  std::array<mmsghdr, Burst> messages{};
+  for (size_t i = 0; i < messages.size(); ++i) {
+    messages[i].msg_hdr.msg_iov = &payloads[i];
+    messages[i].msg_hdr.msg_iovlen = 1;
+  }
+  uint64_t earliest = 0;
+  for (size_t k = 0; k < mine.size();) {
+    const auto& first = corpus.submissions[mine[k]];
+    // One call: this thread's next datagrams within the stretch of the schedule a single sender's call covers,
+    // times the threads (so the threads' calls together cover what one sender's would).
+    const size_t limit = first.first + Burst * shards;
+    size_t count = 0;
+    while (k + count < mine.size() && count < Burst) {
+      auto& packet = corpus.submissions[mine[k + count]];
+      if (count && packet.first + packet.count > limit) break;
+      payloads[count++] = {packet.datagram.data(), packet.datagram.size()};
+    }
+    const uint64_t due = origin + offer.offset(first.first);
+    const uint64_t stamp = pace_until(std::max(due, earliest), spin_ns);
+    if (stamp >= deadline) return ETIMEDOUT;
+    const int accepted = sendmmsg(fd, messages.data(), unsigned(count), MSG_DONTWAIT);
+    if (accepted < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+    if (accepted < 0) return errno;
+    if (!accepted) return EIO;
+    for (int i = 0; i < accepted; ++i) {
+      const auto& packet = corpus.submissions[mine[k + size_t(i)]];
+      ++stats.sent_datagrams;
+      if (packet.count > 1) ++stats.batched_datagrams;
+      for (size_t r = packet.first; r < packet.first + packet.count; ++r) {
+        auto& req = corpus.requests[r];
+        req.sent = stamp;
+        req.expected = origin + offer.offset(r);
+      }
+      // A range counts as submitted once every thread has sent its part of it.
+      if (left[packet.range].fetch_sub(1, std::memory_order_acq_rel) == 1)
+        progress.ranges[packet.range].submitted.store(stamp, std::memory_order_relaxed);
+    }
+    if (catchup_rate) {
+      const auto& last = corpus.submissions[mine[k + size_t(accepted) - 1]];
+      const auto duration = (last.first + last.count - first.first) * Second;
+      earliest = stamp + duration / catchup_rate + (duration % catchup_rate != 0);
+    }
+    k += size_t(accepted);
+  }
+  return 0;
+}
+
+int send_requests_single(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t origin, uint64_t deadline,
+                         bool wait_bootstrap, uint64_t spin_ns, Transmissions& stats, Progress& progress,
+                         int bootstrap_fd, bootstrap_tcp::Clock::time_point bootstrap_deadline, bool reliable_ingress,
+                         size_t stop = std::numeric_limits<size_t>::max());
+
 int send_requests(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t origin, uint64_t deadline,
                   bool wait_bootstrap, uint64_t spin_ns, Transmissions& stats, Progress& progress,
                   int bootstrap_fd, bootstrap_tcp::Clock::time_point bootstrap_deadline, bool reliable_ingress) {
+  const unsigned shards = send_threads();
+  if (shards == 1)
+    return send_requests_single(fd, corpus, offer, origin, deadline, wait_bootstrap, spin_ns, stats, progress,
+                                bootstrap_fd, bootstrap_deadline, reliable_ingress);
+  if (stats.gso || bootstrap_fd >= 0 || reliable_ingress || corpus.submission_begins.size() < 3)
+    throw std::runtime_error("TC_API_BENCH_SEND_THREADS > 1: plain UDP (TC_API_BENCH_GSO=0, no TCP) and a funded stream");
+  const size_t funded_from = corpus.submission_begins[1], bootstrap = corpus.begins[1];
+  std::vector<std::vector<size_t>> shard(shards);
+  std::vector<std::atomic<size_t>> left(corpus.begins.size());
+  const std::unordered_set<uint32_t> pinned(corpus.shared_accounts.begin(), corpus.shared_accounts.end());
+  for (size_t i = funded_from; i < corpus.submissions.size(); ++i) {
+    const auto& packet = corpus.submissions[i];
+    const bool together = packet.account == MixedAccounts || pinned.count(packet.account);
+    shard[together ? 0 : packet.account % shards].push_back(i);
+    left[packet.range].fetch_add(1, std::memory_order_relaxed);
+  }
+  // The bootstrap: the single sender, then (as it does at the first funded datagram) the wait for its commit.
+  if (const int error = send_requests_single(fd, corpus, offer, origin, deadline, wait_bootstrap, spin_ns, stats,
+                                             progress, bootstrap_fd, bootstrap_deadline, reliable_ingress, funded_from))
+    return error;
+  if (wait_bootstrap) {
+    while (!progress.oldest.load(std::memory_order_relaxed)) {
+      const auto time = now();
+      if (time >= deadline || progress.finished.load(std::memory_order_relaxed)) return ETIMEDOUT;
+      sleep_until(std::min(deadline, time + 100000));
+    }
+    origin = now() - offer.offset(bootstrap);
+  }
+  std::vector<Transmissions> part(shards, stats);
+  std::vector<int> errors(shards, 0);
+  std::vector<std::thread> senders;
+  for (unsigned t = 0; t < shards; ++t) {
+    part[t].sent_datagrams = part[t].batched_datagrams = part[t].send_calls = 0;
+    senders.emplace_back([&, t] {
+      errors[t] = send_shard(fd, corpus, offer, origin, deadline, spin_ns, stats.catchup_rate, shards, shard[t],
+                             part[t], progress, left);
+    });
+  }
+  for (auto& sender : senders) sender.join();
+  for (unsigned t = 0; t < shards; ++t) {
+    stats.sent_datagrams += part[t].sent_datagrams;
+    stats.batched_datagrams += part[t].batched_datagrams;
+  }
+  for (int error : errors) if (error) return error;
+  return 0;
+}
+
+int send_requests_single(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t origin, uint64_t deadline,
+                         bool wait_bootstrap, uint64_t spin_ns, Transmissions& stats, Progress& progress,
+                         int bootstrap_fd, bootstrap_tcp::Clock::time_point bootstrap_deadline, bool reliable_ingress,
+                         size_t stop) {
   std::array<iovec, std::max(Burst, MaxGsoSegments)> payloads{};
   std::array<mmsghdr, Burst> messages{};
   for (size_t i = 0; i < messages.size(); ++i) {
@@ -1227,7 +1367,13 @@ int send_requests(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t o
   }
   const uint64_t effective_bootstrap_rate =
       (wait_bootstrap && bootstrap_fd < 0 && bootstrap_rate && bootstrap_rate < offer.rate) ? bootstrap_rate : 0;
-  while (next < corpus.submissions.size()) {
+  // The paced bootstrap starts when its first datagram leaves, not at `origin`: the client fixes `origin` before it
+  // indexes its datagrams (index_busy_identities), which takes long enough on a large corpus (F100L's 1,051,262)
+  // that the whole bootstrap was due at once and left at the catch-up rate (TC_API_BENCH_CATCHUP_RATE, 1.65M/s): 2,880
+  // datagrams in about 2 ms into one leader socket, which a box without CAP_NET_ADMIN holds 184 of. Card runs
+  // 12101704, 12101923c and 12102021d lost bootstraps that way, main's validators and host idle's alike.
+  uint64_t bootstrap_origin = 0;
+  while (next < std::min(stop, corpus.submissions.size())) {
     const auto& first = corpus.submissions[next];
     if (wait_bootstrap && first.first == bootstrap && !stats.bootstrap_tcp_ready) {
       if (bootstrap_fd >= 0 && !reliable_ingress)
@@ -1246,7 +1392,7 @@ int send_requests(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t o
     const bool gso = stats.gso && !startup && !reliable_ingress;
     const bool grouped = gso || (reliable_ingress && !startup);
     size_t count = 0;
-    while (next + count < corpus.submissions.size()) {
+    while (next + count < std::min(stop, corpus.submissions.size())) {
       auto& packet = corpus.submissions[next + count];
       if (grouped) {
         if (count == stats.gso_segments || packet.range != first.range || packet.datagram.size() > first.datagram.size()) break;
@@ -1266,9 +1412,10 @@ int send_requests(int fd, Corpus& corpus, const OfferSchedule& offer, uint64_t o
       segmented.msg_iovlen = count;
       segmented.msg_controllen = count > 1 ? sizeof(control) : 0;
     }
-    const uint64_t due = origin + (first.first < bootstrap && effective_bootstrap_rate
-                                       ? due_order * Second / effective_bootstrap_rate
-                                       : offer.offset(due_order));
+    const bool paced_bootstrap = first.first < bootstrap && effective_bootstrap_rate;
+    if (paced_bootstrap && !bootstrap_origin) bootstrap_origin = now() - due_order * Second / effective_bootstrap_rate;
+    const uint64_t due = paced_bootstrap ? bootstrap_origin + due_order * Second / effective_bootstrap_rate
+                                         : origin + offer.offset(due_order);
     const uint64_t stamp = pace_until(std::max(due, earliest), spin_ns);
     if (stamp >= deadline) return ETIMEDOUT;
     int accepted;
@@ -1655,6 +1802,7 @@ void summarize(const Corpus& corpus, Observations stats, Transmissions tx, Retra
          << ",\"bootstrap_tcp_barrier_ms\":" << (tx.bootstrap_tcp_ready ?
               (tx.bootstrap_tcp_ready - tx.bootstrap_tcp_first_send) / 1e6 : 0)
          << ",\"submission_groups_max\":" << group << ",\"submission_datagrams\":" << tx.sent_datagrams
+         << ",\"send_threads\":" << send_threads()
          << ",\"batched_submission_datagrams\":" << tx.batched_datagrams << ",\"reply_datagrams\":" << stats.received_datagrams
          << ",\"gro_groups\":" << stats.gro_groups << ",\"gro_segments\":" << stats.gro_segments
          << ",\"retransmission_rounds\":" << retry.rounds << ",\"retransmitted_datagrams\":" << retry.datagrams
@@ -1800,6 +1948,9 @@ int main(int argc, char** argv) {
     });
     std::thread retransmitter, replier, busier;
     index_busy_identities(corpus);
+    // TEST (send_threads_client_check.py): start this much late, as indexing a large corpus does.
+    if (const char* late = std::getenv("TC_API_BENCH_TEST_LATE_START_MS"))
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::stoul(late)));
     try {
       busier = std::thread([&] { busy_resend(fd, corpus, progress); });
       if (retries) retransmitter = std::thread([&] {

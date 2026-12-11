@@ -125,17 +125,38 @@ static int consume(struct writer* w,uint64_t seq,int stopped) {
   atomic_store_explicit(&w->ring->completed,seq,memory_order_release);
   return 0;
 }
+// Host idle (udp_bridge/idle.inc): the writer naps 25 us between looks while records arrived
+// within TC_HOST_IDLE_VOTE_SPIN_US (default 10 ms; else TC_HOST_IDLE_SPIN_US), then its naps double up to
+// TC_HOST_IDLE_VOTE_MAX_US (default 1 ms; else TC_HOST_IDLE_MAX_US). Nothing waits on this file (no disk on the
+// path): a quiet validator's writer then costs about a thousand wake-ups a second instead of forty thousand.
+// TC_HOST_IDLE=0 or TC_HOST_IDLE_VOTE=0: the 25 us naps always, as before.
+static uint64_t idle_setting(const char* own, const char* all, uint64_t fallback) {
+  const char* v=getenv(own);
+  if (!v || !*v) v=getenv(all);
+  return v && *v ? strtoull(v,NULL,10) : fallback;
+}
 static void* run(void* ptr) {
   struct writer* w=ptr;
-  const struct timespec park={0,25000};
+  pthread_setname_np(pthread_self(),"vote-writer");
+  const uint64_t park_ns=25000;
+  const int idle_on=idle_setting("TC_HOST_IDLE_VOTE","TC_HOST_IDLE",1)!=0;
+  const uint64_t spin_ns=idle_setting("TC_HOST_IDLE_VOTE_SPIN_US","TC_HOST_IDLE_SPIN_US",10000)*1000;
+  uint64_t max_ns=idle_setting("TC_HOST_IDLE_VOTE_MAX_US","TC_HOST_IDLE_MAX_US",1000)*1000;
+  if (max_ns<park_ns) max_ns=park_ns;
+  uint64_t last_record=now(), nap=park_ns;
   for (;;) {
     const int stopping=atomic_load_explicit(&w->stop,memory_order_acquire);
     const uint64_t written=atomic_load_explicit(&w->ring->written,memory_order_acquire);
     if (written==w->done) {
       if (stopping) break;
+      if (idle_on && now()-last_record>=spin_ns) { if (nap<max_ns) nap=nap*2<max_ns?nap*2:max_ns; }
+      else nap=park_ns;
+      const struct timespec park={0,(long)nap};
       nanosleep(&park,NULL);
       continue;
     }
+    last_record=now();
+    nap=park_ns;
     const uint64_t behind=written-w->done;
     if (behind>atomic_load_explicit(&w->ring->lag_max,memory_order_relaxed))
       atomic_store_explicit(&w->ring->lag_max,behind,memory_order_relaxed);

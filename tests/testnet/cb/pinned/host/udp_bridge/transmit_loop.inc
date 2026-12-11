@@ -298,8 +298,81 @@ uint64_t thread_cpu_ns() {
   return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
 }
 
+// ---------- host idle (idle.inc): what a polling thread of this bridge waits on ----------
+
+// Free slots of inbound ring r, read without the side effects of room()/mapped_room() (their full-stop counts).
+uint64_t rx_room(Bridge* b, InRing& r) {
+  if (b->rx_mapped) {
+    const uint64_t tail = __atomic_load_n(const_cast<const uint64_t*>(&r.map.ctrl->tail), __ATOMIC_ACQUIRE);
+    return r.map.slots - (r.map.head - tail);
+  }
+  return r.capacity - (r.filled - __atomic_load_n(r.tail, __ATOMIC_ACQUIRE));
+}
+
+// The receiving side's descriptors: one a ring with free slots (its socket, or its stripes' epoll set, which is
+// readable while any stripe holds a datagram). -1 (never block) while a bootstrap TCP lane is open: its descriptors are
+// its own. A full ring is the card's to empty, and only its tail says when there is room; `full` is set.
+int rx_fds(Bridge* b, pollfd* fds, uint64_t& cap, uint64_t full_cap_ns, bool& full) {
+  int n = 0;
+  full = false;
+  for (unsigned ri = 0; ri < b->rings; ++ri) {
+    if (b->bootstrap_ring == ri && b->bootstrap.active()) return -1;
+    InRing& r = b->in[ri];
+    if (rx_room(b, r)) fds[n++] = {r.stripes > 1 ? r.epoll : r.fd, POLLIN, 0};
+    else { cap = std::min(cap, full_cap_ns); full = true; }
+  }
+  return n;
+}
+
+// Receive work no descriptor shows: a coalesced group already read from its socket and not yet split into the
+// ring, or datagrams the relay's receive thread queued for ring 1.
+bool rx_pending(Bridge* b) {
+  for (unsigned ri = 0; ri < b->rings; ++ri) {
+    InRing& r = b->in[ri];
+    if (!rx_room(b, r)) continue;
+    for (unsigned s = 0; r.gro && s < r.stripes; ++s)
+      if (r.stripe_gro(s) && r.stripe_gro(s)->pending()) return true;
+    if (ri == 1 && b->relay.mode == Bridge::RelayMode::follower && b->relay.in_ring &&
+        b->relay.in_head.load(std::memory_order_acquire) != b->relay.in_tail.load(std::memory_order_relaxed))
+      return true;
+  }
+  return false;
+}
+
+// The fewest datagrams one socket of this bridge's inbound rings holds (the granted buffer over the kernel's charge for
+// a largest frame, setup.inc measure_capacity); 0 when a ring's was not measured.
+uint64_t rx_socket_room(Bridge* b) {
+  uint64_t least = UINT64_MAX;
+  for (unsigned ri = 0; ri < b->rings; ++ri) {
+    const InRing& r = b->in[ri];
+    if (r.fd < 0) continue;
+    least = std::min<uint64_t>(least, r.truesize ? r.rcvbuf / r.truesize : 0);
+  }
+  return least;
+}
+
+// Whether any inbound ring is full (the card is behind): backpressure, during which the process counts as busy.
+bool rx_full(Bridge* b) {
+  for (unsigned ri = 0; ri < b->rings; ++ri)
+    if (!rx_room(b, b->in[ri])) return true;
+  return false;
+}
+
+// Records the card has published and this bridge has not sent. A ring in card memory (out_mode 1) needs a copy
+// to look: it is looked at when the wait runs out (the driver notes the card's progress, which wakes it).
+bool tx_pending(Bridge* b) {
+  if (b->out_hybrid)
+    return b->mirrored_head != b->tail || __atomic_load_n(b->out_head, __ATOMIC_ACQUIRE) != b->tail;
+  if (b->out_vram) return false;
+  return __atomic_load_n(b->out_head, __ATOMIC_ACQUIRE) != b->tail;
+}
+
 template<Io io> void* run(void* arg) {
   Bridge* b = static_cast<Bridge*>(arg);
+  // Thread names for top -H (host idle's measurements): bridge-io (both directions), bridge-rx, bridge-tx, and
+  // bridge-txchild (a transmit-only child: the leader's bulk and reply bridges).
+  pthread_setname_np(pthread_self(), io == Io::both ? "bridge-io" : io == Io::receive ? "bridge-rx"
+                                     : b->bulk_tx_only ? "bridge-txchild" : "bridge-tx");
   uint64_t last_pass = 0;
   // Section 12: with the mapped ring the receiving thread calls no CUDA API at all (create forces
   // a separate transmit thread when the outbound ring needs copies).
@@ -309,7 +382,54 @@ template<Io io> void* run(void* arg) {
     fprintf(stderr, "udp_bridge: %s\n", last_error.c_str());
     return nullptr;
   }
+  // Host idle (idle.inc): while this process moves datagrams the loop polls as it always did; once the process
+  // has been quiet for the spin window it sleeps on its sockets and its wake descriptor.
+  idle::Backoff idle_rest(io == Io::transmit ? idle::TX : idle::RX);
+  // A full inbound ring is backpressure: the card is behind, datagrams pile up in the sockets, and the moment it frees
+  // room matters (the sockets overflow otherwise). So while a ring is full the process counts as busy: every pass of
+  // this loop that moved nothing notes it, which keeps every loop of the process hot (the copier that must copy the
+  // moment room appears, the transmit threads), as before host idle. Only a ring full for TC_HOST_IDLE_RX_FULL_BUSY_US
+  // (default 1 s: a card that stopped) goes back to waits capped at RX_FULL_MAX_US. bridge_idle_test flood (card
+  // pauses of 60 ms under a 100k/s flood, ten runs each): with the capped waits alone host idle lost more than polling
+  // in 10 of 10 runs (204k against 83k datagrams in all) and the ring refilled 2.3 ms after the card freed it (p50)
+  // instead of 0.13 ms; counted busy, as many as polling (41.5k against 38.8k; 6 of 10) and 0.13 ms.
+  const uint64_t full_cap_ns = idle::setting("RX", "FULL_MAX_US", 2000) * 1000;
+  const uint64_t full_busy_ns = idle::setting("RX", "FULL_BUSY_US", 1000000) * 1000;
+  uint64_t full_since = 0;
+  auto backpressure = [b, full_busy_ns, &full_since](uint64_t now) {   // a ring full, not for too long
+    if (io == Io::transmit || !rx_full(b)) { full_since = 0; return false; }
+    if (!full_since) full_since = now;
+    return now - full_since < full_busy_ns;
+  };
+  // A sleeping receive loop needs sockets that hold what arrives while it wakes. A burst at loopback line rate (a
+  // client catching up: the bench client's 1.65M/s) fills a socket of 184 datagrams (425,984 bytes, what a box
+  // without CAP_NET_ADMIN grants) in about 0.15 ms, less than one wake-up from a deep idle state (C6: 170 us on
+  // card run 12101923c's Xeon): there the leader, asleep when the bench client's 2,880-datagram bootstrap came, lost
+  // 450 and 515 of it on its API socket (its fullest queue the whole buffer, the receive thread's longest gap 0.5 ms),
+  // the term never opened, while the polling loop of main lost none (fullest queue 30 datagrams). So the receive
+  // loop sleeps only when every socket of its rings holds at least TC_HOST_IDLE_RX_MIN_SOCKET_DATAGRAMS (2,048:
+  // 1.2 ms of such a burst; production's 8 MB buffers hold 3,640); otherwise it polls exactly as before (the
+  // bridge's other loops still idle). Reported once at start (stderr).
+  const uint64_t socket_room = io == Io::transmit ? 0 : rx_socket_room(b);
+  const bool may_sleep = io == Io::transmit ||
+                         socket_room >= idle::setting("RX", "MIN_SOCKET_DATAGRAMS", 2048);
+  if (!may_sleep && idle_rest.on())
+    fprintf(stderr, "udp_bridge: host idle: the receive loop polls (its sockets hold %llu datagrams, under "
+            "TC_HOST_IDLE_RX_MIN_SOCKET_DATAGRAMS)\n", (unsigned long long)socket_room);
+  auto fds = [b, full_cap_ns](pollfd* out, uint64_t& cap) -> int {
+    bool full = false;
+    return io == Io::transmit ? 0 : rx_fds(b, out, cap, full_cap_ns, full);
+  };
+  auto pending = [b] {
+    if (b->stop.load(std::memory_order_relaxed)) return true;
+#ifdef TC_BRIDGE_IMPAIR
+    if (!b->held.empty()) return true;  // TEST: held datagrams leave at their time
+#endif
+    return (io != Io::transmit && rx_pending(b)) || (io != Io::receive && tx_pending(b));
+  };
   while (!b->stop.load(std::memory_order_relaxed)) {
+    bool active = false;
+    uint64_t at = 0;
 #ifdef TC_BRIDGE_IMPAIR
     const uint64_t now = now_ns();
     impair_poll(b, now);
@@ -340,8 +460,24 @@ template<Io io> void* run(void* arg) {
       bool moved = false;
       for (unsigned r = 0; r < b->rings; ++r) moved |= poll_in(b, r, now);
       if (moved) b->rx_busy_ns.fetch_add(now_ns() - pass, std::memory_order_relaxed);
+      active = moved;
+      at = pass;
     }
-    if constexpr (io != Io::receive) poll_out(b, now);
+    if constexpr (io != Io::receive) {
+      active |= poll_out(b, now);
+      if constexpr (io == Io::transmit) at = b->tx.last_pass;  // poll_out's own clock reading for this pass
+    }
+    if (active) {
+      full_since = 0;
+      idle_rest.worked(at);
+    } else if (!may_sleep) {
+      // sockets too small to sleep on: poll as before
+    } else if (idle_rest.on() && backpressure(at)) {
+      idle::note(at);       // backpressure: the process is busy (two loads; a store once a millisecond)
+    } else if (idle_rest.rest(at, fds, pending) == idle::Phase::slept) {
+      last_pass = 0;        // a sleep is not a pass gap (pass_gap_max, pass_gaps_over_ms)
+      b->tx.last_pass = 0;  // nor an outbound one (tx_diag's gap)
+    }
   }
   // Leave nothing half-done: the last head copies complete before the thread ends.
   if constexpr (io == Io::transmit) b->tx.cpu_ns = thread_cpu_ns();
@@ -354,13 +490,22 @@ template<Io io> void* run(void* arg) {
 }
 
 // Copier (TC_BRIDGE_RX_COPIER=1): the host-to-device copies of what the receive thread staged.
-// It yields when idle, so it costs a core only while there is copying to do.
+// It yields between passes while the process is busy (sched_yield returns at once on a free core: it polled
+// a core) and, once the process is quiet (idle.inc), sleeps until the receive thread notes what it staged.
 void* run_copier(void* arg) {
   Bridge* b = static_cast<Bridge*>(arg);
+  pthread_setname_np(pthread_self(), "bridge-copy");
   if (!cu_ok(cuCtxSetCurrent(b->ctx), "cuCtxSetCurrent")) {
     fprintf(stderr, "udp_bridge: %s\n", last_error.c_str());
     return nullptr;
   }
+  idle::Backoff idle_rest(idle::COPIER);
+  auto staged_any = [b] {
+    if (b->stop.load(std::memory_order_relaxed)) return true;
+    for (unsigned ri = 0; ri < b->rings; ++ri)
+      if (b->in[ri].staged.load(std::memory_order_acquire) != b->in[ri].head) return true;
+    return false;
+  };
   for (bool last = false;;) {
     // After stop, one more pass copies whatever the receive thread staged before it ended.
     if (!last) last = b->stop.load(std::memory_order_acquire) && b->rx_done.load(std::memory_order_acquire);
@@ -374,7 +519,8 @@ void* run_copier(void* arg) {
       moved = true;
     }
     if (last) break;
-    if (!moved) sched_yield();
+    // (A copy is the receive thread's activity: it noted it when it staged the records.)
+    if (!moved && idle_rest.rest(now_ns(), idle::no_fds, staged_any) == idle::Phase::hot) sched_yield();
   }
   b->copier_cpu_ns.store(thread_cpu_ns(), std::memory_order_relaxed);
   cuStreamSynchronize(b->in_stream);

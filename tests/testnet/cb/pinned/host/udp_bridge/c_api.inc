@@ -284,6 +284,7 @@ int tc_bridge_stop(void* handle) {
   if (!b->running) return 0;
   stop_relay_if_needed(b);
   b->stop.store(true);
+  idle::wake_all();  // this bridge's threads, if asleep (idle.inc), see the stop now
   pthread_join(b->thread, nullptr);
   if (b->split_io) pthread_join(b->tx_thread, nullptr);
   if (b->copier && !b->bulk_tx_only) pthread_join(b->copy_thread, nullptr);
@@ -331,6 +332,61 @@ void tc_bridge_destroy(void* handle) {
 
 // Bit 0: test impairment. Bit 1: split I/O. Bit 2: TX segmentation. Bit 3: RX coalescing.
 // Bit 4: shared outbound payload references. Bits 8..15: the ABI version.
+// ---------- host idle (idle.inc): the driver's side ----------
+// The driver's service loop and launch workers (bundle/driver/host_idle.py) share this process's activity clock
+// with the bridge's threads: they read words[0] (the latest activity, CLOCK_MONOTONIC ns) as a plain u64, note
+// what they see the card do, and wait here (ctypes releases the interpreter's lock for the call).
+uint64_t* tc_idle_words(void) {
+  return reinterpret_cast<uint64_t*>(&idle::hub().words[0]);
+}
+// Activity now: refresh the clock and wake every loop of this process that waits.
+void tc_idle_note(void) { idle::note(now_ns()); }
+// Wake every waiting loop (a stop).
+void tc_idle_wake(void) { idle::wake_all(); }
+// Wait up to timeout_ns on this thread's wake descriptor, unless the process saw activity within spin_ns.
+// loop: the idle::Loop it is counted under (5 TURN, 6 WORKER). 1 woken, 0 ran out, -1 did not wait.
+int tc_idle_wait(uint64_t timeout_ns, uint64_t spin_ns, uint32_t loop) {
+  pollfd fds[1];
+  return idle::block(idle::thread_sleeper(), idle::Loop(loop < idle::LOOPS ? loop : idle::WORKER), fds, 0,
+                     timeout_ns, spin_ns, [] { return false; });
+}
+// A loop's settings as the environment gives them: out[0] on, [1] spin, [2] yield, [3] first wait, [4] longest
+// wait, [5] the quiet after which [6] is the longest wait (ns); out holds 8 words. loop: an idle::Loop. Returns 0, or
+// -1 for an unknown loop.
+int tc_idle_settings(uint32_t loop, uint64_t* out) {
+  if (loop >= idle::LOOPS || !out) return -1;
+  const idle::Settings s = idle::settings(idle::Loop(loop));
+  out[0] = s.on; out[1] = s.spin_ns; out[2] = s.yield_ns; out[3] = s.first_ns; out[4] = s.max_ns;
+  out[5] = s.deep_ns; out[6] = s.deep_max_ns; out[7] = 0;
+  return 0;
+}
+// Diagnostics: [0] the latest activity, [1] loops waiting now, [2] clock refreshes, [3] eventfd wakes, then per
+// loop (idle::LOOPS of them, in idle::Loop order) four words: waits, waits woken, waits run out, ns waited.
+void tc_idle_stats(uint64_t* out) {
+  idle::Hub& h = idle::hub();
+  out[0] = h.words[0].load(); out[1] = h.words[1].load(); out[2] = h.refreshes.load(); out[3] = h.wakes.load();
+  for (unsigned l = 0; l < idle::LOOPS; ++l) {
+    out[4 + 4 * l] = h.waits[l].load(); out[5 + 4 * l] = h.woken[l].load();
+    out[6 + 4 * l] = h.expired[l].load(); out[7 + 4 * l] = h.waited_ns[l].load();
+  }
+}
+
+// The waits' timeline: up to max (start ns, waits) pairs, oldest first, for the 100 ms buckets in which a loop of
+// this process began a wait (idle::BUCKET_NS, the last idle::BUCKETS of them). Returns the pairs written.
+unsigned tc_idle_timeline(uint64_t* out, unsigned max) {
+  idle::Hub& h = idle::hub();
+  std::vector<std::pair<uint64_t, uint64_t>> rows;
+  for (auto& w : h.timeline) {
+    const uint64_t v = w.load(std::memory_order_relaxed);
+    if (v & 0xffffff) rows.emplace_back((v >> 24) * idle::BUCKET_NS, v & 0xffffff);
+  }
+  std::sort(rows.begin(), rows.end());
+  const unsigned n = unsigned(std::min<size_t>(rows.size(), max));
+  const size_t skip = rows.size() - n;  // the newest max
+  for (unsigned i = 0; i < n; ++i) { out[2 * i] = rows[skip + i].first; out[2 * i + 1] = rows[skip + i].second; }
+  return n;
+}
+
 uint32_t tc_bridge_info(void) {
 #ifdef TC_BRIDGE_IMPAIR
   return 1u | (TC_WIRE_ABI_VERSION << 8);

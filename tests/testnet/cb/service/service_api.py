@@ -64,6 +64,13 @@ def quarter_of(c):
     return OG.contract_quarter(c.oracle.d['expiry']) if getattr(c, 'oracle', None) is not None else None
 
 
+# GET /v1/l1/status: what each earlier term's summary leaves out (its full records), and how many recent oracle
+# imports it lists.
+EARLIER_TERM_HEAVY = frozenset({'fills', 'link', 'sessions', 'opened', 'service_root', 'marketTransfer', 'worm_vm',
+                                'bridge_recipients', 'cursors'})
+ORACLE_IMPORTS_SHOWN = 20
+
+
 class Api:
     # The devnet test faucet's limits (review of 1 December, finding 7: with none, about 18 calls drained the mint
     # authority's 1 SOL): one Get test USDC a wallet a day, and a few a client address an hour. A protection of the
@@ -389,7 +396,10 @@ class Api:
                 "oracle": self.oracle_summary(c),
                 "testFaucet": c.test_faucet,
                 "openClients": c.open_clients,
-                "earlierTerms": [{k: v for k, v in h.items() if k != 'fills'} for h in c.history[-10:]]}
+                # The last ten terms' summaries. A term's full opening and end records (its link, sessions, opened keys,
+                # sections) stay out: at about 100 KB a term they made this status several MB, which the site's 1 s
+                # cache refreshed over a host uplink of a few hundred KB/s.
+                "earlierTerms": [{k: v for k, v in h.items() if k not in EARLIER_TERM_HEAVY} for h in c.history[-10:]]}
 
     @staticmethod
     def oracle_summary(c):
@@ -399,7 +409,7 @@ class Api:
         return {"expiryTs": o['expiryTs'], "phase": o['phase'], "settlement": o['settlement'],
                 "liveValue": o['liveValue'], "liveTick": o['liveTick'], "index": o['indexValue'],
                 "scenario": view['scenario'], "feed": view['feed'], "period": view['period'], "agreed": view['agreed'],
-                "imports": view['imports'], "errors": view['errors']}
+                "imports": view['imports'][-ORACLE_IMPORTS_SHOWN:], "errors": view['errors']}
 
     def oracle(self, q):
         """GET /v1/l1/oracle[?market=]: each market's definition, its services' state (lists, acceptance, the rows they
