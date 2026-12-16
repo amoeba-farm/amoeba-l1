@@ -362,7 +362,27 @@ by the applied import (same position, account and amount) and names the market's
 call note can carry one. Effect (`rewards.rs: house_revenue`): the house's oracle cash grows by the amount, then it
 funds the board as a `Fund` would (the prize cut to the prize pool, the rest over the live delegations, or into the
 board's reserve while none is live). On a locked board's market the call funds no board, so the revenue stays the
-house's oracle cash there; the same holds when the board cannot take it.
+house's oracle cash there; the same holds when the board cannot take it, and on an AMBA board (below).
+
+### AMBA boards
+
+A board's money is USDC (oracle cash, above) or AMBA (`records::Currency`), fixed by its definition
+(`"currency": "amba"`, applied as `SetBoardCurrency` at setup, before any money moves). On an AMBA board the bonds,
+`Fund`, the delegators' rewards and the prizes are AMBA in atoms, and a user needs no USDC.
+
+**In: `DepositOracle { amount }`** (a user's staking call). The signer's AMBA that is not staked, never locked AMBA,
+goes to the oracle: the staking list's `oracle_sent` total for the signer grows. The oracle list admits what that total
+shows beyond what it admitted at the signer's next call, so a deposit then a bonded call needs nothing between them.
+
+**Back out: `WithdrawAmba { amount }`** (a user's oracle call) takes the account's AMBA in the oracle and grows its
+`amba_returned` total; **`CollectOracle { account }`** (anyone's staking call) credits the account what that total shows
+beyond what was credited, as AMBA not staked, never more in all than every account sent the oracle. On a locked
+board's market both are backed, as a `CashOut` and a `ToPool` are.
+
+Conservation: the oracle list's AMBA (accounts', custody, held) is what it admitted less what it returned; the staking
+list counts what it sent less what it credited as one amount, so its total is its genesis AMBA plus the credit pool's
+moves. AMBA in the oracle is not stake: it backs no source and votes in no case. Oracle cash is untouched: a
+`HouseRevenue` on an AMBA board stays the house's cash.
 
 ## 9. Heads arithmetic
 

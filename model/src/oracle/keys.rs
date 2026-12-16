@@ -61,6 +61,11 @@ pub fn board(product: &[u8; 32]) -> Key {
     key("board", &[product])
 }
 
+/// A board's currency ([`crate::oracle::records::Currency`]); absent: USDC.
+pub fn board_currency(product: &[u8; 32]) -> Key {
+    key("board-currency", &[product])
+}
+
 pub fn head(product: &[u8; 32], head: u32) -> Key {
     key("head", &[product, &head.to_le_bytes()])
 }

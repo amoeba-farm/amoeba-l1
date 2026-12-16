@@ -907,16 +907,20 @@ fn house_revenue_funds_the_board_as_a_fund_does() {
         .is_err());
 }
 
-/// On a board as it is defined for a quarter (the 2027-Q1 RAMX board, Solana's Heads mold: prize cut 20%), the house's
-/// revenue goes 20% to this month's prize pool and 80% to the delegators.
+/// On a USDC board as it is defined for a quarter (the 2027-Q1 RAMX board in USDC, Solana's Heads mold: prize cut 20%),
+/// the house's revenue goes 20% to this month's prize pool and 80% to the delegators. (The 2027-Q1 boards themselves
+/// are AMBA boards, where it stays the house's cash: `oracle_amba.rs`.)
 #[test]
 fn house_revenue_on_the_2027_q1_ramx_board_is_20_to_prizes_80_to_delegators() {
     use tensor_model::board::BoardDef;
     const HOUSE: u8 = 9;
-    let def = BoardDef::read(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("boards/ramx.heads.2027-q1.json"),
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("boards/ramx.heads.2027-q1.json"),
     )
     .unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    v["currency"] = "usdc".into();
+    let def = BoardDef::parse(v.to_string().as_bytes()).unwrap();
     assert_eq!(def.params.prize_cut_bps, 2_000);
     let product = def.product_id();
     let seats: Vec<Id> = (50..55).map(key).collect();

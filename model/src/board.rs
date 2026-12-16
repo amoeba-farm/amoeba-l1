@@ -18,7 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::oracle::calls::Call;
-use crate::oracle::records::{Item, Params, CHANNELS, MAX_ITEMS, NAME_MAX};
+use crate::oracle::records::{Currency, Item, Params, CHANNELS, MAX_ITEMS, NAME_MAX};
 use crate::{Error, Res};
 
 pub const SCHEMA: &str = "amoeba.l1.board.v1";
@@ -80,6 +80,9 @@ pub struct BoardDef {
     /// are refused (`user::CallNotes::locked`). Only a locked board may name sources; an open board starts with none and
     /// its heads are the users'.
     pub locked: bool,
+    /// What the board's bonds, funding, rewards and prizes are paid in (`"currency": "usdc" | "amba"`, USDC when
+    /// absent): an AMBA board's money is AMBA from the staking list, in atoms (9 decimals), and needs no USDC at all.
+    pub currency: Currency,
     pub params: Params,
     pub items: Vec<ItemDef>,
     pub sources: Vec<SourceDef>,
@@ -174,6 +177,12 @@ impl BoardDef {
             Value::Null => false,
             Value::Bool(b) => *b,
             _ => return Err(bad("board: locked is true or false")),
+        };
+        let currency = match &v["currency"] {
+            Value::Null => Currency::Usdc,
+            Value::String(s) if s == "usdc" => Currency::Usdc,
+            Value::String(s) if s == "amba" => Currency::Amba,
+            _ => return Err(bad("board: currency is usdc or amba")),
         };
         let params = params_of(&v["params"])?;
         if locked && params.claim_bond != 0 {
@@ -281,6 +290,7 @@ impl BoardDef {
             product,
             quarter,
             locked,
+            currency,
             params,
             items,
             sources,
@@ -334,6 +344,12 @@ impl BoardDef {
             params: self.params,
             items: self.rule_items(),
         }];
+        if self.currency != Currency::Usdc {
+            calls.push(Call::SetBoardCurrency {
+                product,
+                currency: self.currency,
+            });
+        }
         for (i, item) in self.items.iter().enumerate() {
             for (c, bytes) in item.sentences.iter().enumerate() {
                 calls.push(Call::Seal {
@@ -400,10 +416,13 @@ mod tests {
             assert_eq!(b.items.len(), 4);
             // A quarter starts fresh: no seeded sources, the users' heads only.
             assert!(b.sources.is_empty());
-            assert_eq!(b.params.min_live_sources, 3);
+            // An AMBA board: nobody needs USDC.
+            assert_eq!(b.currency, Currency::Amba);
+            assert_eq!(b.params.min_live_sources, 1);
             assert!(!b.locked);
         }
         assert!(cfm.locked && cfm.params.claim_bond == 0);
+        assert_eq!(cfm.currency, Currency::Usdc, "no currency named: USDC");
         let batx = BoardDef::read(&boards_dir().join("batx.heads.2027-q1.json")).unwrap();
         let ev = batx.items.iter().find(|i| i.key == "LFP_EV").unwrap();
         assert_eq!(ev.mix, [500, 2300, 7200]);
@@ -432,5 +451,17 @@ mod tests {
         let mut v: Value = serde_json::from_str(&text).unwrap();
         v["locked"] = false.into();
         assert!(BoardDef::parse(v.to_string().as_bytes()).is_err());
+        let mut v: Value = serde_json::from_str(&text).unwrap();
+        v["currency"] = "eur".into();
+        assert!(BoardDef::parse(v.to_string().as_bytes()).is_err());
+        v["currency"] = "amba".into();
+        let b = BoardDef::parse(v.to_string().as_bytes()).unwrap();
+        assert!(matches!(
+            b.setup()[1],
+            Call::SetBoardCurrency {
+                currency: Currency::Amba,
+                ..
+            }
+        ));
     }
 }

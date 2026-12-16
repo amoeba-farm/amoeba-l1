@@ -13,6 +13,7 @@ import time
 from cryptography.exceptions import InvalidSignature
 import bridge_validators as BV
 import row_proofs as RP
+import usdc_slim
 import service_state as SS
 from oracle import TICKS, TOTAL_MAX
 
@@ -274,6 +275,12 @@ class SharedUsdc:
         if not row:
             return None
         directory = Path(row[0]) / 'genesis'
+        if usdc_slim.current() is not None:
+            # /v1/l1/usdc/slim/...: no roots (usdc_slim.py: the full authority is ~180 MB of hex)
+            chains = {c.hex() for (c,) in db.execute('SELECT DISTINCT chain FROM term')}
+            if usdc_slim.current().account is not None:
+                chains |= usdc_slim.known_chains(Path(self.hub.root) / 'markets')
+            return usdc_slim.record(genesis, directory, chains)
         manifest = json.loads((directory/'manifest.json').read_bytes())
         return dict(term=str(manifest['term']), termGenesis=genesis.hex(), manifest=manifest,
                     openingProof=(directory/'opening-proof.bin').read_bytes().hex(),
@@ -282,7 +289,9 @@ class SharedUsdc:
     def row_proof(self, db, chain, row):
         genesis, _, request, raw, cert, path = row
         result = self.term_link(db, chain, genesis)
-        result.pop('manifest')
+        if result is None:
+            return None
+        result.pop('manifest', None)
         result.update(request=request.hex(), row=raw.hex(), certificate=cert.hex(), path=json.loads(path))
         return result
 

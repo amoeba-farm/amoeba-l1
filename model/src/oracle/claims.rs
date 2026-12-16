@@ -118,7 +118,7 @@ pub(crate) fn commit(
     }
     let now = o.now;
     r::sync_head(&board, &mut head, now)?;
-    o.list.take_cash(who, bond)?;
+    o.list.take_funds(o.currency(product), who, bond)?;
     let seq = head.claim_seq;
     let claim = Claim {
         seq,
@@ -248,7 +248,7 @@ pub(crate) fn challenge(
         return Err(Error("one challenge per challenger"));
     }
     evidence(o, &f.evidence)?;
-    o.list.take_cash(who, f.bond)?;
+    o.list.take_funds(o.currency(product), who, f.bond)?;
     let first = claim.challenges.is_empty();
     if first {
         claim.ruling_deadline_ts = ruling_deadline(&board, claim.window_end_ts)?;
@@ -464,12 +464,17 @@ pub(crate) fn bonded(challenges: &[Challenge]) -> (Vec<usize>, Vec<Bonded>) {
 }
 
 /// Every challenge that timed out unruled gets its bond back.
-pub(crate) fn refund_unruled(o: &mut Oracle<'_>, challenges: &mut [Challenge]) -> Res<()> {
+pub(crate) fn refund_unruled(
+    o: &mut Oracle<'_>,
+    product: &[u8; 32],
+    challenges: &mut [Challenge],
+) -> Res<()> {
+    let currency = o.currency(product);
     for c in challenges
         .iter_mut()
         .filter(|c| c.ruling == Ruling::Pending)
     {
-        o.list.give_cash(&c.challenger, c.bond)?;
+        o.list.give_funds(currency, &c.challenger, c.bond)?;
         c.paid_usdc = c.bond;
     }
     Ok(())
@@ -511,9 +516,11 @@ pub(crate) fn finalize(o: &mut Oracle<'_>, product: &[u8; 32], head_id: u32, seq
     let ruled = claim.ruled();
     let (places, ruled_challenges) = bonded(&claim.challenges);
     let resolution = outcome::resolve_claim(claim.bond, &ruled_challenges);
-    refund_unruled(o, &mut claim.challenges)?;
+    refund_unruled(o, product, &mut claim.challenges)?;
+    let currency = o.currency(product);
     if !resolution.falls {
-        o.list.give_cash(&claim.fetcher, resolution.to_claimant)?;
+        o.list
+            .give_funds(currency, &claim.fetcher, resolution.to_claimant)?;
         claim.to_claimant = resolution.to_claimant;
         // A full live list cannot take the head: the fill stands for its
         // bonds and the head stays Active for a later one.
@@ -578,12 +585,12 @@ pub(crate) fn finalize(o: &mut Oracle<'_>, product: &[u8; 32], head_id: u32, seq
         for (&i, paid) in places.iter().zip(&resolution.to_challengers) {
             if *paid > 0 {
                 let c = &mut claim.challenges[i];
-                o.list.give_cash(&c.challenger, *paid)?;
+                o.list.give_funds(currency, &c.challenger, *paid)?;
                 c.paid_usdc = *paid;
             }
         }
         if resolution.burned > 0 {
-            o.list.hold_cash(resolution.burned)?;
+            o.list.hold_funds(currency, resolution.burned)?;
             board.cash_held = add(board.cash_held, resolution.burned)?;
         }
     }
@@ -605,7 +612,8 @@ pub(crate) fn refund(o: &mut Oracle<'_>, product: &[u8; 32], head_id: u32, seq: 
     let mut head = o.head(product, head_id)?;
     let now = o.now;
     r::sync_head(&board, &mut head, now)?;
-    o.list.give_cash(&claim.fetcher, claim.bond)?;
+    o.list
+        .give_funds(o.currency(product), &claim.fetcher, claim.bond)?;
     claim.status = ClaimStatus::Expired;
     claim.finalized_ts = now;
     r::close_claim(&mut head, seq, claim.kind == ClaimKind::Fill)?;

@@ -1222,8 +1222,8 @@ class ChainOracle:
         if isinstance(account, str) and account.startswith('l1-account-'):
             account = int(account[len('l1-account-'):])
         req = {k: body[k] for k in ('call', 'stake') if k in body}
-        if self.board_locked() and not (list((body.get('call') or {}).keys()) == ['CashOut']
-                                        or list((body.get('stake') or {}).keys()) == ['ToPool']):
+        if self.board_locked() and not (list((body.get('call') or {}).keys()) in (['CashOut'], ['WithdrawAmba'])
+                                        or list((body.get('stake') or {}).keys()) in (['ToPool'], ['CollectOracle'])):
             # A locked board (the house's bootstrap quarter): the services back no user call but moving money back out.
             return 400, {"error": f"{self.c.symbol} {contract_quarter(self.d['expiry'])} is the house's locked bootstrap "
                                   "board: users' heads, claims and stake start with the next quarter"}

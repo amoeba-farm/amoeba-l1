@@ -18,6 +18,7 @@ import genesis as G
 import bridge as B
 import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the validators
 import shared_usdc as USDC
+import usdc_slim  # this folder: slim term records for the browser
 import oracle_gateway as OG  # this folder: the oracle services beside the validators, settlement
 import service_spot as SPOT  # this folder: the AMBA/USDC spot market's replay and shapes
 from service_guard import guard_of, Refused as GuardRefused  # this folder: gateway admission limits
@@ -682,6 +683,19 @@ class Api:
         shared = getattr(self.hub,'shared',None)
         if not shared:
             return 404, dict(error='shared USDC disabled',code='disabled')
+        if segments[:1] == ['slim']:
+            # The same routes with slim term records (usdc_slim.py); terms/CHAIN/GENESIS/ACCOUNT adds that account's root.
+            rest, account = segments[1:], None
+            if body is None and len(rest) == 4 and rest[0] == 'terms':
+                if not rest[3].isdigit():
+                    return 400, dict(error='bad account', code='malformed')
+                rest, account = rest[:3], int(rest[3])
+            if body is None and not (len(rest) == 3 and rest[0] in ('terms', 'proof', 'transfers')):
+                return 404, dict(error='unknown shared USDC route', code='unknown')
+            if body is not None and rest != ['transfers']:
+                return 404, dict(error='unknown shared USDC route', code='unknown')
+            with usdc_slim.active(account):
+                return self.usdc(rest, body)
         try:
             if body is None and len(segments) == 3:
                 route,chain,identity = segments

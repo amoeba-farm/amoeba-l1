@@ -87,6 +87,16 @@ pub enum Event {
     /// account's, never locked AMBA, and never more in all than the pool sent
     /// this list.
     ToPool { amount: u64 },
+    // ------------------------- AMBA boards' money (`crate::oracle`, AMBA boards)
+    /// `amount` of the signer's AMBA (not staked) goes to the oracle list's
+    /// AMBA ledger, where an AMBA board takes its bonds and funding from
+    /// ([`crate::StakeView::oracle_sent`]; the oracle admits it on the
+    /// signer's next call). Never locked AMBA.
+    DepositOracle { amount: u64 },
+    /// Anyone: credits `account` the AMBA the oracle list paid back to it
+    /// ([`crate::OracleView::amba_returned`]) and this list has not yet
+    /// credited. Never more in all than every account sent the oracle.
+    CollectOracle { account: Id },
 }
 
 /// AMBA this list paid back to the credit pool ([`Event::ToPool`]): the
@@ -173,6 +183,13 @@ pub struct StakeList {
     /// AMBA this list paid back to the pool ([`Event::ToPool`]), ever.
     pool_out: u64,
     pool_payouts: Vec<PoolPayout>,
+    /// AMBA each account sent the oracle list ([`Event::DepositOracle`]),
+    /// ever, and AMBA each account was credited back from it
+    /// ([`Event::CollectOracle`]), ever. Per account the second may exceed the
+    /// first (a challenger's winnings, a delegator's rewards); in all it never
+    /// does.
+    oracle_sent: BTreeMap<Id, u64>,
+    oracle_returned: BTreeMap<Id, u64>,
 }
 
 impl StakeList {
@@ -205,6 +222,14 @@ impl StakeList {
         if self.pool_in > 0 {
             out.extend_from_slice(b"pool");
             (self.pool_in, self.pool_out, &self.pool_payouts)
+                .serialize(&mut out)
+                .expect("serialize into a Vec");
+        }
+        // AMBA sent to the oracle, only once some was: a list without it keeps
+        // its fingerprint.
+        if !self.oracle_sent.is_empty() {
+            out.extend_from_slice(b"oracle-amba");
+            (&self.oracle_sent, &self.oracle_returned)
                 .serialize(&mut out)
                 .expect("serialize into a Vec");
         }
@@ -410,7 +435,36 @@ impl StakeList {
                 });
                 Ok(())
             }
+            Event::DepositOracle { amount } => {
+                nonzero(amount)?;
+                if self.locked(signer).is_some() {
+                    return Err(Error("locked AMBA cannot go to the oracle"));
+                }
+                take(
+                    &mut self.amba,
+                    signer,
+                    amount,
+                    "not that much AMBA (unstake first)",
+                )?;
+                give(&mut self.oracle_sent, signer, amount)
+            }
+            Event::CollectOracle { account } => self.collect_oracle(&account, oracle),
         }
+    }
+
+    fn collect_oracle(&mut self, account: &Id, oracle: &dyn OracleView) -> Res<()> {
+        let credited = self.oracle_returned(account);
+        // A total read at an older position is smaller, and changes nothing.
+        let due = oracle.amba_returned(account).saturating_sub(credited);
+        nonzero(due).map_err(|_| Error("nothing to collect from the oracle"))?;
+        // Never credit AMBA the oracle was not sent: in all, what comes back
+        // is at most what went in.
+        let (sent, returned) = self.oracle_moved()?;
+        if add(returned, due)? > sent {
+            return Err(Error("the oracle returns more AMBA than it was sent"));
+        }
+        give(&mut self.oracle_returned, account, due)?;
+        give(&mut self.amba, account, due)
     }
 
     fn settle(&mut self, account: &Id, source: &Source, oracle: &dyn OracleView) -> Res<()> {
@@ -492,6 +546,30 @@ impl StakeList {
         (self.pool_in, self.pool_out)
     }
 
+    /// AMBA `account` sent the oracle list, ever.
+    pub fn oracle_sent(&self, account: &Id) -> u64 {
+        self.oracle_sent.get(account).copied().unwrap_or(0)
+    }
+
+    /// AMBA `account` was credited back from the oracle list, ever.
+    pub fn oracle_returned(&self, account: &Id) -> u64 {
+        self.oracle_returned.get(account).copied().unwrap_or(0)
+    }
+
+    /// AMBA every account sent the oracle list and was credited back, ever:
+    /// the difference is in the oracle's hands.
+    pub fn oracle_moved(&self) -> Res<(u64, u64)> {
+        let mut sent = 0u64;
+        for a in self.oracle_sent.values() {
+            sent = add(sent, *a)?;
+        }
+        let mut returned = 0u64;
+        for a in self.oracle_returned.values() {
+            returned = add(returned, *a)?;
+        }
+        Ok((sent, returned))
+    }
+
     /// The payouts to the credit pool, in order.
     pub fn pool_payouts(&self) -> &[PoolPayout] {
         &self.pool_payouts
@@ -508,10 +586,13 @@ impl StakeList {
             .collect()
     }
 
-    /// All the AMBA in the list. Only the credit pool's moves change it: it is
-    /// the genesis's plus [`StakeList::pool_moved`]'s in less out.
+    /// All the AMBA in the list, the oracle's AMBA ledger counted as one
+    /// amount ([`StakeList::oracle_moved`]'s sent less credited back). Only the
+    /// credit pool's moves change it: it is the genesis's plus
+    /// [`StakeList::pool_moved`]'s in less out.
     pub fn total(&self) -> Res<u64> {
-        let mut total = add(self.held, self.award_pool)?;
+        let (sent, returned) = self.oracle_moved()?;
+        let mut total = add(add(self.held, self.award_pool)?, sub(sent, returned)?)?;
         for amount in self.amba.values().chain(self.free.values()) {
             total = add(total, *amount)?;
         }
@@ -532,6 +613,10 @@ impl StakeView for StakeList {
 
     fn snapshot(&self) -> Snapshot {
         StakeList::snapshot(self).unwrap_or_default()
+    }
+
+    fn oracle_sent(&self, owner: &Id) -> u64 {
+        StakeList::oracle_sent(self, owner)
     }
 }
 

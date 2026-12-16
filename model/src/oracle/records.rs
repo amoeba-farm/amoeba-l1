@@ -223,6 +223,20 @@ impl Slot {
     }
 }
 
+/// What a board's money is: its bonds, its funding, its delegators' rewards
+/// and its prizes. A board is in USDC (oracle cash) unless its definition
+/// names AMBA (`Call::SetBoardCurrency`, at setup, before any money moved).
+/// AMBA comes from the staking list ([`crate::stake::Event::DepositOracle`])
+/// and goes back to it ([`crate::oracle::Call::WithdrawAmba`]); it never
+/// mixes with oracle cash, which stays one to one with the chain's
+/// `oracle_in - oracle_out`.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Currency {
+    #[default]
+    Usdc,
+    Amba,
+}
+
 /// A product's board.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Board {

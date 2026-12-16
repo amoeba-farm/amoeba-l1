@@ -14,10 +14,13 @@
 //! ChallengeClaim {product, head, seq, file}, ChallengeSource {product, head, file}, FinalizeClaim / RefundCommit /
 //! ClaimPrize {product, head, seq}, FinalizeCase / ClaimRewards {product, head}, SettleContract / OpenValueCase
 //! {product, expiry_ts}, Fund {product, amount}, RollOverPrizes {product, month}, Vote {case, yes}, VoteValue {case,
-//! value}, CashOut {amount} (oracle cash back to the account's collateral on the chain). A reveal: {value, source_ts, salt, origin?, lta?: {effective_from_ts, next_reset_ts, floor, ceiling},
+//! value}, CashOut {amount} (oracle cash back to the account's collateral on the chain), WithdrawAmba {amount} (AMBA
+//! in the oracle back to the staking list, for CollectOracle). A reveal: {value, source_ts, salt, origin?, lta?: {effective_from_ts, next_reset_ts, floor, ceiling},
 //! evidence?: {kind, commitment}}. A file: {bond, reason, alternative_value?, alternative_source_ts?, evidence?,
 //! reason_hash?}. Staking: Stake / Unstake {amount}, Point {source: {product, head, spec}, amount}, Settle {account,
-//! source}, Collect {account}, ToPool {amount} (AMBA, not staked, back to the account's free AMBA in the credit pool).
+//! source}, Collect {account}, ToPool {amount} (AMBA, not staked, back to the account's free AMBA in the credit pool),
+//! DepositOracle {amount} (AMBA, not staked, to the oracle for an AMBA board's bonds and funding), CollectOracle
+//! {account} (AMBA the oracle paid back, credited as AMBA not staked).
 use serde_json::{json, Map, Value};
 
 use crate::oracle::calls::{commitment, File, Reveal};
@@ -326,6 +329,10 @@ fn call(v: &Value, account: u32) -> R<Call> {
         "CashOut" => Call::CashOut {
             amount: u64_of(a, "amount")?,
         },
+        // AMBA in the oracle (an AMBA board's money) back to the staking list.
+        "WithdrawAmba" => Call::WithdrawAmba {
+            amount: u64_of(a, "amount")?,
+        },
         other => return Err(format!("no user call {other}")),
     })
 }
@@ -353,6 +360,12 @@ fn stake(v: &Value) -> R<Event> {
         },
         "ToPool" => Event::ToPool {
             amount: u64_of(a, "amount")?,
+        },
+        "DepositOracle" => Event::DepositOracle {
+            amount: u64_of(a, "amount")?,
+        },
+        "CollectOracle" => Event::CollectOracle {
+            account: id(field(a, "account")?, "account")?,
         },
         other => return Err(format!("no user staking event {other}")),
     })

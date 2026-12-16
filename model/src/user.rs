@@ -132,6 +132,7 @@ pub fn allowed(body: &Body) -> bool {
                 | Call::ListContract { .. }
                 | Call::Rule { .. }
                 | Call::SetRulingDeadline { .. }
+                | Call::SetBoardCurrency { .. }
         ),
         Body::Stake(e) => matches!(
             e,
@@ -141,6 +142,8 @@ pub fn allowed(body: &Body) -> bool {
                 | Event::Settle { .. }
                 | Event::Collect { .. }
                 | Event::ToPool { .. }
+                | Event::DepositOracle { .. }
+                | Event::CollectOracle { .. }
         ),
     }
 }
@@ -295,7 +298,8 @@ pub struct CallNotes {
     /// position -> (account, amount) (`credit::PoolFeed`).
     pub pool_ins: BTreeMap<u64, (u32, u64)>,
     /// The market's board is locked (`board::BoardDef::locked`: the house's bootstrap quarter): a user's call backs
-    /// nothing but moving its own money back out (a CashOut, a ToPool; a deposit's CashIn and a pool's FromPool still
+    /// nothing but moving its own money back out (a CashOut, a ToPool, a WithdrawAmba and its CollectOracle; a
+    /// deposit's CashIn and a pool's FromPool still
     /// land), so nothing a user sent in is ever stuck.
     pub locked: bool,
     /// Every house revenue import applied on the chain: its position -> (the credit owner's account, amount)
@@ -411,7 +415,8 @@ impl CallNotes {
         if self.locked
             && !matches!(
                 body,
-                Body::Oracle(Call::CashOut { .. }) | Body::Stake(Event::ToPool { .. })
+                Body::Oracle(Call::CashOut { .. } | Call::WithdrawAmba { .. })
+                    | Body::Stake(Event::ToPool { .. } | Event::CollectOracle { .. })
             )
         {
             return false;

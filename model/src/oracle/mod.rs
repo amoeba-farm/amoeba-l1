@@ -8,7 +8,7 @@
 //! - No Solana types: accounts are [`crate::Id`], records sit at the model's
 //!   own [`Key`]s, and a [`Period`] is a plain record.
 //! - The host is the list's own state ([`OracleList`]).
-//! - The oracle keeps no AMBA (owner decision 5). Stake is pointed at a
+//! - The oracle keeps no stake (owner decision 5). Stake is pointed at a
 //!   source in the staking list; a delegation admits at most what is pointed
 //!   there less what was admitted already, and what the rules do with it is
 //!   recorded per owner and source as a [`crate::Backing`] (released,
@@ -16,7 +16,16 @@
 //!   list carries it out. [`Call::Bounce`] gives back stake pointed at a
 //!   source that takes none.
 //! - What the old port burned is held and never paid out: AMBA as `slashed`
-//!   (owner decision 6), cash in [`OracleList::cash_held`].
+//!   (owner decision 6), cash in [`OracleList::cash_held`], an AMBA board's
+//!   forfeited bonds in [`OracleList::amba_held`].
+//! - A board's money is USDC (oracle cash) or AMBA ([`records::Currency`]).
+//!   An AMBA board's bonds, funding, rewards and prizes are AMBA the staking
+//!   list sent here ([`crate::stake::Event::DepositOracle`], a total only
+//!   growing, admitted on the sender's next call) and AMBA paid back there
+//!   ([`Call::WithdrawAmba`], a total only growing, credited by
+//!   [`crate::stake::Event::CollectOracle`]): the staking list counts what is
+//!   here as one amount, sent less credited back. It is not stake: it backs
+//!   no source and votes in no case.
 //! - Genesis names the council (owner decision 4); `SetCouncil` takes three
 //!   of its current seats. The chain's admin is a genesis-named operator.
 //! - Time is the node's ([`Ctx::now`]); the block height is the list's
@@ -79,7 +88,7 @@ pub struct Payout {
 
 /// The oracle list's state: its records, the periods, its cash, and what it
 /// did with the stake pointed at its sources.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct OracleList {
     records: BTreeMap<Key, Vec<u8>>,
     periods: BTreeMap<Key, Period>,
@@ -101,10 +110,48 @@ pub struct OracleList {
     cash_in: u64,
     cash_out: u64,
     payouts: Vec<Payout>,
+    /// AMBA boards' money ([`records::Currency::Amba`]), apart from cash:
+    /// each account's AMBA not in the oracle's hands, AMBA the oracle holds
+    /// (bonds, funding, rewards and prizes owed), AMBA forfeited (held, never
+    /// paid out), and per account what it admitted from the staking list and
+    /// paid back there, ever.
+    amba: BTreeMap<Id, u64>,
+    amba_custody: u64,
+    amba_held: u64,
+    amba_admitted: BTreeMap<Id, u64>,
+    amba_returned: BTreeMap<Id, u64>,
     /// With no council seats and no operator: the
     /// stakers decide, the calendar runs itself. `None`: the legacy list
     /// with seats and an operator.
     pub(crate) stakers: Option<stakers::Stakers>,
+}
+
+/// The derived form, field by field, with the AMBA ledger only once some AMBA was admitted: the list services'
+/// fingerprint hashes this text (`order.rs`), so a log that never moves AMBA keeps the fingerprint it had before the
+/// ledger existed.
+impl std::fmt::Debug for OracleList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("OracleList");
+        d.field("records", &self.records)
+            .field("periods", &self.periods)
+            .field("operator", &self.operator)
+            .field("cash", &self.cash)
+            .field("cash_custody", &self.cash_custody)
+            .field("cash_held", &self.cash_held)
+            .field("backings", &self.backings)
+            .field("awarded", &self.awarded)
+            .field("cash_in", &self.cash_in)
+            .field("cash_out", &self.cash_out)
+            .field("payouts", &self.payouts);
+        if !self.amba_admitted.is_empty() {
+            d.field("amba", &self.amba)
+                .field("amba_custody", &self.amba_custody)
+                .field("amba_held", &self.amba_held)
+                .field("amba_admitted", &self.amba_admitted)
+                .field("amba_returned", &self.amba_returned);
+        }
+        d.field("stakers", &self.stakers).finish()
+    }
 }
 
 impl OracleList {
@@ -349,6 +396,95 @@ impl OracleList {
         Ok(total)
     }
 
+    /// A board's currency (USDC unless set).
+    pub fn currency(&self, product: &[u8; 32]) -> records::Currency {
+        self.get(&keys::board_currency(product))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// `account`'s AMBA not in the oracle's hands (admitted so far).
+    pub fn amba(&self, account: &Id) -> u64 {
+        self.amba.get(account).copied().unwrap_or(0)
+    }
+
+    /// `account`'s AMBA not in the oracle's hands, counting what the staking
+    /// list at `stake` sent and this list has not admitted yet: what its next
+    /// call can bond or fund with.
+    pub fn amba_available(&self, account: &Id, stake: &dyn StakeView) -> u64 {
+        let pending = stake
+            .oracle_sent(account)
+            .saturating_sub(self.amba_admitted(account));
+        self.amba(account).saturating_add(pending)
+    }
+
+    /// AMBA the oracle holds for AMBA boards' bonds, funding, rewards and prizes.
+    pub fn amba_custody(&self) -> u64 {
+        self.amba_custody
+    }
+
+    /// AMBA boards' forfeited bonds. Nothing pays it out.
+    pub fn amba_held(&self) -> u64 {
+        self.amba_held
+    }
+
+    /// AMBA `account` sent from the staking list that this list admitted, ever.
+    pub fn amba_admitted(&self, account: &Id) -> u64 {
+        self.amba_admitted.get(account).copied().unwrap_or(0)
+    }
+
+    /// Checks the AMBA ledger: what is here is what came in less what went
+    /// back, `sum(amba) + amba_custody + amba_held == sum(admitted) -
+    /// sum(returned)`. Returns that amount.
+    pub fn total_amba(&self) -> Res<u64> {
+        let mut total = add(self.amba_custody, self.amba_held)?;
+        for a in self.amba.values() {
+            total = add(total, *a)?;
+        }
+        let (mut admitted, mut returned) = (0u64, 0u64);
+        for a in self.amba_admitted.values() {
+            admitted = add(admitted, *a)?;
+        }
+        for a in self.amba_returned.values() {
+            returned = add(returned, *a)?;
+        }
+        if add(total, returned)? != admitted {
+            return Err(Error("the AMBA ledger differs from what came and went"));
+        }
+        Ok(total)
+    }
+
+    /// What the staking list at `stake` sent `owner`'s way since this list
+    /// last looked becomes `owner`'s AMBA here. An older staking position
+    /// shows less and changes nothing.
+    pub(crate) fn admit_amba(&mut self, stake: &dyn StakeView, owner: &Id) -> Res<()> {
+        let sent = stake.oracle_sent(owner);
+        let admitted = self.amba_admitted(owner);
+        if sent > admitted {
+            let have = self.amba.entry(*owner).or_default();
+            *have = add(*have, sent - admitted)?;
+            self.amba_admitted.insert(*owner, sent);
+        }
+        Ok(())
+    }
+
+    /// `amount` of `account`'s AMBA back to the staking list: its total paid
+    /// back grows, which [`crate::stake::Event::CollectOracle`] credits.
+    pub(crate) fn return_amba(&mut self, account: &Id, amount: u64) -> Res<()> {
+        if amount == 0 {
+            return Err(Error("nothing to withdraw"));
+        }
+        let have = self.amba(account);
+        if have < amount {
+            return Err(Error("not that much AMBA"));
+        }
+        self.amba.insert(*account, have - amount);
+        let out = self.amba_returned.entry(*account).or_default();
+        *out = add(*out, amount)?;
+        Ok(())
+    }
+
     /// Every owner and source the list has backing for.
     pub fn backings(&self) -> impl Iterator<Item = (&(Id, Source), &Backing)> {
         self.backings.iter()
@@ -445,6 +581,57 @@ impl OracleList {
         Ok(())
     }
 
+    /// `amount` of `owner`'s money in `currency` into the oracle's hands.
+    pub(crate) fn take_funds(
+        &mut self,
+        currency: records::Currency,
+        owner: &Id,
+        amount: u64,
+    ) -> Res<()> {
+        match currency {
+            records::Currency::Usdc => self.take_cash(owner, amount),
+            records::Currency::Amba => {
+                let have = self.amba(owner);
+                if amount > have {
+                    return Err(Error("not that much AMBA in the oracle (deposit first)"));
+                }
+                self.amba.insert(*owner, have - amount);
+                self.amba_custody = add(self.amba_custody, amount)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// `amount` in `currency` from the oracle's hands to `owner`.
+    pub(crate) fn give_funds(
+        &mut self,
+        currency: records::Currency,
+        owner: &Id,
+        amount: u64,
+    ) -> Res<()> {
+        match currency {
+            records::Currency::Usdc => self.give_cash(owner, amount),
+            records::Currency::Amba => {
+                self.amba_custody = sub(self.amba_custody, amount)?;
+                let have = self.amba.entry(*owner).or_default();
+                *have = add(*have, amount)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// `amount` in `currency` from the oracle's hands into its held pot.
+    pub(crate) fn hold_funds(&mut self, currency: records::Currency, amount: u64) -> Res<()> {
+        match currency {
+            records::Currency::Usdc => self.hold_cash(amount),
+            records::Currency::Amba => {
+                self.amba_custody = sub(self.amba_custody, amount)?;
+                self.amba_held = add(self.amba_held, amount)?;
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) fn backing_mut(&mut self, owner: &Id, source: &Source) -> &mut Backing {
         self.backings.entry((*owner, *source)).or_default()
     }
@@ -466,6 +653,10 @@ impl OracleView for OracleList {
 
     fn awarded(&self, account: &Id) -> u64 {
         self.awarded.get(account).copied().unwrap_or(0)
+    }
+
+    fn amba_returned(&self, owner: &Id) -> u64 {
+        self.amba_returned.get(owner).copied().unwrap_or(0)
     }
 }
 
@@ -497,6 +688,11 @@ impl Oracle<'_> {
 
     pub fn board(&self, product: &[u8; 32]) -> Res<records::Board> {
         self.load(&keys::board(product), "no such board")
+    }
+
+    /// What `product`'s board takes and pays.
+    pub fn currency(&self, product: &[u8; 32]) -> records::Currency {
+        self.list.currency(product)
     }
 
     pub fn head(&self, product: &[u8; 32], head: u32) -> Res<records::Head> {

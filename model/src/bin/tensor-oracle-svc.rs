@@ -463,7 +463,7 @@ fn run(args: &[String]) {
     let mut p = Pipe::with_store(conf.g.clone(), me, &log.genesis, store).expect("a service");
     // LIVE, a TC_WORM_GUARD sink: the oracle price rows (op 5, the house worm's mark) to the ring and imported.
     p.prices = opt.contains_key("--price-rows");
-    // A locked board (the house's bootstrap quarter) takes no user call but a CashOut (user::CallNotes::locked).
+    // A locked board (the house's bootstrap quarter) takes no user call but money going back out (user::CallNotes::locked).
     p.calls.locked = opt.get("--board").is_some_and(|b| {
         tensor_model::board::BoardDef::read(Path::new(b))
             .unwrap_or_else(|e| panic!("--board {b}: {e}"))
@@ -912,11 +912,18 @@ fn run(args: &[String]) {
                         })
                         .collect();
                     let pointed: u64 = stake.pointings_of(&id).iter().map(|(_, n)| n).sum();
+                    // An AMBA board's money: the account's AMBA in the oracle (what its next call can bond or fund
+                    // with, counting what it sent and the oracle has not admitted yet), and AMBA the oracle paid back
+                    // that the staking list has not credited yet (a CollectOracle credits it).
+                    let collectable = tensor_model::OracleView::amba_returned(oracle, &id)
+                        .saturating_sub(stake.oracle_returned(&id));
                     accounts.insert(
                         account.to_string(),
                         serde_json::json!({"cash": oracle.cash(&id), "amba": stake.amba(&id), "freeStake": stake.free(&id),
                                            "pointed": pointed, "staked": stake.free(&id).saturating_add(pointed),
-                                           "pointings": pointings}),
+                                           "pointings": pointings,
+                                           "oracleAmba": oracle.amba_available(&id, stake),
+                                           "oracleAmbaCollectable": collectable}),
                     );
                 }
                 let heads: Vec<serde_json::Value> = (0u32..)
@@ -949,8 +956,14 @@ fn run(args: &[String]) {
                         |q| serde_json::json!({"account": q.account, "amount": q.amount, "n": q.n}),
                     )
                     .collect();
+                let currency = match oracle.currency(&product_expiry.0) {
+                    tensor_model::oracle::records::Currency::Usdc => "usdc",
+                    tensor_model::oracle::records::Currency::Amba => "amba",
+                };
                 serde_json::json!({
                     "product": user_json::product_name(&product_expiry.0),
+                    "currency": currency,
+                    "oracleAmba": {"custody": oracle.amba_custody(), "held": oracle.amba_held()},
                     "cash": {"in": cash_in, "out": cash_out, "deposits": deposits_seen, "payouts": payouts},
                     "amba": {"in": amba_in, "out": amba_out, "moves": pool_ins_seen, "payouts": amba_payouts,
                              "poolLog": pool_log.is_some(), "poolStopped": pool_feed.stopped()},

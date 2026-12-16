@@ -7,7 +7,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::{Id, StakeView};
 
-use crate::oracle::records::{ClaimKind, Evidence, Item, Lta, Params, Ruling};
+use crate::oracle::records::{ClaimKind, Currency, Evidence, Item, Lta, Params, Ruling};
 use crate::oracle::{Ctx, Error, Oracle, Res};
 
 pub use crate::oracle::claims::commitment;
@@ -281,6 +281,18 @@ pub enum Call {
         product: [u8; 32],
         amount: u64,
     },
+    // ------------------------- AMBA boards (`records::Currency`)
+    /// The operator (at genesis, or a passed proposal): `product`'s board
+    /// takes and pays AMBA, not USDC. Only on a board no money has touched.
+    SetBoardCurrency {
+        product: [u8; 32],
+        currency: Currency,
+    },
+    /// The signer's `amount` of AMBA in the oracle's hands back to the
+    /// staking list, where [`crate::stake::Event::CollectOracle`] credits it.
+    WithdrawAmba {
+        amount: u64,
+    },
 }
 
 /// The operator's old human choices, now the stakers' (`Call::Propose`).
@@ -309,6 +321,10 @@ pub enum Decision {
     SetRulingDeadline {
         product: [u8; 32],
         secs: u64,
+    },
+    SetBoardCurrency {
+        product: [u8; 32],
+        currency: Currency,
     },
 }
 
@@ -355,6 +371,9 @@ impl Decision {
             Decision::SetRulingDeadline { product, secs } => {
                 Call::SetRulingDeadline { product, secs }
             }
+            Decision::SetBoardCurrency { product, currency } => {
+                Call::SetBoardCurrency { product, currency }
+            }
         }
     }
 }
@@ -382,6 +401,9 @@ pub(crate) fn run(o: &mut Oracle<'_>, ctx: &Ctx, call: &Call, stake: &dyn StakeV
     if by_stakers && matches!(call, Call::SetCouncil { .. } | Call::Rule { .. }) {
         return Err(Error("no council seats: the stakers decide"));
     }
+    // AMBA this signer sent from the staking list since its last call is the
+    // oracle's to use now (an AMBA board's bonds and funding come from it).
+    o.list.admit_amba(stake, who)?;
     match call {
         Call::Vote { case, yes } => stakers::vote(o, who, *case, *yes),
         Call::VoteValue { case, value } => stakers::vote_value(o, who, *case, *value),
@@ -578,5 +600,10 @@ pub(crate) fn run(o: &mut Oracle<'_>, ctx: &Ctx, call: &Call, stake: &dyn StakeV
         Call::CashIn { amount } => o.list.take_in(who, *amount),
         Call::CashOut { amount } => o.list.pay_out(who, *amount),
         Call::HouseRevenue { product, amount } => rewards::house_revenue(o, who, product, *amount),
+        Call::SetBoardCurrency { product, currency } => {
+            operator(o, ctx)?;
+            setup::set_board_currency(o, product, *currency)
+        }
+        Call::WithdrawAmba { amount } => o.list.return_amba(who, *amount),
     }
 }

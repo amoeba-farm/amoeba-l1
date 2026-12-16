@@ -115,6 +115,12 @@ pub trait StakeView {
     fn snapshot(&self) -> vote::Snapshot {
         vote::Snapshot::default()
     }
+    /// AMBA `owner` has sent from the staking list into the oracle's AMBA
+    /// ledger ([`stake::Event::DepositOracle`]), ever: what an AMBA board's
+    /// bonds and funding are paid from. None by default.
+    fn oracle_sent(&self, _owner: &Id) -> u64 {
+        0
+    }
 }
 
 /// What the staking list reads of the oracle list, at the position its event
@@ -126,6 +132,12 @@ pub trait OracleView {
     /// AMBA the oracle list has awarded `account` as a winning challenger,
     /// ever.
     fn awarded(&self, account: &Id) -> u64;
+    /// AMBA the oracle list has paid `owner` back out of its AMBA ledger
+    /// ([`oracle::Call::WithdrawAmba`]), ever: what the staking list credits
+    /// by [`stake::Event::CollectOracle`]. None by default.
+    fn amba_returned(&self, _owner: &Id) -> u64 {
+        0
+    }
 }
 
 /// Why an event was rejected. A rejected event changes nothing.

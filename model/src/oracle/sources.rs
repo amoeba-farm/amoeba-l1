@@ -95,7 +95,7 @@ pub(crate) fn challenge(
             },
         )?;
     }
-    o.list.take_cash(who, f.bond)?;
+    o.list.take_funds(o.currency(product), who, f.bond)?;
     head.case.challenges.push(new_challenge(who, f, now));
     let end = head.case.window_end_ts;
     o.put(keys::head(product, head_id), &head)?;
@@ -126,11 +126,13 @@ pub(crate) fn finalize(o: &mut Oracle<'_>, product: &[u8; 32], head_id: u32) -> 
     let mut board = o.board(product)?;
     let params = board.params.rules();
     let (places, challenges) = bonded(&head.case.challenges);
-    refund_unruled(o, &mut head.case.challenges)?;
+    refund_unruled(o, product, &mut head.case.challenges)?;
+    let currency = o.currency(product);
     let proposer = head.proposer;
     if !challenges.iter().any(|c| c.won) {
         let resolution = outcome::resolve_source(&challenges, 0, params.proposer_slash_bps);
-        o.list.give_cash(&proposer, resolution.to_proposer)?;
+        o.list
+            .give_funds(currency, &proposer, resolution.to_proposer)?;
         head.case.status = CASE_STOOD;
     } else {
         let dkey = keys::delegation(product, head_id, &proposer);
@@ -160,7 +162,7 @@ pub(crate) fn finalize(o: &mut Oracle<'_>, product: &[u8; 32], head_id: u32) -> 
         for (&i, (usdc, amba)) in places.iter().zip(paid) {
             let c = &mut head.case.challenges[i];
             if *usdc > 0 {
-                o.list.give_cash(&c.challenger, *usdc)?;
+                o.list.give_funds(currency, &c.challenger, *usdc)?;
                 c.paid_usdc = *usdc;
             }
             if *amba > 0 {
@@ -170,7 +172,7 @@ pub(crate) fn finalize(o: &mut Oracle<'_>, product: &[u8; 32], head_id: u32) -> 
         }
         take_for_winners(o, &proposer, &head, taken, &awards)?;
         if resolution.burned > 0 {
-            o.list.hold_cash(resolution.burned)?;
+            o.list.hold_funds(currency, resolution.burned)?;
             board.cash_held = add(board.cash_held, resolution.burned)?;
         }
         head.case.proposer_slashed = taken;

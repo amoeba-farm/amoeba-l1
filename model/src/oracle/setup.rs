@@ -4,7 +4,7 @@ use ameba_oracle_heads::channels::MixBasis;
 use sha2::{Digest, Sha256};
 
 use crate::oracle::records::{
-    Board, Component, Item, Object, Params, Slot, CHANNELS, MAX_ITEMS, RING,
+    Board, Component, Currency, Item, Object, Params, Slot, CHANNELS, MAX_ITEMS, RING,
 };
 use crate::oracle::{keys, Error, Oracle, Res};
 use crate::Id;
@@ -48,6 +48,26 @@ fn append_item(board: &mut Board, item: &Item) -> Res<()> {
         });
     }
     Ok(())
+}
+
+/// `product`'s board takes and pays `currency`. Its money's unit changes
+/// what every amount on it means, so only a board nothing has bonded, funded
+/// or paid yet.
+pub(crate) fn set_board_currency(
+    o: &mut Oracle<'_>,
+    product: &[u8; 32],
+    currency: Currency,
+) -> Res<()> {
+    let board = o.board(product)?;
+    if board.head_count != 0
+        || board.delegator_funded != 0
+        || board.prize_funded != 0
+        || board.reserve != 0
+        || board.cash_held != 0
+    {
+        return Err(Error("the board's money has moved: its currency stays"));
+    }
+    o.put(keys::board_currency(product), &currency)
 }
 
 pub(crate) fn init_board(

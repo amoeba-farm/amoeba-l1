@@ -405,7 +405,7 @@ fn a_users_source_joins_a_row_and_moves_the_index() {
 }
 
 /// An open quarter's board (Solana's Heads molds, 2027-Q1): the genesis makes up no money and posts no source; a user
-/// backs and posts the first head with their own AMBA, and the contract waits for three origins per settling channel.
+/// backs and posts the first head with their own AMBA, and the contract waits for live origins per settling channel.
 #[test]
 fn an_open_quarter_starts_fresh_and_its_heads_are_the_users() {
     // Listed in December, ahead of its quarter: its board takes heads now, its own period is the quarter's.
@@ -414,7 +414,7 @@ fn an_open_quarter_starts_fresh_and_its_heads_are_the_users() {
     )
     .unwrap();
     const Q1: u64 = 1_798_761_600; // 2027-01-01 00:00 UTC, the quarter's start
-    let amba = b.params.floor_post; // exactly the posting floor (50,000 AMBA in atoms)
+    let amba = b.params.floor_post; // exactly the posting floor (1,000 AMBA in atoms)
     let roots = (0..4).map(feed::stand_in_root).collect();
     let mut cfg = Config::new(7, Scenario::Live, roots);
     cfg.product = b.product_id();
@@ -504,9 +504,9 @@ fn an_open_quarter_starts_fresh_and_its_heads_are_the_users() {
     let head = list.head(&product, 0).expect("the user's head");
     assert_eq!(head.component, 0);
     assert_eq!(head.status, HeadStatus::Open);
-    // One source is not three origins: the quarter's contract does not list on it.
+    // An Open source (not filled, not live) is no origin: the quarter's contract does not list on it.
     assert_eq!(live_value(list, &product, b.expiry()), None);
-    // Its period is the quarter's (Forming, waiting for three origins); the calendar opened no 2027-01-01 one on it.
+    // Its period is the quarter's (Forming, waiting for live origins); the calendar opened no 2027-01-01 one on it.
     assert_eq!(
         list.period(&product, b.expiry()).map(|p| p.status),
         Some(PeriodStatus::Forming)

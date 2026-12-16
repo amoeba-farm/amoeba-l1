@@ -3,19 +3,19 @@
 use ameba_oracle_heads::rewards;
 
 use crate::oracle::claims::epoch_at;
-use crate::oracle::records::{ClaimStatus, Delegation, Epoch};
+use crate::oracle::records::{ClaimStatus, Currency, Delegation, Epoch};
 use crate::oracle::rules as r;
 use crate::oracle::{add, keys, Error, Oracle, Res};
 use crate::Id;
 
-/// `amount` USDC into the board: the prize cut to this month's prize pool,
+/// `amount` of the board's currency into the board: the prize cut to this month's prize pool,
 /// the rest over the live delegation (held in reserve while nothing earns).
 pub(crate) fn fund(o: &mut Oracle<'_>, who: &Id, product: &[u8; 32], amount: u64) -> Res<()> {
     if amount == 0 {
         return Err(Error("nothing to fund"));
     }
     let mut board = o.board(product)?;
-    o.list.take_cash(who, amount)?;
+    o.list.take_funds(o.currency(product), who, amount)?;
     let now = o.now;
     let (month, mut epoch) = epoch_at(o, product, now)?;
     let (prizes, share) = rewards::split_inflow(amount, board.params.prize_cut_bps);
@@ -37,7 +37,7 @@ pub(crate) fn fund(o: &mut Oracle<'_>, who: &Id, product: &[u8; 32], amount: u64
 /// The house's revenue (`Call::HouseRevenue`): `amount` the chain moved from the credit owner's row into the oracle is
 /// `who`'s oracle cash (a CashIn's effect), then funds `product`'s board exactly as `Fund` does. A board that cannot
 /// take it (none for `product`) leaves the cash with `who` and nothing else changed: the chain's oracle_in and the
-/// oracle's cash moved in stay equal either way.
+/// oracle's cash moved in stay equal either way. An AMBA board takes no USDC: the revenue stays `who`'s cash.
 pub(crate) fn house_revenue(
     o: &mut Oracle<'_>,
     who: &Id,
@@ -45,6 +45,9 @@ pub(crate) fn house_revenue(
     amount: u64,
 ) -> Res<()> {
     o.list.take_in(who, amount)?;
+    if o.currency(product) != Currency::Usdc {
+        return Ok(());
+    }
     let kept = o.list.clone();
     if fund(o, who, product, amount).is_err() {
         *o.list = kept;
@@ -72,7 +75,7 @@ pub(crate) fn claim_rewards(
     board.delegator_paid = add(board.delegator_paid, amount)?;
     o.put(keys::board(product), &board)?;
     o.put(key, &d)?;
-    o.list.give_cash(who, amount)
+    o.list.give_funds(o.currency(product), who, amount)
 }
 
 /// Once a month ended, its prize money that no prize can claim
@@ -135,5 +138,5 @@ pub(crate) fn claim_prize(
     o.put(keys::claim(product, head_id, seq), &claim)?;
     o.put(ekey, &epoch)?;
     o.put(keys::board(product), &board)?;
-    o.list.give_cash(who, payout)
+    o.list.give_funds(o.currency(product), who, payout)
 }
