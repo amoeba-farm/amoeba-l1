@@ -394,6 +394,18 @@ WORM_FN void copy_state(uint8_t *dst, const uint8_t *src, unsigned len, Workers 
         dst[i] = src[i];
 }
 
+// One lane alone (Workers{0, 1}) on a card: the unified chain's tick (TC_UNIFIED_WORM_VM;
+// docs/worm.md 6.8) runs every VM on rank 0 of the execution walk's grid while the other 31 lanes of its
+// warp wait at the walk's grid barrier. A full-mask __shfl_sync there waits for those lanes, which wait for it: the
+// first card run of the AMBA spot worm hung all four validators at the first TICK that admitted a worm (16 December).
+// So on that chain the two broadcasts below run only with a whole warp (count 32); with one lane, lane 0 already holds
+// the values. Every other build keeps them as they are (its scalar path is not on the card's walk). Broken build
+// (traffic/unified_worm_lanes.py --mutants; service/test_unified_worm_lanes_card.sh): TC_BREAK_UW_LANES.
+#if defined(TC_UNIFIED_WORM_VM) && TC_UNIFIED_WORM_VM && !defined(TC_BREAK_UW_LANES)
+#define WORM_VM_ONE_LANE_BROADCAST 1
+#else
+#define WORM_VM_ONE_LANE_BROADCAST 0
+#endif
 WORM_FN void execute_worm(const Invocation &vm, const uint8_t *context, uint8_t *scratch,
                           Result &out, Workers workers, int8_t *lut_cache, VmState *state) {
     Memory mem{context,        vm.weights,   vm.private_state,     scratch,
@@ -419,6 +431,9 @@ WORM_FN void execute_worm(const Invocation &vm, const uint8_t *context, uint8_t 
             call = advance_scalar(vm, mem, *state, out, pc, depth, count, used, status);
         workers.sync(); // Publish the leader's register, state and scratch writes.
 #ifdef __CUDA_ARCH__
+#if WORM_VM_ONE_LANE_BROADCAST
+        if (workers.count == 32)
+#endif
         call = __shfl_sync(0xffffffff, call, 0);
 #endif
         if (!call)
@@ -427,6 +442,9 @@ WORM_FN void execute_worm(const Invocation &vm, const uint8_t *context, uint8_t 
         workers.sync(); // Finish all precompile reads and writes before scalar execution resumes.
     }
 #ifdef __CUDA_ARCH__
+#if WORM_VM_ONE_LANE_BROADCAST
+    if (workers.count == 32)
+#endif
     status = Status(__shfl_sync(0xffffffff, unsigned(status), 0));
 #endif
     if (status == Status::OK) {

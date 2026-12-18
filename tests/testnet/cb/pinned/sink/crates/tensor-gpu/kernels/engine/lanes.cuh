@@ -13,7 +13,10 @@
 //    the launch gives (window.cuh Place): a test-size choice, never a rule.
 // Every result is tc's (tc::apply_event's market and outcome, event after event).
 #include "../tc.cuh"
+#include <type_traits>
+#ifndef TC_HOST_WALK_EQ
 #include <cuda/atomic>
+#endif
 
 #ifndef TC_PACKED_ENDPOINT_UPPER
 #define TC_PACKED_ENDPOINT_UPPER 0
@@ -306,8 +309,8 @@ static __device__ __noinline__ uint8_t walk_co_admits(const MarketState* m, cons
   const Balance& a = acc[account];
   int64_t n, c;
   if (!checked_add(a.net_lots, side == BID ? lots : -lots, n) ||
-      !checked_add(a.collateral, (side == BID ? -cost : cost) * CO_K, c)) return ARITHMETIC_OVERFLOW;
-  return co_free(n, c, g) >= 0 ? OK : COLLATERAL_SHORT;
+      !checked_add(a.collateral, (side == BID ? -cost : cost) * market_k(*home), c)) return ARITHMETIC_OVERFLOW;
+  return co_free_at(market_k(*home), n, c, g) >= 0 ? OK : COLLATERAL_SHORT;
 }
 #endif
 
@@ -320,11 +323,54 @@ static_assert(ENDPOINT_ROOM_BITS >= 31 && ENDPOINT_ROOM_BITS <= 62,
 constexpr int64_t ENDPOINT_ROOM_MASK = (int64_t(1) << ENDPOINT_ROOM_BITS) - 1;
 constexpr int64_t ENDPOINT_UPPER_MAX = INT64_MAX >> ENDPOINT_ROOM_BITS;
 
+#if TC_CO_MARGIN_BOUND || TC_RANGES
+TC_FN uint8_t co_margin_sides(const MarketState& market, uint32_t a, uint64_t bids, uint64_t asks,
+                              __int128 lots, __int128 cash) {
+  const auto& balance = market.accounts[a];
+  const auto& g = market.agg[a];
+  const __int128 n = balance.net_lots, cl = balance.collateral;
+  const __int128 low = cl - (__int128)market_k(market) * g.bid_cost;
+  const __int128 high = cl + (__int128)market_k(market) * (CO_TOP * (n - g.ask_lots) + g.ask_cost);
+  const bool unsafe = g.bid_lots < 0 || g.ask_lots < 0 || g.bid_cost < 0 || g.ask_cost < 0 ||
+      g.bid_cost > (__int128)CO_TOP * g.bid_lots || g.ask_cost > (__int128)CO_TOP * g.ask_lots ||
+      n - lots < INT64_MIN || n + lots > INT64_MAX || cl - cash < INT64_MIN || cl + cash > INT64_MAX;
+  const bool bid = !unsafe && low >= (__int128)market_k(market) * bids;
+  const bool ask = !unsafe && high >= (__int128)market_k(market) * asks;
+  return uint8_t(bid) | (uint8_t(ask) << 1);
+}
+#endif
+
 struct EndpointBalance {
   int64_t room[2];
 };
 
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
+TC_FN unsigned co_prepare_endpoint(const MarketState& m, uint32_t a, __int128 submitted,
+                                   __int128 cash, EndpointBalance& out) {
+  const auto& b = m.accounts[a];
+  const auto& g = m.agg[a];
+  const __int128 net = b.net_lots, collateral = b.collateral;
+  const __int128 low = collateral - __int128(market_k(m)) * g.bid_cost;
+  const __int128 high = collateral + __int128(market_k(m)) * (CO_TOP * (net - g.ask_lots) + g.ask_cost);
+  const __int128 room = (2 * submitted + g.bid_lots + g.ask_lots) * CO_TOP;
+  if (g.bid_lots < 0 || g.ask_lots < 0 || g.bid_cost < 0 || g.ask_cost < 0 ||
+      g.bid_cost > __int128(CO_TOP) * g.bid_lots || g.ask_cost > __int128(CO_TOP) * g.ask_lots ||
+#if TC_RELIST
+      low < 0 || high < 0 || low / market_k(m) + room > INT64_MAX || high / market_k(m) + room > INT64_MAX ||
+#else
+      low < 0 || high < 0 || low / CO_K + room > INT64_MAX || high / CO_K + room > INT64_MAX ||
+#endif
+      net - submitted < INT64_MIN || net + submitted > INT64_MAX ||
+      collateral - cash < INT64_MIN || collateral + cash > INT64_MAX) return 1;
+  out = {{int64_t(low / market_k(m)), int64_t(high / market_k(m))}};
+#if TC_PACKED_ENDPOINT_UPPER
+  // A packed high field conservatively ignores removals.
+  if (low / market_k(m) + room > ENDPOINT_ROOM_MASK || high / market_k(m) + room > ENDPOINT_ROOM_MASK ||
+      g.ask_lots + submitted > ENDPOINT_UPPER_MAX || g.bid_lots + submitted > ENDPOINT_UPPER_MAX) return 2;
+#endif
+  return 0;
+}
+
 TC_FN uint32_t endpoint_price(uint32_t side, uint32_t price) {
   return side == BID ? price : uint32_t(CO_TOP) - price;
 }
@@ -388,7 +434,7 @@ struct Walker {
   Outcome* out;
   const uint64_t* positions;
   uint32_t best_bid, best_ask, free_head, live, k;
-#if TC_CO_SERIAL_MARGIN_BOUND
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
   bool margin_certified = false;
   const uint8_t* margin_accounts = nullptr;
 #endif
@@ -538,8 +584,8 @@ struct Walker {
 #endif
 
   TC_FN bool post_inline(uint32_t account) const {
-#if TC_CO_SERIAL_MARGIN_BOUND
-#ifndef TC_BREAK_CO_NET_SIDES
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
+#if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
     if (endpoints) return false;
 #endif
     return !margin_accounts || margin_accounts[account] != 3;
@@ -548,7 +594,6 @@ struct Walker {
     return true;
 #endif
   }
-
   TC_FN uint32_t window_slot(uint64_t target, uint32_t before) const {
     const uint64_t offset = target - positions[0];
     if (offset < before && positions[offset] == target)
@@ -584,10 +629,11 @@ struct Walker {
     ws->table[h] = 0;
   }
   // amount: a deposit's or withdraw's reserved[0] (ops 8, 9; collateral only), else unused.
-  template<bool Compact, bool Packed = false, bool Streamed = false, bool Pending = false, bool Upper = false>
+  template<bool Compact, bool Packed = false, bool Streamed = false, bool Pending = false, bool Upper = false, class Effects = void>
   __device__ __forceinline__ void one(uint32_t i, uint64_t position, uint32_t op, uint32_t side, uint32_t account,
                                       uint32_t limit, uint32_t qty, uint64_t target, uint64_t amount, uint8_t reason,
-                                      uint4* result = nullptr, uint32_t funding = 0, PendingOrder* pending = nullptr) {
+                                      uint4* result = nullptr, uint32_t funding = 0, PendingOrder* pending = nullptr, Effects* effects = nullptr) {
+    constexpr bool hybrid = !std::is_void_v<Effects>;
 #ifdef TC_ENGINE_BREAK_POSITION
     // Broken build (record, prediction E1): the test program's rule, first + i.
     position = positions[0] + i;
@@ -600,7 +646,13 @@ struct Walker {
     (void)amount;
     (void)funding;
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
-    const bool check_side = endpoints && (!(Packed && Streamed) || !(funding & (1u << (side & 1u))));
+    if constexpr (!(Packed && Streamed)) {
+      if (endpoints && reason==OK && margin_accounts) {
+        funding=margin_accounts[account];
+        if constexpr (hybrid) if (effects->uncert_id[account]) funding=3;
+      }
+    }
+    const bool check_side = endpoints && !(funding & (1u << (side & 1u)));
 #endif
     if (reason == OK && op == OP_LIMIT) {
       uint32_t opp = side ^ 1;
@@ -608,6 +660,14 @@ struct Walker {
       uint64_t* obm = opp == ASK ? bma : bmb;
 #if TC_COLLATERAL
 #ifndef TC_ENGINE_BREAK_CO_UNCHECKED
+      if constexpr (hybrid) {
+        if (effects->uncert_id[account])
+          reason=rg_uncert_admit(*this,*effects,i,best,obm,std::integral_constant<bool,Compact>{});
+#if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
+        else if (check_side && !endpoint_admits<Compact>(*m,endpoints[account],side,limit,qty,account,obm,best,live,links,heads))
+          reason=COLLATERAL_SHORT;
+#endif
+      } else
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
       if (endpoints) {
         if (check_side &&
@@ -615,7 +675,7 @@ struct Walker {
           reason = COLLATERAL_SHORT;
       } else
 #endif
-#if TC_CO_SERIAL_MARGIN_BOUND
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
       if (!margin_certified && (!margin_accounts || margin_accounts[account] != 3))
 #endif
       reason = walk_co_admits<Compact, Packed>(m, acc, home, side, limit, qty, account, obm, best, live, links, heads, ws);
@@ -629,7 +689,7 @@ struct Walker {
         int64_t self_credit = 0;
 #endif
         Balance* taker = &acc[account];
-        const bool inline_taker = !(Packed && Streamed) && post_inline(account);
+        const bool inline_taker = !hybrid && !(Packed && Streamed) && post_inline(account);
         while (remaining && best != NIL && (side == BID ? best <= limit : best >= limit)) {
           uint32_t slot = level_head<Compact>(*m, heads, opp, best);
           Order* mo = &m->orders[slot];
@@ -647,11 +707,18 @@ struct Walker {
           }
           int64_t lots = side == BID ? (int64_t)take : -(int64_t)take;
 #if TC_COLLATERAL
-          int64_t cash = lots * (int64_t)best * CO_K;
-          const bool inline_maker = !(Packed && Streamed) && post_inline(maker_account);
+          int64_t cash = lots * (int64_t)best * market_k(*home);
+          const bool inline_maker = !hybrid && !(Packed && Streamed) && post_inline(maker_account);
+          if constexpr (hybrid) {
+            if (effects->uncert_id[account] || effects->uncert_id[maker_account])
+              rg_uncert_apply_fill(*effects,i,slot,maker_account,best,take);
+          }
           if (inline_maker) co_agg_add(home->agg[maker_account], opp, -(int64_t)take, best);
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
-          if (endpoints && (!(Packed && Streamed) || !funded_side(maker_account, side))) {
+          bool credit_maker = endpoints && (Packed && Streamed ? !funded_side(maker_account, side) :
+              (!margin_accounts || !(margin_accounts[maker_account] & (1u << side))));
+          if constexpr (hybrid) credit_maker &= !effects->uncert_id[maker_account];
+          if (credit_maker) {
             const int64_t credit = int64_t(take) * endpoint_price(side, best);
             if (maker_account == account) self_credit += credit;
             else {
@@ -743,6 +810,11 @@ struct Walker {
             live++;
             rested = remaining;
 #if TC_COLLATERAL
+            if constexpr (hybrid) {
+              effects->slot_range[slot]=effects->events[i].pad;
+              effects->slot_reserve[slot]=effects->reserve[ORDERS+i];
+              if (effects->uncert_id[account]) rg_uncert_rest(*effects,i,slot,remaining);
+            }
             if (inline_taker) co_agg_add(home->agg[account], side, remaining, limit);
 #endif
             if constexpr (Packed) {
@@ -776,7 +848,7 @@ struct Walker {
           }
         }
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
-        const bool post_opposite = endpoints && (!(Packed && Streamed) || !(funding & (1u << opp)));
+        const bool post_opposite = endpoints && !(funding & (1u << opp));
         if (check_side || post_opposite) {
           const int64_t complement = int64_t(filled) * CO_TOP - int64_t(notional);
           if (check_side) {
@@ -843,7 +915,9 @@ struct Walker {
           else index_remove_at(h);
         }
 #if TC_COLLATERAL
-        if (!(Packed && Streamed) && post_inline(account)) co_agg_add(home->agg[account], side, -(int64_t)rested, limit);
+        if constexpr (hybrid)
+          if (effects->uncert_id[account]) rg_uncert_cancel(*effects,i,slot,rested);
+        if (!hybrid && !(Packed && Streamed) && post_inline(account)) co_agg_add(home->agg[account], side, -(int64_t)rested, limit);
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
         if (check_side) endpoints[account].room[side] += int64_t(rested) * endpoint_price(side, limit);
 #endif
@@ -900,7 +974,7 @@ struct Walker {
 #if TC_CREDIT
         else if (home->credit_owner == account) reason = CREDIT_OWNER;
 #endif
-        else if ((__int128)amount > co_free(a->net_lots, a->collateral, home->agg[account]) ||
+        else if ((__int128)amount > co_free_at(market_k(*home), a->net_lots, a->collateral, home->agg[account]) ||
                  home->oracle_in + amount < home->oracle_in) reason = COLLATERAL_SHORT;
         else {
           a->collateral -= (int64_t)amount;
@@ -917,7 +991,7 @@ struct Walker {
         // no fill record, k does not move) and filled (high 32 bits), section 2.6.
         uint64_t debit = amount, x = 0;
         if (amount == 0) reason = BAD_QTY;
-        else if ((reason = credit_withdraw(home, account, co_free(a->net_lots, a->collateral, home->agg[account]),
+        else if ((reason = credit_withdraw(home, account, co_free_at(market_k(*home), a->net_lots, a->collateral, home->agg[account]),
                                            amount, debit, x)) == OK) {
           a->collateral -= (int64_t)debit;
           a->sent += amount;
@@ -928,7 +1002,7 @@ struct Walker {
         }
 #else
         if (amount == 0) reason = BAD_QTY;
-        else if ((__int128)amount > co_free(a->net_lots, a->collateral, home->agg[account])) reason = COLLATERAL_SHORT;
+        else if ((__int128)amount > co_free_at(market_k(*home), a->net_lots, a->collateral, home->agg[account])) reason = COLLATERAL_SHORT;
         else {
           a->collateral -= (int64_t)amount;
           a->sent += amount;

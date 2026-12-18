@@ -95,10 +95,11 @@ def manifest_head(manifest, chain=None):
 
 
 # ---- the manifest (manifest.rs), its carried form ----
-def parse_manifest(raw, market=None, executed=None):
+def parse_manifest(raw, market=None, executed=None, live=False):
     """The carried manifest's fields as a dict (every list in its order), with read_manifest's checks: raises Refused
     with carry.cuh's reason. `market`, `executed`: when given, the market it must name and the position no ownership
-    entry may pass."""
+    entry may pass. `live`: the bank's live manifest (put_manifest, not carried), whose staged parts' request ids are
+    read into 'staged' (the unified engine root binds the live head: unified_worm_fuzz.py)."""
     r = _Reader(raw)
     if r.take(8) != MANIFEST_MAGIC or r.u32() != 1:
         raise Refused(7, 'magic or version')
@@ -157,7 +158,9 @@ def parse_manifest(raw, market=None, executed=None):
         w['state'] = r.take(w['state_len'])
         worms.append(w)
     m['worms'] = worms
-    if r.u32():                                   # the carried form holds no staged part
+    if live:
+        m['staged'] = [r.take(32) for _ in range(r.u32())]
+    elif r.u32():                                 # the carried form holds no staged part
         raise Refused(12)
     # The owners' bridged AMBA (docs/worm.md), in the first of the two words that were
     # reserved: none is 05d36d1c9's bytes.
@@ -215,6 +218,32 @@ def encode_manifest(m):
         out += struct.pack('<IIQQ', a['owner'], 0, a['received'], a['sent'])
     out += struct.pack('<I', 0)
     return bytes(out)
+
+
+def live_manifest(carried, staged=()):
+    """The bank's live manifest (bank.cuh put_manifest, not carried) from its carried form's bytes and the staged parts'
+    ids (32 bytes each, ascending: the staging table's order): the carried form with the staged count and ids where it
+    holds a zero count (the one difference between the two forms). The unified engine root binds its head
+    (commitment/unified.cuh engine_worm_fold; checkpoint_export.state_roots)."""
+    staged = [bytes(x) for x in staged]
+    if any(len(x) != 32 for x in staged) or staged != sorted(staged) or len(set(staged)) != len(staged):
+        raise ValueError('staged part ids are 32 bytes each, ascending, each once')
+    parse_manifest(carried)                       # a carried manifest (its staged count zero)
+    at = _staged_at(carried)
+    return carried[:at] + struct.pack('<I', len(staged)) + b''.join(staged) + carried[at + 4:]
+
+
+def _staged_at(raw):
+    """The byte offset of a carried manifest's staged count (after its registry entries)."""
+    r = _Reader(raw)
+    r.take(8 + 4 + 4 + 32 + 24 + 8 + 8 + 4 + 4 + 4 + 4 + 8 + 2 + 1 + 1 + 4 + 8 * 24)
+    r.take(32 * r.u32())                          # the funds
+    r.take(8 * r.u32())                           # the allocations
+    for _ in range(r.u32()):                      # the registry
+        r.take(HEADER_BYTES + 4 + 4 + 8 + 16 + 4)
+        r.take(24 * r.u32())
+        r.take(r.u32())
+    return r.at
 
 
 def header_fields(header):

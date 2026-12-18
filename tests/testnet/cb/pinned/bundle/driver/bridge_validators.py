@@ -40,6 +40,10 @@ Worm stake from bridged AMBA (a VM-on market whose config names `ambaMint`; docs
   last SLH_PART, where it applied; optional), "position", "destination": hex32, "setVersion", "releasedFloor"
   (optional)}, the sink checks the receipt at that position (release_amba) and the bridge key signs the release message
   with the AMBA mint; reply `signed-amba-rel-<name>.json` (kind "release-amba").
+AMBA out of the credit pool (config "poolExits"; pool_exits.py): an AMBA market's observer adds, to what the Solana
+ledger of a recipient holds, the pool exits to that recipient its own pool service applied and their owner's key signed
+(`with_exits`). The bridge's AMBA vault holds both, so the account's AMBA received on the chain is their sum.
+
 An offer the card refused (other than nothing-new) is offered again by a later poll, after a back-off
 (Observer.settled), for both assets.
 """
@@ -312,6 +316,25 @@ def amba_figure(data):
         return None
     deposited, staked = struct.unpack_from('<Q', data, 66)[0], struct.unpack_from('<Q', data, 82)[0]
     return None if staked > deposited else deposited - staked
+
+
+def amba_claimed(ledgers, amba_mint):
+    """{recipient: deposited} of AMBA ledgers' bytes, each the mint's and its recipient's own: for a pool id, all the AMBA
+    its owner brought into the credit pool on Solana (its carryover claims, staked part and rewards, and its own
+    deposits to its pool id: carryover.Carryover.poll_deposits)."""
+    return {who: struct.unpack_from('<Q', data, 66)[0] for who, data in ledgers.items()
+            if amba_figure(data) is not None and data[2:34] == amba_mint and data[34:66] == who}
+
+
+def with_exits(data, amba_mint, who, out):
+    """An AMBA ledger's bytes as the card is shown them: `out` atoms of pool exits to `who` (pool_exits.PoolExits) in its
+    deposited. `data` None: no ledger on Solana yet (the recipient's AMBA came from the pool alone)."""
+    if not out:
+        return data
+    if data is None:
+        return amba_ledger_bytes(amba_mint, who, out, 0)
+    deposited = struct.unpack_from('<Q', data, 66)[0]
+    return data[:66] + struct.pack('<Q', deposited + out) + data[74:]
 
 
 def observe_amba(data, amba_mint, who, received):
@@ -742,6 +765,10 @@ class Observer:
         self.amba = open_ledgers(config, role, 'AMBA') if amba else None
         self.spot = bool(config.get('spot'))          # a spot market's chain: AMBA opening deposits too
         self.amba_second = cross_check_reader(config, role, 'AMBA') if amba and self.cross else None
+        self.exits, self.amba_mint = None, bytes.fromhex(config['ambaMint']) if amba else b''
+        if amba and config.get('poolExits'):
+            from pool_exits import PoolExits
+            self.exits = PoolExits(config['poolExits'], role)
         self.disagreed = 0
         # What one poll reads (one getMultipleAccounts of up to 100 Ledger PDAs, more only when the hot set is
         # larger): the hot accounts (a ledger seen, counters in the opening, a key OPEN installed, the relayer's
@@ -819,7 +846,7 @@ class Observer:
             raise RuntimeError('crossCheck: no other provider\'s source opens on this host; nothing attested')
         other = second.read(list(grew))      # raises when that source fails: nothing offered this round
         # (an opening deposit's job carries the key hash after the ledger: the ledger's own bytes are compared)
-        agreed = {who: v for who, v in grew.items() if other.get(who) == v[1][:length]}
+        agreed = {who: v for who, v in grew.items() if other.get(who, b'')[:length] == v[1][:length]}
         self.disagreed += len(grew) - len(agreed)
         return agreed
 
@@ -859,18 +886,38 @@ class Observer:
             if self.spot:
                 named.update({who: self.recipients.opening(who) for who, a in list(named.items()) if a is None})
         wanted = [who for who, account in named.items() if account is not None]
+        out = {}
+        if self.exits is not None:
+            try:
+                out = self.exits.totals(self.claimed)
+            except (OSError, ValueError, KeyError, RuntimeError) as error:
+                # The pool's files not readable now: no exit counts this poll, and Solana's deposits go on.
+                self.errors += 1
+                self.last_error = f'pool exits: {type(error).__name__}: {str(error)[:200]}'
+        read = {who: data[:AMBA_LEDGER_BYTES] for who, data in (self.amba.read(wanted) if wanted else {}).items()}
         grew = {}
-        for who, data in (self.amba.read(wanted) if wanted else {}).items():
-            account, figure = named.get(who), amba_figure(data[:AMBA_LEDGER_BYTES])
-            if isinstance(account, tuple):
-                account, key_hash = account
-                data = data[:AMBA_LEDGER_BYTES] + key_hash
-            if account is not None and figure is not None and self.fresh(('AMBA', account), figure):
-                grew[who] = (account, data, figure)
-        for account, data, figure in self.agreed(grew, self.amba_second, AMBA_LEDGER_BYTES).values():
+        for who in wanted:
+            shown = with_exits(read.get(who), self.amba_mint, who, out.get(who, 0))
+            figure = amba_figure(shown) if shown is not None else None
+            account, key_hash = named[who] if isinstance(named[who], tuple) else (named[who], b'')
+            if figure is not None and self.fresh(('AMBA', account), figure):
+                # (compared as Solana holds it; no ledger at all compares as none)
+                grew[who] = (account, read.get(who, b''), figure, shown + key_hash)
+        for account, _, figure, shown in self.agreed(grew, self.amba_second, AMBA_LEDGER_BYTES).values():
             with self.lock:
                 self.offered[('AMBA', account)] = figure
-            self.post_amba(account, data)
+            self.post_amba(account, shown)
+
+    def claimed(self, ids):
+        """Pool id -> the deposited of its AMBA ledger: what its owner brought into the credit pool, from this
+        validator's own source (crossCheck: only where another provider's returns the same bytes)."""
+        read = {who: data[:AMBA_LEDGER_BYTES] for who, data in self.amba.read(ids).items()}
+        if self.cross:
+            if self.amba_second is None:
+                raise RuntimeError('crossCheck: no other provider\'s source opens on this host; nothing attested')
+            other = self.amba_second.read(ids)
+            read = {who: data for who, data in read.items() if other.get(who, b'')[:AMBA_LEDGER_BYTES] == data}
+        return amba_claimed(read, self.amba_mint)
 
     def settled(self, asset, account, total, refused=None):
         """The card's answer to the offer of `total` for (asset, account) (BoardHost.advance): signed (refused None), or
@@ -1030,6 +1077,10 @@ class BoardHost:
             self.worker = ThreadPoolExecutor(1, thread_name_prefix='transfer-board',
                                              initializer=gpu.api('cuCtxSetCurrent', ctypes.c_void_p),
                                              initargs=(gpu.context,))
+        if getattr(gpu, 'endpoint_cleanup', None) is not None and self.worker:
+            # A failure during setup or export can bypass BoardHost.close().
+            gpu.endpoint_cleanup.callback(self.journal.executor.shutdown)
+            gpu.endpoint_cleanup.callback(self.worker.shutdown)
         self.board_arg = board
         self.null = U64(0)
         root_publics = root_publics_from_authority((args.funded_corpus / 'authority.bin').read_bytes(),
@@ -1046,6 +1097,9 @@ class BoardHost:
         self.observer = Observer(config, args.role, root_publics, self.observed, hot=hot,
                                  hint=Path(directory) / 'watch.json', recipients=carried_recipients,
                                  post_amba=self.observed_amba).start() if args.role < 4 else None
+        if getattr(gpu, 'endpoint_cleanup', None) is not None and self.observer:
+            gpu.endpoint_cleanup.callback(self.observer.thread.join)
+            gpu.endpoint_cleanup.callback(self.observer.stop.set)
 
     def observed(self, account, data):
         total = struct.unpack_from('<Q', data, 66)[0]

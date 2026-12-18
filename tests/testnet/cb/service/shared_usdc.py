@@ -15,7 +15,8 @@ import bridge_validators as BV
 import row_proofs as RP
 import usdc_slim
 import service_state as SS
-from oracle import TICKS, TOTAL_MAX
+from oracle import ARITHMETIC_OVERFLOW, TICKS, TOTAL_MAX
+import range_book as RB
 
 
 def hex32(value):
@@ -484,7 +485,14 @@ class SharedUsdc:
                                         if last else (0, 0, t.genesis, int(t.manifest.get('executed') or 0)))
         k, begin, parent, executed = self.archives[t.genesis]
         archive = t.run_dir/'certified-rows'
-        while (path := archive/f'{k}.json').is_file():
+        # Drain the contiguous prefix already on disk. A busy market can publish
+        # faster than verification; its later arrivals belong to the next pass so
+        # every other market's archives and bridge deposits are serviced.
+        stop = k
+        while (archive/f'{stop}.json').is_file():
+            stop += 1
+        while k < stop:
+            path = archive/f'{k}.json'
             checked, payload, cert = self.verified_archive(c, t, k, begin, parent, path, executed)
             self.import_range(c, t, k, checked, payload, cert)
             begin, parent = cert['position'], bytes.fromhex(cert['node'])
@@ -752,6 +760,9 @@ class SharedUsdc:
                 key = chain.root_key(account)
                 if key:
                     by_root[BV.sha(key)].append(account)
+                # A slot an opening deposit funded is its key's recipient's before its OPEN: its credit is read by it
+                # (Bridge.recipient_of), and its counters have an owner in the cut (`cut`).
+                if key or account in chain.funding:
                     who = chain.bridge_recipient(account)
                     if who is not None:
                         by_recipient[who].append(account)
@@ -1030,6 +1041,19 @@ class SharedUsdc:
                 reason = 'market-closed'
             elif a == book.credit_owner and book.credit_limit:
                 reason = 'credit-owner'
+            elif isinstance(book, RB.RangeBook):
+                lo, hi = uint(body.get('lo', 0)), uint(body.get('hi', TICKS - 1))
+                pad = RB.range_pad(lo, hi)
+                preview = {}
+                why = (RB.BAD_RANGE if a == book.pool and pad else
+                       book.limit(a, side, price, qty, None, (lo, hi), preview))
+                projected = preview.get('projected', free)
+                reason = {RB.BAD_RANGE: 'bad-range', RB.RANGE_BUSY: 'range-busy', RB.POOL_SHORT: 'pool-short',
+                          ARITHMETIC_OVERFLOW: 'arithmetic-overflow'}.get(why)
+                if reason is None and preview.get('dropped'):
+                    reason = 'capacity'
+                if reason is None and book.total + max(0, -projected) > TOTAL_MAX:
+                    reason = 'collateral-capacity'
             else:
                 _, rem, rests, row, projected = book.project_limit(a, side, price, qty)
                 if any(not -(1 << 63) <= n < 1 << 63 for n in row[:2]):

@@ -865,7 +865,14 @@ template<uint32_t R,uint32_t S,uint32_t H,uint32_t Tile> struct ReplayWork {
 };
 template<typename Work> struct DeferredExecution {
   Work& work;uint32_t event;
-#if TC_FORMAT_B
+#if TC_UNIFIED
+  // The unified engine (TC_UNIFIED): the same deferral; the walk applies the trade at its chain position (walk.cuh).
+  TC_FN void apply(uni::Engine* market,const TxVector* tx,Outcome* out,const uint8_t* request) {
+    auto i=work.trade_count++;work.trades[i]=*tx;work.positions[i]=++market->executed;
+    for(unsigned j=0;j<32;++j)work.requests[i][j]=request[j];
+    work.trade_to_event[i]=event;*out={};out->position=market->executed;
+  }
+#elif TC_FORMAT_B
   TC_FN void apply(MarketState* market,const TxVector* tx,Outcome* out,const uint8_t* request) {
     auto i=work.trade_count++;work.trades[i]=*tx;work.positions[i]=++market->executed;
     for(unsigned j=0;j<32;++j)work.requests[i][j]=request[j];
@@ -932,7 +939,12 @@ __device__ __noinline__ auth::Admission replay(const auth::State<R,S,H>& parent,
   // its book is still the parent's (deferred trades only moved its position).
   const uint64_t final_position=work.candidate.market.executed;
   group.sync();
+#if TC_UNIFIED
+  bool ok=walk_window<Tile>(work.candidate.market,work.trades,work.requests,work.positions,work.trade_count,work.walk,group,
+                            auth::unified_marks(work.candidate));
+#else
   bool ok=walk_window<Tile>(work.candidate.market,work.trades,work.requests,work.positions,work.trade_count,work.walk,group);
+#endif
   if(!ok)return auth::CORRUPT_STATE;
   if(!group.rank())work.candidate.market.executed=final_position;
   group.sync();

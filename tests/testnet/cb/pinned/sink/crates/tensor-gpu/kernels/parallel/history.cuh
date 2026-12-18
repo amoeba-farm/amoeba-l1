@@ -50,6 +50,12 @@ TC_FN bool settle_barrier(const auth::Request& r) {
   if(r.length<104)return false;  // parse refuses it: nothing changes
   const uint32_t kind=auth::read32(r.bytes+64);
   if(kind==12u)return true;  // a bridge deposit (bridge_chain.cuh): the scalar admission, alone
+#if TC_UNIFIED
+  // The unified engine: kind 23 (AMBA observed) as kind 12; a MOVE (CASH op 14), whose open tag binds the slot it
+  // credited once the engine applied it (auth/apply_with.cuh): the scalar admission, alone.
+  if(kind==23u)return true;
+  if(kind==auth::CASH&&r.length>=auth::HEADER_BYTES+2&&r.bytes[auth::HEADER_BYTES+1]==uni::OP_MOVE)return true;
+#endif
   // KEY and keyed grants only change authority and receipts. The ordered
   // admission fallback still evaluates paired roots, deprecation and slot reuse.
   if(auth::grant_kind(kind)||kind==auth::KEY||kind==auth::REVOKE||kind==auth::TRADE)return false;
@@ -148,7 +154,11 @@ static __device__ __noinline__ auth::Admission settle_walk(const auth::State<R,S
     if(*reinterpret_cast<volatile uint32_t*>(&sr.stop))return sr.adm;
     const uint32_t trades=*reinterpret_cast<volatile uint32_t*>(&w->trade_count);
     if(trades) {
+#if TC_UNIFIED
+      const bool ok=walk_window<Tile>(c.market,w->trades,w->requests,w->positions,trades,w->walk,group,auth::unified_marks(c));
+#else
       const bool ok=walk_window<Tile>(c.market,w->trades,w->requests,w->positions,trades,w->walk,group);
+#endif
       for(uint32_t t=rank;t<trades;t+=group.size())w->results[w->trade_to_event[t]].trade=w->walk.outcomes[t];
       if(!rank) {
         if(!ok){sr.adm=auth::CORRUPT_STATE;sr.stop=1;}

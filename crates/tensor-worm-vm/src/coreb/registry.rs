@@ -258,6 +258,97 @@ pub struct Funded {
     pub net_lots: i64,
     pub collateral: i64,
 }
+/// The market a bank's worms trade (docs/worm.md 6.8). The VM sees the same
+/// units either way: a price is quote atoms per lot; only the funded row's meaning changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// Core B futures: a row is `Funded {net_lots, collateral}`; tick `t` is `t x CO_K`.
+    #[default]
+    Futures,
+    /// A spot market: a row is `Funded {net_lots: AMBA units (10^-9), collateral: USDC
+    /// atoms}`; tick `t` costs `lo + t x step` USDC atoms a lot of `lot` AMBA units.
+    Spot { lo: i64, step: i64, lot: i64 },
+}
+impl Kind {
+    /// Quote atoms per lot at `tick`.
+    pub fn price(&self, tick: u16) -> i64 {
+        match *self {
+            Kind::Futures => i64::from(tick) * CO_K,
+            Kind::Spot { lo, step, .. } => lo + i64::from(tick) * step,
+        }
+    }
+    /// The tick a VM price names, if it is on the grid (not checked against the domain).
+    pub fn tick_of(&self, price: i64) -> Option<i64> {
+        match *self {
+            Kind::Futures => (price % CO_K == 0).then_some(price / CO_K),
+            Kind::Spot { lo, step, .. } => {
+                (price >= lo && (price - lo) % step == 0).then_some((price - lo) / step)
+            }
+        }
+    }
+    /// The VM's `position_lots`: futures' signed net lots; spot's whole lots of AMBA held.
+    pub fn position_lots(&self, row: Funded) -> i64 {
+        match *self {
+            Kind::Futures => row.net_lots,
+            Kind::Spot { lot, .. } => row.net_lots.div_euclid(lot),
+        }
+    }
+    /// The row's value at `mark` (quote atoms): futures' collateral plus the marked
+    /// position; spot's USDC plus its AMBA at the mark's cost a lot (rounded down).
+    pub fn equity(&self, row: Funded, mark: Option<u16>) -> Option<i64> {
+        let v = match *self {
+            Kind::Futures => {
+                if row.net_lots == 0 {
+                    return Some(row.collateral);
+                }
+                i128::from(row.collateral)
+                    + i128::from(row.net_lots) * i128::from(mark?) * i128::from(CO_K)
+            }
+            Kind::Spot { lot, .. } => {
+                if row.net_lots == 0 {
+                    return Some(row.collateral);
+                }
+                let p = i128::from(self.price(mark?));
+                i128::from(row.collateral)
+                    + (i128::from(row.net_lots) * p).div_euclid(i128::from(lot))
+            }
+        };
+        i64::try_from(v).ok()
+    }
+    /// The VM's `collateral`: futures' own; spot's whole value at the mark, so that the
+    /// spec's margin rule at 10,000 bps allows no leverage (docs/worm-vm-spot section 1).
+    pub fn view_collateral(&self, row: Funded, mark: Option<u16>) -> Option<i64> {
+        match *self {
+            Kind::Futures => Some(row.collateral),
+            Kind::Spot { .. } => self.equity(row, mark),
+        }
+    }
+    /// Whether the row funds resting sums `g`: futures' capped claim (`co_free >= 0`);
+    /// spot's fully paid book (unified `req_with`): USDC for every bid at its cost, AMBA
+    /// for every ask's lots.
+    pub fn funds(&self, row: Funded, g: &super::market::Agg) -> bool {
+        match *self {
+            Kind::Futures => super::market::co_free(row.net_lots, row.collateral, g) >= 0,
+            Kind::Spot { lo, step, lot } => {
+                let usdc = i128::from(lo) * g.bid_lots + i128::from(step) * g.bid_cost;
+                let amba = i128::from(lot) * g.ask_lots;
+                i128::from(row.collateral) >= usdc && i128::from(row.net_lots) >= amba
+            }
+        }
+    }
+    /// A fill of `lots` (positive: bought) for `cash` quote atoms (positive: received).
+    pub fn fill(&self, row: Funded, lots: i64, cash: i128) -> Option<Funded> {
+        let base = match *self {
+            Kind::Futures => i128::from(lots),
+            Kind::Spot { lot, .. } => i128::from(lots) * i128::from(lot),
+        };
+        Some(Funded {
+            net_lots: i64::try_from(i128::from(row.net_lots) + base).ok()?,
+            collateral: i64::try_from(i128::from(row.collateral) + cash).ok()?,
+        })
+    }
+}
+
 pub fn marked_equity(row: Funded, mark: Option<u16>) -> Option<i64> {
     if row.net_lots == 0 {
         return Some(row.collateral);
@@ -279,8 +370,11 @@ pub struct Bank {
     pub amba: BTreeMap<u32, Bridged>,
     pub worms: BTreeMap<u64, Worm>,
     pub capacity: usize,
-    /// The certified oracle mark on the tick grid (absent until the first import).
+    /// The certified oracle mark on the tick grid (absent until the first import). On a
+    /// spot market, the section's committed Meteora sample as the nearest tick.
     pub mark: Option<u16>,
+    /// The market the worms trade: futures (the default) or spot.
+    pub kind: Kind,
     /// The last logical tick applied (0: none), its leader-stamped time and epoch.
     pub last_tick: u64,
     pub last_time_ms: u64,
@@ -346,6 +440,7 @@ impl Bank {
             worms: BTreeMap::new(),
             capacity,
             mark: None,
+            kind: Kind::Futures,
             last_tick: 0,
             last_time_ms: 0,
             epoch: 0,
@@ -498,7 +593,7 @@ impl Bank {
         if self.available(signer) < h.staked_amba {
             return Err(Refusal::InsufficientStake);
         }
-        let equity = marked_equity(row, self.mark).ok_or(Refusal::NoMark)?;
+        let equity = self.kind.equity(row, self.mark).ok_or(Refusal::NoMark)?;
         if h.peak_equity != equity {
             return Err(Refusal::EquityMismatch);
         }

@@ -26,6 +26,10 @@
 //! | 14 FILL | u64 maker_position u32 lots u32 taker | — (a continuous fill at the maker's tick) |
 //! | 15 FUND | u32 owner u64 total | u8 class u8 code [u64 credited] |
 //! | 16 STORAGE | u64 blob_cap u64 owner_cap u32 state_cap u32 owner_parts | — (a test bank's storage caps) |
+//! | 17 SPOT | u8 spot u8 house u8[2] 0 i64 lo i64 step i64 lot u32 house_account i64 bid_max i64 ask_min | — (the market's kind: `Kind::Spot {lo, step, lot}` when spot, else futures with zeros; the spot house's bounds when house; RESET makes it futures with no house) |
+//!
+//! On a spot market (op 17) a row's `net_lots` are base units and its `collateral` quote atoms
+//! (`registry::Kind::Spot`); FILL then moves `lots x lot` base units at the maker's tick's cost.
 //!
 //! tick record = u64 position, u32 n {u64 admitted}, u32 n {u64 tripped},
 //! u32 n {u64 worm u32 idx u8 disposition}, u16 clearing_tick (0: none),
@@ -40,9 +44,9 @@
 use super::{
     fixtures::{self, Spec, CHAIN, MARKET, MIN},
     leaf, manifest,
-    market::{self, CbMarket, TickInput, TickRefusal, ASK, BID},
+    market::{self, CbMarket, House, TickInput, TickRefusal, ASK, BID},
     registry::{
-        blob_charge, Applied, Bank, Funded, Refusal, Storage, AMBA, BLOB_MIN_CHARGE, CO_K,
+        blob_charge, Applied, Bank, Funded, Kind, Refusal, Storage, AMBA, BLOB_MIN_CHARGE, CO_K,
         OWNER_PARTS, USDC,
     },
     staging::{Incomplete, Staged},
@@ -182,6 +186,7 @@ impl Script {
             accounts: Default::default(),
             book: Vec::new(),
             order_capacity: order_capacity as usize,
+            house: None,
         };
         let mut p = CHAIN.to_vec();
         for v in [MARKET, staging, registry, order_capacity] {
@@ -227,6 +232,32 @@ impl Script {
         self.bank.allocations.insert(sub, owner);
         let p = [sub.to_le_bytes(), owner.to_le_bytes()].concat();
         self.emit(3, &p, &[]);
+    }
+    /// The market's kind and, on a spot section, its house's bounds (op 17).
+    pub fn spot(&mut self, kind: Kind, house: Option<House>) {
+        let (on, lo, step, lot) = match kind {
+            Kind::Futures => (0u8, 0, 0, 0),
+            Kind::Spot { lo, step, lot } => {
+                assert!(lo >= 0 && step > 0 && lot > 0, "a spot grid");
+                (1, lo, step, lot)
+            }
+        };
+        assert!(on == 1 || house.is_none(), "a house only on a spot section");
+        self.bank.kind = kind;
+        self.market.house = house;
+        let h = house.unwrap_or(House {
+            account: 0,
+            bid_max: 0,
+            ask_min: 0,
+        });
+        let mut p = vec![on, u8::from(house.is_some()), 0, 0];
+        for v in [lo, step, lot] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&h.account.to_le_bytes());
+        p.extend_from_slice(&h.bid_max.to_le_bytes());
+        p.extend_from_slice(&h.ask_min.to_le_bytes());
+        self.emit(17, &p, &[]);
     }
     pub fn mark(&mut self, tick: Option<u16>) {
         self.bank.mark = tick;
@@ -409,7 +440,8 @@ impl Script {
         self.emit(13, &[], &e);
     }
     /// A continuous fill against the resting order at `position` (Core B pays the maker's
-    /// own tick), as an ordinary taker's do_limit would apply it.
+    /// own tick), as an ordinary taker's do_limit would apply it (on spot: base units, a
+    /// lot's cost).
     pub fn fill(&mut self, position: u64, lots: u32, taker: u32) {
         let at = self
             .market
@@ -424,12 +456,16 @@ impl Script {
         } else {
             i64::from(take)
         };
-        let cash = signed * i64::from(o.tick) * CO_K;
+        let cash = signed * self.bank.kind.price(o.tick);
+        let base = match self.bank.kind {
+            Kind::Futures => signed,
+            Kind::Spot { lot, .. } => signed * lot,
+        };
         let t = self.market.accounts.entry(taker).or_default();
-        t.net_lots += signed;
+        t.net_lots += base;
         t.collateral -= cash;
         let mk = self.market.accounts.entry(o.account).or_default();
-        mk.net_lots -= signed;
+        mk.net_lots -= base;
         mk.collateral += cash;
         self.market.book[at].remaining -= take;
         if self.market.book[at].remaining == 0 {
@@ -462,7 +498,7 @@ impl Script {
         let (code, weights) = fixtures::emitter(intents, spec.state_len >= 8);
         let mut s = spec;
         let row = self.market.accounts.get(&sub).copied().unwrap_or_default();
-        s.peak = super::registry::marked_equity(row, self.bank.mark).unwrap_or(0);
+        s.peak = self.bank.kind.equity(row, self.bank.mark).unwrap_or(0);
         let img = fixtures::image(&s, owner, &code, &weights);
         let head = self.upload(OBJECT_IMAGE, &img, owner);
         self.register(
@@ -1307,9 +1343,185 @@ pub fn write_bundle(out: &mut impl Write) -> io::Result<u32> {
     crossed(&mut s);
     stake_rules(&mut s);
     storage(&mut s);
+    spot(&mut s);
     let (bytes, count) = s.finish();
     out.write_all(&bytes)?;
     Ok(count)
+}
+
+/// The Worm VM on a spot section (docs/worm.md 6.8; tests/coreb_spot.rs): the
+/// grid's prices, AMBA and USDC moving on batch and continuous fills, no short, fully paid bids
+/// (at the mark below it), the grid's own limits, full margin only, no mark, the house's bounds,
+/// equity at the mark tripping a breaker, and a roll of the grid under resting orders.
+fn spot(s: &mut Script) {
+    // Production's AMBA grid on 15 December: tick t costs 444,496 + 911 t USDC atoms a lot of
+    // 10,000 AMBA (10^13 units).
+    const LO: i64 = 444_496;
+    const STEP: i64 = 911;
+    const LOT: i64 = 10_000_000_000_000;
+    const UNIT: i64 = 1_000_000_000; // one AMBA
+    let grid = Kind::Spot {
+        lo: LO,
+        step: STEP,
+        lot: LOT,
+    };
+    let cost = |t: u16| LO + i64::from(t) * STEP;
+    let at = |side: u8, client: u32, tick: u16, size: u32, flags: u8| {
+        let mut i = market::place(side, client, tick, size, flags);
+        i.price = cost(tick);
+        i
+    };
+    let hold = |s: &mut Script, sub: u32, owner: u32, amba: i64, usdc: i64| {
+        s.funds(owner, 100 * MIN);
+        s.alloc(sub, owner);
+        s.row(sub, amba * UNIT, usdc);
+    };
+    let units = 16 * 65_536;
+    let post = crate::tick::POST_ONLY;
+
+    // A batch: a worm's bid crosses an ordinary ask and a worm's ask; both rows move AMBA and
+    // USDC; the remainder rests. A continuous fill of it, a tick, then the grid rolls under it.
+    s.reset(1024, 64, 4096, 100);
+    s.spot(grid, None);
+    s.mark(Some(400));
+    hold(s, 20, 10, 0, 10_000_000);
+    hold(s, 21, 11, 50_000, 0);
+    s.row(50, 20_000 * UNIT, 0);
+    s.rest(50, ASK, 401, 1);
+    s.row(51, 0, 5_000_000);
+    s.rest(51, BID, 390, 2);
+    s.worm(Spec::new(1), 10, 20, &[at(BID, 1, 402, 3, 0)])
+        .expect("registered at its spot equity");
+    s.worm(Spec::new(2), 11, 21, &[at(ASK, 1, 398, 4, 0)])
+        .expect("registered at its spot equity");
+    s.check();
+    let first = s.tick(&input(1, units)).expect("a spot batch");
+    assert!(!first.fills.is_empty());
+    s.check();
+    if let Some(p) = first.placements.iter().find(|p| p.worm_id == 2) {
+        s.row(40, 0, 5_000_000);
+        s.fill(p.position, 1, 40);
+    }
+    s.group(&input(2, units));
+    s.spot(
+        Kind::Spot {
+            lo: LO + 50 * STEP,
+            step: STEP,
+            lot: LOT,
+        },
+        None,
+    );
+    s.group(&input(3, units));
+
+    // No short: an ask needs its lots' AMBA. Fully paid: a bid needs its cost in USDC, at the
+    // mark below it; held AMBA pays for no bid; a futures price, an off-domain price.
+    s.reset(1024, 64, 4096, 100);
+    s.spot(grid, None);
+    s.mark(Some(400));
+    hold(s, 21, 11, 29_999, 0);
+    hold(s, 22, 12, 30_000, 0);
+    s.worm(Spec::new(1), 11, 21, &[at(ASK, 1, 450, 3, 0)])
+        .unwrap();
+    s.worm(Spec::new(2), 12, 22, &[at(ASK, 1, 450, 3, 0)])
+        .unwrap();
+    let mut id = 3;
+    for (sub, tick, need) in [(23u32, 450u16, 2 * cost(450)), (25, 350, 2 * cost(400))] {
+        for (k, usdc) in [need - 1, need].into_iter().enumerate() {
+            let sub = sub + k as u32;
+            hold(s, sub, sub, 0, usdc);
+            s.worm(Spec::new(id), sub, sub, &[at(BID, 1, tick, 2, 0)])
+                .unwrap();
+            id += 1;
+        }
+    }
+    hold(s, 27, 27, 100_000, 0);
+    s.worm(Spec::new(id), 27, 27, &[at(BID, 1, 350, 1, 0)])
+        .unwrap();
+    let mut off = at(BID, 1, 350, 1, 0);
+    off.price = 350 * 2_000;
+    let mut out_of_domain = market::place(BID, 2, 0, 1, 0);
+    out_of_domain.price = cost(1023);
+    hold(s, 28, 28, 0, 100_000_000);
+    s.worm(
+        Spec::new(id + 1),
+        28,
+        28,
+        &[off, out_of_domain, at(BID, 3, 350, 1, 0)],
+    )
+    .unwrap();
+    s.check();
+    let out = s.tick(&input(1, units)).expect("the funding tick");
+    s.check();
+    let taken = |o: &crate::tick::IntentOutcome| {
+        matches!(
+            o.disposition,
+            crate::tick::Disposition::Accepted | crate::tick::Disposition::DeferredPostOnlyInserted
+        )
+    };
+    // Worms 1-2: asks for 3 lots on 29,999 and 30,000 AMBA; 3-6: bids at 450 and 350 on their
+    // cost less one atom and on it; 7: AMBA only; 8: a futures price, off the domain, on the grid.
+    assert_eq!(
+        out.intent_outcomes.iter().map(taken).collect::<Vec<_>>(),
+        [false, true, false, true, false, true, false, false, false, true]
+    );
+    // Full margin only; no mark, no tick; the mark back.
+    let mut half = input(2, units);
+    half.initial_margin_bps = 5_000;
+    assert_eq!(s.tick(&half).unwrap_err(), TickRefusal::InvalidInput);
+    s.mark(None);
+    assert_eq!(s.tick(&input(2, units)).unwrap_err(), TickRefusal::NoMark);
+    s.mark(Some(400));
+    s.group(&input(2, units));
+
+    // The house only makes, inside its bounds; another worm's bid above them is its own.
+    s.reset(1024, 64, 4096, 100);
+    s.spot(
+        grid,
+        Some(House {
+            account: 99_999,
+            bid_max: cost(400),
+            ask_min: cost(405),
+        }),
+    );
+    s.mark(Some(400));
+    hold(s, 99_999, 10, 100_000, 100_000_000);
+    s.worm(
+        Spec::new(1),
+        10,
+        99_999,
+        &[
+            at(BID, 1, 400, 1, post),
+            at(BID, 2, 401, 1, post),
+            at(BID, 3, 390, 1, 0),
+            at(ASK, 4, 405, 1, post),
+            at(ASK, 5, 404, 1, post),
+        ],
+    )
+    .unwrap();
+    hold(s, 20, 11, 0, 100_000_000);
+    s.worm(Spec::new(2), 11, 20, &[at(BID, 1, 402, 1, 0)])
+        .unwrap();
+    s.check();
+    let out = s.tick(&input(1, units)).expect("the house's tick");
+    s.check();
+    assert_eq!(
+        out.intent_outcomes.iter().map(taken).collect::<Vec<_>>(),
+        [true, false, false, true, false, true]
+    );
+
+    // Equity marks AMBA at the mark: a falling mark trips a 10% breaker.
+    s.reset(1024, 64, 4096, 100);
+    s.spot(grid, None);
+    s.mark(Some(500));
+    hold(s, 20, 10, 100_000, 1_000_000);
+    let mut sp = Spec::new(1);
+    sp.max_drawdown_bps = 1_000;
+    s.worm(sp, 10, 20, &[at(ASK, 1, 600, 1, 0)]).unwrap();
+    s.group(&input(1, units));
+    s.mark(Some(300));
+    let second = s.tick(&input(2, units)).expect("the breaker's tick");
+    assert_eq!(second.tripped, vec![1]);
+    s.check();
 }
 
 /// The requests of a part chain, for callers that build their own streams.

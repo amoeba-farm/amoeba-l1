@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent model of the chunked price-level commitment (format B, label v3;
-docs/markets.md). Plain hashlib and struct, on top of
+docs/state-commitments.md). Plain hashlib and struct, on top of
 commitment_v2_model.py's encoders (accounts leaves, the state-tree node hash and the
 RFC 6962 tree, all unchanged). It never consumes a hash the GPU produced, except to
 compare with it.
@@ -32,17 +32,22 @@ QND = domain("amoeba/tensor/queue-node/v3")
 LV3 = domain("amoeba/tensor/levels-leaf/v3")
 MK3 = domain("amoeba/tensor/market-state/v3")
 ZERO = bytes(32)
-VECTORS = Path(__file__).resolve().parent / "vectors" / "chunked-levels-v3.json"
-RUST_VECTORS = Path(__file__).resolve().parents[1] / "model" / "vectors" / "chunked-levels-v3.txt"
-CARD = Path(__file__).resolve().parent / "vectors" / "chunked-levels-v3-card.txt"
+# In a checkout this bundled copy uses the same independent vectors as the
+# top-level test model. A standalone driver can carry its own vectors beside it.
+TESTS = Path(__file__).resolve().parent
+if not (TESTS / "vectors").is_dir() and TESTS.parts[-5:] == ("testnet", "cb", "pinned", "bundle", "driver"):
+    TESTS = TESTS.parents[4]
+VECTORS = TESTS / "vectors" / "chunked-levels-v3.json"
+RUST_VECTORS = TESTS.parent / "model" / "vectors" / "chunked-levels-v3.txt"
+CARD = TESTS / "vectors" / "chunked-levels-v3-card.txt"
 
 
 def chunk_digest(side, price, index, records):
     """records: [(position, account, remaining)], 1 to CHUNK of them, queue order."""
     assert 1 <= len(records) <= CHUNK
     data = CHK + struct.pack("<IIII", side, price, index, len(records))
-    for position, account, remaining in records:
-        data += struct.pack("<QII", position, account, remaining)
+    for record in records:
+        data += struct.pack("<QIII" if len(record) == 4 else "<QII", *record)
     return sha(data)
 
 
@@ -89,7 +94,7 @@ def market_root(market, executed, digest, balances, book, live=None):
 
 
 # ---- Format B: the node's market root and state root with chunked levels -------------
-# format_b_model.py defines B's market root "b1": format 2's
+# format_b_model.py (kept outside this tree) defines B's market root "b1": format 2's
 # fields without the digest, over v2's level leaves, and the state root "b1" over it.
 # B with chunked levels takes new labels for both, so a b1 root and a b2 root never meet:
 #   market root b2 = SHA-256("market-state/b2" || market u32 || executed u64 ||
@@ -99,8 +104,8 @@ def market_root(market, executed, digest, balances, book, live=None):
 
 MKB2 = domain("amoeba/tensor/market-state/b2")
 AUTHB2 = domain("amoeba/tensor/auth-state/b2")
-VECTORS_B2 = Path(__file__).resolve().parent / "vectors" / "chunked-levels-b2.json"
-RUST_VECTORS_B2 = Path(__file__).resolve().parents[1] / "model" / "vectors" / "chunked-levels-b2.txt"
+VECTORS_B2 = TESTS / "vectors" / "chunked-levels-b2.json"
+RUST_VECTORS_B2 = TESTS.parent / "model" / "vectors" / "chunked-levels-b2.txt"
 
 
 def market_root_b_form(market, executed, balances, book, leaf, label, live=None):
@@ -136,7 +141,7 @@ def examples_b2():
 
 def b2_checks():
     """b2 against b1: b2 with v2's leaves and b1's label is format_b_model's market_root_b
-    (checked when format_b_model.py is importable)."""
+    (checked when format_b_model.py is importable: it is kept outside this tree)."""
     book = {(1, 100): [(1, 1, 3), (2, 2, 4)], (0, 99): [(3, 4, 5)]}
     b2 = market_root_b2(1, 3, {1: (1, -100)}, book)
     b1_form = market_root_b_form(1, 3, {1: (1, -100)}, book, v2.levels_leaf, domain("amoeba/tensor/market-state/b1"))
@@ -161,8 +166,8 @@ def b2_checks():
 # single-switch form (b1, b2, c1) is unchanged.
 MKC2 = domain("amoeba/tensor/market-state/c2")
 ACC_C1 = domain("amoeba/tensor/accounts-leaf/c1")
-VECTORS_C2 = Path(__file__).resolve().parent / "vectors" / "chunked-levels-c2.json"
-RUST_VECTORS_C2 = Path(__file__).resolve().parents[1] / "model" / "vectors" / "chunked-levels-c2.txt"
+VECTORS_C2 = TESTS / "vectors" / "chunked-levels-c2.json"
+RUST_VECTORS_C2 = TESTS.parent / "model" / "vectors" / "chunked-levels-c2.txt"
 
 
 def accounts_leaf_c1(group, rows):
@@ -219,6 +224,198 @@ def c2_checks():
     return "c2 differs from b2 and c1, binds the total and every row field"
 
 
+# ---- Capped ranges: market-state/r1 (docs/markets.md, "Capped ranges") ----
+# TC_RANGES (c2's build plus ranges) commits each account's range word, the order's pad encoding
+# (lo | (T - hi) << 16; 0 is [0, T]), under a fourth tree of ACCOUNTS / GROUP leaves; the c1 rows,
+# their leaves and the three c2 trees keep their bytes:
+#   ranges-leaf/r1 = SHA-256("ranges-leaf/r1" || group u32 || 16 x range u32), or RANGES_ZERO_LEAF
+#                    (32 zero bytes, nothing hashed) when the group's 16 words are all zero
+#   market-state/r1 = SHA-256("market-state/r1" || market u32 || executed u64 || total_collateral u64 ||
+#                     [credit_owner u32, credit_limit/short_d/short_r u64] || [oracle_in/out u64] || [xh (32)] ||
+#                     range_Ed u64 || range_Eu u64 || sigma u32 || spread_bps u32 || pool u32 ||
+#                     TICKS, ORDERS, ACCOUNTS, GROUP, live u32 || accounts || bids || asks || ranges)
+# (commitment/market.cuh ranges_leaf, hash_r1_header). range_Ed and range_Eu are the pool's two exposure words
+# (rules v3). The reserved premium and the `ranged` count are
+# functions of the book and the ranges and are not committed. TC_RANGES=0 keeps c2 byte for byte.
+MKR1 = domain("amoeba/tensor/market-state/r1")
+RANGES_R1 = domain("amoeba/tensor/ranges-leaf/r1")
+RANGES_ZERO_LEAF = ZERO
+VECTORS_R1 = TESTS / "vectors" / "chunked-levels-r1.json"
+RANGE_T = 1023
+
+
+def range_word(lo, hi):
+    """The pad encoding of [lo, hi] (traffic/range_book.py pad_of)."""
+    return 0 if (lo, hi) == (0, RANGE_T) else lo | (RANGE_T - hi) << 16
+
+
+def ranges_leaf_r1(group, ranges):
+    """ranges {account: range word u32}; an absent account is 0 ([0, T])."""
+    words = [ranges.get(account, 0) for account in range(group * GROUP, (group + 1) * GROUP)]
+    if not any(words):
+        return RANGES_ZERO_LEAF
+    return sha(RANGES_R1 + struct.pack("<I", group) + struct.pack(f"<{GROUP}I", *words))
+
+
+def market_root_r1(market, executed, total, rows, book, ranges, range_ed, range_eu, sigma, spread_bps, pool,
+                   live=None, *, credit=None, oracle_cash=None, transfer=None):
+    accounts = [accounts_leaf_c1(g, rows) for g in range(ACCOUNTS // GROUP)]
+    sides = [[levels_leaf(side, g, book) for g in range(TICKS // GROUP)] for side in range(2)]
+    words = [ranges_leaf_r1(g, ranges) for g in range(ACCOUNTS // GROUP)]
+    if live is None:
+        live = sum(len(orders) for orders in book.values())
+    header = struct.pack("<IQQ", market, executed, total)
+    if credit is not None:
+        header += struct.pack("<IQQQ", *credit)
+    if oracle_cash is not None:
+        header += struct.pack("<QQ", *oracle_cash)
+    if transfer is not None:
+        if len(transfer) != 32:
+            raise ValueError("transfer commitment must be 32 bytes")
+        header += transfer
+    return sha(MKR1 + header +
+               struct.pack("<QQIII", range_ed, range_eu, sigma, spread_bps, pool) +
+               struct.pack("<IIIII", TICKS, ORDERS, ACCOUNTS, GROUP, live) +
+               v2.tree_hash(accounts) + v2.tree_hash(sides[0]) + v2.tree_hash(sides[1]) + v2.tree_hash(words))
+
+
+def claims_leaf_r1(group, claims):
+    rows = bytearray(64 * GROUP)
+    for offset in range(GROUP):
+        for slot, pad, lots in claims.get(group * GROUP + offset, ()):
+            struct.pack_into('<Ii', rows, 64 * offset + 8 * slot, pad, lots)
+    return sha(domain('amoeba/tensor/ranges-leaf/r1') + struct.pack('<I', group) + rows) if any(rows) else ZERO
+
+
+def market_claims_root_r1(market, executed, total, rows, book, claims, base, exposure, sigma, spread_bps, pool,
+                   live=None, *, order_ranges=None, credit=None, oracle_cash=None, transfer=None):
+    accounts = [accounts_leaf_c1(g, rows) for g in range(ACCOUNTS // GROUP)]
+    pads = dict(order_ranges or {})
+    ranged = {key: [(*record, pads.pop(record[0], 0)) for record in records] for key, records in book.items()}
+    if pads:
+        raise ValueError('range pad without resting order')
+    sides = [[levels_leaf(side, g, ranged) for g in range(TICKS // GROUP)] for side in range(2)]
+    leaves = [claims_leaf_r1(g, claims) for g in range(ACCOUNTS // GROUP)]
+    if live is None:
+        live = sum(map(len, book.values()))
+    header = struct.pack('<IQQ', market, executed, total)
+    if credit is not None:
+        header += struct.pack('<IQQQ', *credit)
+    if oracle_cash is not None:
+        header += struct.pack('<QQ', *oracle_cash)
+    if transfer is not None:
+        if len(transfer) != 32:
+            raise ValueError('transfer commitment must be 32 bytes')
+        header += transfer
+    return sha(domain('amoeba/tensor/market-state/r1') + header +
+               struct.pack('<qQIII', base, exposure, sigma, spread_bps, pool) +
+               struct.pack('<5I', TICKS, ORDERS, ACCOUNTS, GROUP, live) +
+               b''.join(v2.tree_hash(group) for group in (accounts, *sides, leaves)))
+
+
+def claim_root_checks():
+    p, q = range_word(100, 500), range_word(200, 700)
+    claims = {2: [[1, p, 1], [7, q, -2]]}
+    book = {(1, 500): [(11, 2, 1), (12, 2, 3)]}
+
+    def root(c=claims, pads=None, base=1000, exposure=1100):
+        return market_claims_root_r1(1, 12, 0, {}, book, c, base, exposure, 14, 25, 3,
+                              order_ranges={11: p, 12: q} if pads is None else pads)
+
+    actual = root()
+    vectors = json.loads((VECTORS.parent / 'chunked-levels-r1-claims.json').read_text())
+    assert actual.hex() == vectors['MARKET_R1_TWO_CLAIMS']
+    assert claims_leaf_r1(0, claims).hex() == vectors['CLAIMS_GROUP_0']
+    assert claims_leaf_r1(1, claims) == ZERO
+    assert all(mutated != actual for mutated in (root({2: [[0, p, 1], [7, q, -2]]}),
+               root({2: [[1, p, 1], [7, q, 2]]}), root(pads={11: q, 12: p}), root(base=999), root(exposure=1099)))
+    return 'multi-claim r1 slot indices, signed lots, order ranges, base and interior maximum bound'
+
+
+def examples_r1():
+    """GENESIS: an empty market with no pool configured; RANGED: c2's DEEP state with three ranged
+    accounts (two in one leaf, one alone in another), two exposure words and a pool; WHOLE: the same with
+    every range [0, T] (zero words: every ranges leaf is the zero leaf)."""
+    genesis = bytes([0xA5]) * 32
+    deep = book_of({(1, 513): 2000, (0, 512): 65, (1, 520): 32, (0, 3): 1})
+    rows = {1: (-3, 1_000_000_300, 5, 7), 2: (3, 999_999_700, 0, 1_000), 40: (0, 5_000_000_000, 0, 0)}
+    ranges = {1: range_word(100, 900), 2: range_word(400, 1023), 17: range_word(0, 700)}
+    ed, eu = 3 * 400, 3 * (RANGE_T - 900)
+    ex = {
+        "MARKET_R1_GENESIS": market_root_r1(0, 0, 0, {}, {}, {}, 0, 0, 0, 0, 0xFFFFFFFF),
+        "MARKET_R1_RANGED": market_root_r1(3, 2100, 7_000_000_000, rows, deep, ranges, ed, eu, 20, 50, 40),
+        "MARKET_R1_WHOLE": market_root_r1(3, 2100, 7_000_000_000, rows, deep, {}, 0, 0, 20, 50, 40),
+    }
+    ex["STATE_R1_RANGED"] = state_root_b2(genesis, ex["MARKET_R1_RANGED"], sha(b"authority"))
+    return {k: v.hex() for k, v in ex.items()}
+
+
+def r1_checks():
+    """r1 against a hand-built hashlib computation (its own RFC 6962 tree and its own leaf bytes, none of
+    this module's encoders for the ranges tree or the header), then what it binds: every range word, both
+    exposure words, sigma, spread_bps, pool and the label; a zero group is the zero leaf; c2 is unchanged by any of it."""
+    import hashlib
+
+    def h(data):
+        return hashlib.sha256(data).digest()
+
+    def label(name):
+        return name.encode().ljust(32, b"\0")
+
+    def tree(leaves):  # RFC 6962 section 2.1, merkle-node/v2 nodes
+        if len(leaves) == 1:
+            return leaves[0]
+        k = 1 << ((len(leaves) - 1).bit_length() - 1)
+        return h(label("amoeba/tensor/merkle-node/v2") + tree(leaves[:k]) + tree(leaves[k:]))
+
+    book = {(1, 100): [(1, 1, 3), (2, 2, 4)], (0, 99): [(3, 4, 5)]}
+    rows = {1: (2, 10**9, 0, 0), 2: (-2, 10**9, 0, 0), 4: (0, 10**9, 0, 0), 33: (5, 7, 0, 0)}
+    ranges = {1: 100 | (1023 - 900) << 16, 2: 0, 4: 7, 33: 50 << 16}  # 2 is [0, T]: group 0 still holds two words
+    ed, eu, sigma, spread, pool = 2 * 100 + 5 * 0, 2 * (1023 - 1023) + 7, 20, 50, 9
+    leaves = []
+    for g in range(ACCOUNTS // GROUP):
+        words = [ranges.get(a, 0) for a in range(16 * g, 16 * g + 16)]
+        leaves.append(h(label("amoeba/tensor/ranges-leaf/r1") + g.to_bytes(4, "little") +
+                        b"".join(w.to_bytes(4, "little") for w in words)) if any(words) else bytes(32))
+    c2 = market_root_c2(0, 5, 3 * 10**9 + 7, rows, book)
+    # c2's preimage is the label, the header and three roots: r1 swaps the label, inserts the range words after
+    # the total and appends the ranges root. Rebuild c2's roots from its pieces to reuse them in the hand form.
+    accounts = v2.tree_hash([accounts_leaf_c1(g, rows) for g in range(ACCOUNTS // GROUP)])
+    sides = [v2.tree_hash([levels_leaf(side, g, book) for g in range(TICKS // GROUP)]) for side in range(2)]
+    sizes = b"".join(x.to_bytes(4, "little") for x in (TICKS, ORDERS, ACCOUNTS, GROUP, 3))
+    head = (0).to_bytes(4, "little") + (5).to_bytes(8, "little") + (3 * 10**9 + 7).to_bytes(8, "little")
+    assert h(label("amoeba/tensor/market-state/c2") + head + sizes + accounts + sides[0] + sides[1]) == c2, "c2 pieces"
+    hand = h(label("amoeba/tensor/market-state/r1") + head + ed.to_bytes(8, "little") + eu.to_bytes(8, "little") +
+             sigma.to_bytes(4, "little") +
+             spread.to_bytes(4, "little") + pool.to_bytes(4, "little") + sizes + accounts + sides[0] + sides[1] +
+             tree(leaves))
+    r1 = market_root_r1(0, 5, 3 * 10**9 + 7, rows, book, ranges, ed, eu, sigma, spread, pool)
+    assert r1 == hand, "r1 equals the hand-built hashlib computation"
+    credit = (3, 9876543210, 0, 0)
+    oracle_cash = (12345678901, 4321)
+    xh = h(b"transfer section")
+    extra = (credit[0].to_bytes(4, "little") +
+             b"".join(w.to_bytes(8, "little") for w in (*credit[1:], *oracle_cash)) + xh)
+    ranged_header = struct.pack("<QQIII", ed, eu, sigma, spread, pool)
+    combined = h(label("amoeba/tensor/market-state/r1") + head + extra + ranged_header + sizes +
+                 accounts + sides[0] + sides[1] + tree(leaves))
+    assert combined == market_root_r1(0, 5, 3 * 10**9 + 7, rows, book, ranges, ed, eu, sigma, spread, pool,
+                                      credit=credit, oracle_cash=oracle_cash, transfer=xh)
+
+    assert ranges_leaf_r1(1, {}) == bytes(32) and ranges_leaf_r1(2, ranges) == h(
+        label("amoeba/tensor/ranges-leaf/r1") + (2).to_bytes(4, "little") + bytes(4) + (50 << 16).to_bytes(4, "little") +
+        bytes(56)), "a zero group is the zero leaf; a nonzero one hashes its group and words"
+    assert r1 != c2 and market_root_r1(0, 5, 3 * 10**9 + 7, rows, book, {}, 0, 0, 0, 0, 0) != c2, "r1 is not c2"
+    assert market_root_r1(0, 5, 3 * 10**9 + 7, rows, book, ranges, eu, ed, sigma, spread, pool) != r1, "Ed, Eu ordered"
+    for i, (kw, value) in enumerate((("ranges", {**ranges, 4: 8}), ("ranges", {**ranges, 1000: 1}), ("ed", ed + 1),
+                                     ("eu", eu + 1), ("sigma", 21), ("spread", 51), ("pool", 10))):
+        args = {**dict(ranges=ranges, ed=ed, eu=eu, sigma=sigma, spread=spread, pool=pool), kw: value}
+        assert market_root_r1(0, 5, 3 * 10**9 + 7, rows, book, args["ranges"], args["ed"], args["eu"], args["sigma"],
+                              args["spread"], args["pool"]) != r1, f"change {i} ({kw}) is bound"
+    assert market_root_c2(0, 5, 3 * 10**9 + 7, rows, book) == c2, "c2 unchanged"
+    return "r1 equals a hand-built hashlib root; binds every range word, Ed, Eu, sigma, spread, pool; zero leaf; c2 unchanged"
+
+
 # ---- A resting order's place in its queue ------------------------------------------
 
 def queue_path(index, digests):
@@ -232,7 +429,7 @@ def queue_path(index, digests):
 
 
 def queue_from_path(digest, index, count, path):
-    """Recomputes the queue root from one chunk's digest and its path (RFC 9162, "Verifying an Inclusion Proof")."""
+    """Recomputes the queue root from one chunk's digest and its path (RFC 9162: verifying an inclusion proof)."""
     if count == 1:
         assert not path
         return digest
@@ -349,8 +546,8 @@ def check_card_fixture(path):
 # ---- Hand-specified examples -------------------------------------------------------
 
 # ---- Settlement under b2 (model/vectors/settlement-b2.txt, the Rust model's) ----------------
-SETTLE_B2 = Path(__file__).resolve().parents[1] / "model" / "vectors" / "settlement-b2.txt"
-SETTLE_V2 = Path(__file__).resolve().parents[1] / "model" / "vectors" / "settlement-v2.txt"
+SETTLE_B2 = TESTS.parent / "model" / "vectors" / "settlement-b2.txt"
+SETTLE_V2 = TESTS.parent / "model" / "vectors" / "settlement-v2.txt"
 MARKET_CLOSED_B = domain("amoeba/tensor/market-closed/b1")
 
 
@@ -442,9 +639,10 @@ def main():
     got = examples()
     got_b2 = examples_b2()
     got_c2 = examples_c2()
+    got_r1 = examples_r1()
     if args and args[0] == "--write":
         wrote = 0
-        for path, values in ((VECTORS, got), (VECTORS_B2, got_b2), (VECTORS_C2, got_c2)):
+        for path, values in ((VECTORS, got), (VECTORS_B2, got_b2), (VECTORS_C2, got_c2), (VECTORS_R1, got_r1)):
             if path.exists():
                 print(f"kept {path} (vectors are never rewritten)")
                 continue
@@ -460,7 +658,9 @@ def main():
         raise SystemExit(f"FAIL: {[k for k in got if want.get(k) != got[k]]}")
     if json.loads(VECTORS_C2.read_text()) != got_c2:
         raise SystemExit("FAIL: chunked-levels-c2.json differs")
-    extra = [b2_checks(), c2_checks()]
+    if json.loads(VECTORS_R1.read_text()) != got_r1:
+        raise SystemExit("FAIL: chunked-levels-r1.json differs")
+    extra = [b2_checks(), c2_checks(), r1_checks(), claim_root_checks()]
     if RUST_VECTORS_C2.exists():
         rust = dict(line.split() for line in RUST_VECTORS_C2.read_text().splitlines() if line and not line.startswith("#"))
         if rust != got_c2:

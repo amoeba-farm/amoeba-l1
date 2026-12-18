@@ -462,6 +462,14 @@ class FakeSolana:
         slot}] (the program's ACRYCLM1 logs)."""
         return {who: v for who, v in self._ledger_field('AMBA', recipients, 'claims').items() if v}
 
+    def ledger_free(self, asset, recipients):
+        """recipient -> (free, slot): its ledger's `deposited - staked` (bridge_solana.DevnetSolana.ledger_free)."""
+        s = self.read()
+        slot = self.carryover(s)['slot']
+        wanted = {w.hex() for w in recipients}
+        return {bytes.fromhex(k): (v['deposited'] - v.get('staked', 0), slot)
+                for k, v in s['ledgers'][asset].items() if k in wanted and v.get('staked', 0) <= v['deposited']}
+
     def _ledger_field(self, asset, recipients, field):
         wanted = None if recipients is None else {w.hex() for w in recipients}
         return {bytes.fromhex(k): v.get(field) for k, v in self.read()['ledgers'][asset].items()
@@ -1903,6 +1911,17 @@ class ValidatorBridge:
         return check
 
     # -- views --
+    @staticmethod
+    def recipient_chain(c, account, who):
+        """The chain id (hex) `who` was made under, of the ones this market ran under, with the account's root key now:
+        an owner's browser checks with it that a recipient is its own key's. None: another key's (a changed root)."""
+        import bridge_validators as BV
+        key = c.root_key(account) if who and c.term is not None else None
+        if key is None:
+            return None
+        return next((chain.hex() for chain in [c.term.chain, *c.past_chain_ids()]
+                     if BV.recipient(chain, key).hex() == who), None)
+
     def account_view(self, account, chain=None):
         out = {}
         for c in ([chain] if chain is not None else self.hub.chains):
@@ -1933,7 +1952,8 @@ class ValidatorBridge:
             vm = c.term.market.worm_vm if c.term is not None else None
             fund = (getattr(vm, 'funds', None) or {}).get(account)
             spot = getattr(c, 'spot', False) and c.term is not None
-            amba[c.symbol] = dict(recipient=who, received=str(received), sent=str(sent),
+            amba[c.symbol] = dict(recipient=who, recipientChain=self.recipient_chain(c, account, who),
+                                  received=str(received), sent=str(sent),
                                   funds=None if fund is None else dict(available=str(fund['available']),
                                                                        unstaking=str(fund['unstaking'])),
                                   # a spot market's base side (service_spot.py): what the account holds and its free
@@ -2064,7 +2084,8 @@ class ValidatorBridge:
         once for the mint whatever holds its AMBA: the vault holds at least deposited - released and the carryover's
         unclaimed entries (vaultCoversOutstanding). The USDC side (the spot quote) is in
         the USDC view as any market's."""
-        spots = [c for c in self.hub.chains if getattr(c, 'spot', False) and c.term is not None]
+        spots = [c for c in self.hub.chains if (getattr(c, 'spot', False) or getattr(c, 'unified', False))
+                 and c.term is not None]          # a unified chain's rows hold AMBA too
         vm = self._vm_amba_markets()
         if not spots and vm is None:
             return None
@@ -2142,35 +2163,41 @@ class ValidatorBridge:
                 d, r = read.get(recipient, (0, 0))
                 self.ledger_cache[(c.symbol, asset, a) if amba else (c.symbol, a)] = (
                     counters[a], (d, r, staked.get(recipient, 0)) if amba else (d, r))
+        credit = getattr(self.hub, 'credit', None) if amba else None
         with self.hub.lock:
             markets, held, checks = {}, 0, []
             seen, shared = {}, []
+            exits = dict(credit.log.exits) if credit is not None else {}
             for c, counters in plan:
                 m = c.term.market if c.term else None
                 rows = range(len(m.book.rows)) if m is not None else ()
                 received = sum(m.counters(a, asset)[0] for a in rows)
                 sent = sum(m.counters(a, asset)[1] for a in rows)
                 total = m.total(asset) if m is not None else 0
-                futures = not (amba or getattr(m, 'spot', False))
+                unified = getattr(m, 'unified', False)
+                futures = not (amba or getattr(m, 'spot', False) or unified)
                 off = credit_off_vault(c) if futures and m is not None else 0   # a credit line, a shortfall's AMBA
                 # Oracle cash (docs/oracle.md): what the accounts moved into the oracle and it has not
                 # paid back left the rows but not the chain: still the vault's (0 without oracle cash).
                 book = m.book if m is not None else None
                 in_oracle = (book.oracle_in - book.oracle_out) if book is not None and futures else 0
                 allocation = 0 if amba else c.allocation_total
-                deposited = released = 0
+                deposited = released = from_pool = 0
                 over = []
                 for a, (rec, snt) in counters.items():
                     if amba:
                         d, r, st = self.ledger_cache.get((c.symbol, asset, a), (None, (0, 0, 0)))[1]
-                        figure = d - st
-                        deposited, released = deposited + figure, released + max(0, r - st)
-                        if rec > figure or r > snt + st:
-                            over.append(dict(account=a, received=rec, figure=figure, staked=st, sent=snt, released=r))
                         try:
                             who = self.recipient_of(a, c).hex()
                         except (OSError, Refused):
                             who = None
+                        # With the ledger, what the credit pool paid this recipient (pool_exits.py): the vault holds it.
+                        pooled = exits.get(who, 0)
+                        from_pool += pooled
+                        figure = d - st + pooled
+                        deposited, released = deposited + figure, released + max(0, r - st)
+                        if rec > figure or r > snt + st:
+                            over.append(dict(account=a, received=rec, figure=figure, staked=st, sent=snt, released=r))
                         if who is not None and (rec or snt):
                             if who in seen and seen[who] != c.symbol:
                                 shared.append(dict(recipient=who, chains=[seen[who], c.symbol]))
@@ -2180,6 +2207,10 @@ class ValidatorBridge:
                     deposited, released = deposited + d, released + r
                     if rec > d or r > snt:
                         over.append(dict(account=a, received=rec, deposited=d, sent=snt, released=r))
+                equation = unified_equation(m, asset, allocation, received, sent) if unified else None
+                if equation is not None:
+                    # A unified chain (design 3.5): its sections' oracle cash, lines and a short settlement's D.
+                    in_oracle, off = equation['inOracle'], equation['creditLines'] + equation['unbacked']
                 view = dict(totalCollateral=total, notInVault=off, inOracle=in_oracle, allocation=allocation,
                             received=received,
                             sent=sent, solanaDeposited=deposited, solanaReleased=released, inboundLag=deposited - received,
@@ -2189,14 +2220,53 @@ class ValidatorBridge:
                     # A spot market's header total of this asset (total_base, total_quote): moved only by deposits and
                     # withdrawals, so it is what came in less what went out.
                     view.update(asset=asset, headerTotal=total)
+                if from_pool:
+                    view.update(solanaDeposited=deposited - from_pool, fromPool=from_pool)
                 view['ok'] = (total + in_oracle - off == allocation + received - sent and not over
                               and deposited >= received and sent >= released)
+                if equation is not None:
+                    # D shows as unbacked (contract 8 O1): the books balance with it, the chain is not 1:1 while it
+                    # lasts. One chain: no lanes, nothing in flight.
+                    view.update(unified=True, creditLines=equation['creditLines'], unbacked=equation['unbacked'],
+                                shortfalls=equation['shortfalls'], balanced=equation['balanced'], inFlight=0)
+                    if equation.get('houses'):
+                        view.update(houses=equation['houses'], houseDrawn=equation['houseDrawn'])
+                    view['ok'] = view['ok'] and not equation['unbacked']
+                    if equation['unbacked']:
+                        view['status'] = 'shortfall-unbacked'
+
                 checks.append(view['ok'])
                 held += deposited - released
                 markets[c.symbol] = view
             if amba:
                 return markets, held, checks, seen, shared
             return markets, held, checks
+
+
+def unified_equation(m, asset, allocation, received, sent):
+    """A unified chain's 1:1 equation for one asset (the unified engine's design 3.5): one equation an
+    asset, no lanes, nothing in flight:
+      USDC: sum usdc + sum_s (oracle_in - oracle_out) - off_vault = allocation + sum received - sum sent
+      AMBA: sum amba = sum received - sum sent
+    off_vault is what the rows hold that no vault backs: the sections' credit lines and, after a short settlement, its
+    shortfall D (the contract's 8 O1 default: the section records D, withdrawals are not haircut, and D shows here as
+    unbacked until the pool covers it). Returns {total, inOracle, creditLines, unbacked, shortfalls, balanced}: balanced
+    when the equation holds with D counted, so the books are whole and D is the one hole; the chain is 1:1 only when it
+    is balanced and D is 0."""
+    total = m.total(asset)
+    in_oracle = lines = unbacked = 0
+    shortfalls, houses = [], []
+    if asset != 'AMBA':
+        in_oracle, lines, unbacked = m.backing_terms()
+        shortfalls = m.shortfalls()
+        houses = m.houses_drawn() if hasattr(m, 'houses_drawn') else []
+    out = dict(total=total, inOracle=in_oracle, creditLines=lines, unbacked=unbacked, shortfalls=shortfalls,
+               balanced=total + in_oracle - lines - unbacked == (0 if asset == 'AMBA' else allocation) + received - sent)
+    if houses:
+        # A spot house's drawn line (contract 21.2): unbacked by the vault, backed by AMBA (the house's, locked while
+        # drawn, then the stakers'); its line is already among creditLines, so the books balance with it.
+        out.update(houses=houses, houseDrawn=sum(h['drawn'] for h in houses))
+    return out
 
 
 def credit_off_vault(c):

@@ -110,6 +110,7 @@ impl World {
                 accounts: Default::default(),
                 book: Vec::new(),
                 order_capacity: 4096,
+                house: None,
             },
         }
     }
@@ -151,7 +152,11 @@ impl World {
     ) -> Result<(), super::registry::Refusal> {
         let (code, weights) = emitter(intents, spec.state_len >= 8);
         let mut spec = spec;
-        spec.peak = super::registry::marked_equity(self.row(sub), self.bank.mark).unwrap_or(0);
+        spec.peak = self
+            .bank
+            .kind
+            .equity(self.row(sub), self.bank.mark)
+            .unwrap_or(0);
         let img = image(&spec, owner, &code, &weights);
         let head = self.upload(OBJECT_IMAGE, &img, owner);
         let live = self.market.book.iter().filter(|o| o.account == sub).count() as u32;

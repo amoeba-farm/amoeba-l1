@@ -177,6 +177,12 @@ def main():
                                            manifest.get('accounts') or len(manifest['collateral']),
                                            bytes.fromhex(manifest['genesis']), falcon)
 
+    # The chain's kind, as the gateway proves its rows (service.py: a unified chain is a spot one too): a unified
+    # chain's TRADE/CASH/IMPORT/deposit rows bind their section position and its v2 rows are the engine's events
+    # (row_proofs.proven_leaf); without it every such proof was refused here (spot worm card run 3, 16 December).
+    unified = bool(manifest and manifest.get('unified'))
+    spot = unified or bool(manifest and manifest.get('spot'))
+
     proofs_required = args.row_proofs if args.row_proofs is not None else bool(
         args.term_dir and (args.term_dir / 'row-proofs').exists())
     if proofs_required and keys is None:
@@ -260,7 +266,7 @@ def main():
         proof = got.proof() if got else None
         if not cert or 'refused' in cert or proof is None:
             return None
-        ok, why = RP.verify_row(body[identity], reply['raw'], proof, bytes.fromhex(cert['receiptRoot']))
+        ok, why = RP.verify_row(body[identity], reply['raw'], proof, bytes.fromhex(cert['receiptRoot']), spot, unified)
         return dict(valid=True, leaf=proof['leaf'], leaves=proof['leaves'], fills=proof['fills']) if ok else \
             dict(valid=False, reason=why)
 

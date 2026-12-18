@@ -214,6 +214,23 @@ pub fn trade_body(
     nonce: u64,
     target: u64,
 ) -> [u8; 64] {
+    trade_body_range(op, side, market, account, price, qty, 0, nonce, target)
+}
+
+/// `trade_body` with a range in `pad` (docs/markets.md, "Capped ranges": low 16 bits lo, high 16 bits T - hi;
+/// 0 is the whole grid, today's order).
+#[allow(clippy::too_many_arguments)]
+pub fn trade_body_range(
+    op: u8,
+    side: u8,
+    market: u32,
+    account: u32,
+    price: u32,
+    qty: u32,
+    pad: u32,
+    nonce: u64,
+    target: u64,
+) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[0] = VERSION;
     b[1] = op;
@@ -222,6 +239,7 @@ pub fn trade_body(
     b[8..12].copy_from_slice(&account.to_le_bytes());
     b[12..16].copy_from_slice(&price.to_le_bytes());
     b[16..20].copy_from_slice(&qty.to_le_bytes());
+    b[20..24].copy_from_slice(&pad.to_le_bytes());
     b[24..32].copy_from_slice(&nonce.to_le_bytes());
     b[32..40].copy_from_slice(&target.to_le_bytes());
     b
@@ -392,6 +410,7 @@ pub fn import_row(request: &[u8]) -> Option<Row> {
         n: le64(&b[32..]),
         value: if b[1] == OP_CLOSE { 0 } else { le64(&b[40..]) },
         account: le32(&b[8..]),
+        ..Default::default()
     })
 }
 
@@ -467,6 +486,13 @@ pub struct Pipe {
     /// LIVE, a TC_WORM_GUARD sink (the house worm's mark): the oracle price rows (op 5, [`Pipe::price_row`]) go
     /// to the ring and are imported like the close and the settle. Off: close and settle only, as before.
     pub prices: bool,
+    /// What a price row's n starts from on this chain: n = `price_base` + the oracle position ([`Pipe::price_row`]).
+    /// 0 (the default) numbers them from the chain's oracle position, as before. A re-anchored chain's opening
+    /// carries the worm VM bank's mark index (settle/chain_auth.cuh `worm_vm_mark_n`), and the card refuses every
+    /// price import at or below it (MARK_NOT_NEWER), so that chain's services take a base above it (the gateway's
+    /// carried `mark_n` + 1). Every service of the chain must use the same base, for the life of the chain: the
+    /// rows are compared byte for byte in each card's ring.
+    pub price_base: u64,
     /// Users' call notes in the committed stream (`crate::user`): what backs a user's call in a batch.
     pub calls: CallNotes,
     /// Call notes completed since the service last took them: (position, account, digest). The leader's service
@@ -510,6 +536,7 @@ impl Pipe {
             note_nonce: 0,
             forged: 0,
             prices: false,
+            price_base: 0,
             calls,
             new_calls: Vec::new(),
             new_deposits: Vec::new(),
@@ -530,10 +557,10 @@ impl Pipe {
     /// The oracle price row (op 5) a batch gives, applied on `before` to give `after` (with [`Pipe::prices`]):
     /// while the market's period is Live and before its expiry, when the contract's live value changed or a
     /// source's print moved (a new print of the same value too: each fresh print is a fresh mark, and a new term,
-    /// whose mark starts empty, gets one at the next print). n is the oracle position (it only grows), the value the
-    /// contract's live value in the market's value units (the card takes its tick: `settle::oracle_tick`). A
-    /// function of the applied batches only: every service derives the same rows. The model's own price row
-    /// (`Service::derive`, on a change of value only) is not used here.
+    /// whose mark starts empty, gets one at the next print). n is [`Pipe::price_base`] plus the oracle position (it
+    /// only grows), the value the contract's live value in the market's value units (the card takes its tick:
+    /// `settle::oracle_tick`). A function of the applied batches and the chain's base only: every service derives
+    /// the same rows. The model's own price row (`Service::derive`, on a change of value only) is not used here.
     pub fn price_row(&self, before: &Orderer, after: &Orderer) -> Option<Row> {
         let m = after.service.market(self.g.market)?;
         let lists = &after.service.lists;
@@ -560,9 +587,10 @@ impl Pipe {
             market: m.market,
             op: OP_ORACLE_PRICE,
             source: 0,
-            n: lists.oracle_pos() as u64,
+            n: self.price_base.saturating_add(lists.oracle_pos() as u64),
             value,
             account: 0,
+            ..Default::default()
         })
     }
 

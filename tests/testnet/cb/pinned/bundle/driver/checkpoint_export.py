@@ -18,6 +18,19 @@ A spot market's sink (TC_SPOT, docs/markets.md) names its market's fields in SPO
 (below): its export's market words are spot_state.py's (spot_market_words) and its market root is market-state/s2 or s1
 over its 48-byte rows, both totals, the grid and the roll input (spot_market_root); the authority after them is the
 futures' own, laid out and hashed by the same code.
+
+A unified chain's sink (TC_UNIFIED, the unified contract section 14.6) writes 160 layout
+words: the futures' words 0, 1, 18-39, 46, 51-71 and 75-79 as today (word 0 is 3), words 2-17 and 40-45 all ones (no
+single market, no state-level record), then the engine's block after UNIFCKP1 at words 96..155
+(unified_state.CHECKPOINT_LAYOUT). Its export's market words are 14.3's (unified_state.snapshot_market_words), its
+state root H("auth-state/u1" (u2: chunked levels) || genesis || the engine root (unified_commitment_model, contract
+13) || the authority) with the authority's folds as today and no worm table (unified_state_roots).
+With the engine's worm (TC_UNIFIED_WORM_VM, docs/worm.md 6.8) its VM layout is version 3
+(the unified sink's tc_live_sink_worm_vm_layout): the bank is the engine's (inside the engine's bytes, not after the
+authority), words 5 and 6 are MASK (no oracle position, full margin: its carried words are units, 0, 10,000) and
+VM_STAGING_LAYOUT names the staging table; once the bank is open the engine root folds the bank's live manifest head
+(the carried manifest with the staged parts' ids: worm_vm_section.live_manifest) and its subroot
+(unified_commitment_model.engine_worm_fold), and the export ends with the bank's v2 section as the term end's does.
 """
 import hashlib
 import struct
@@ -103,7 +116,7 @@ LAYOUT_WORDS = TRANSFER_LAYOUT_AT + len(TRANSFER_LAYOUT)   # every word tc_live_
 # (u128 each, [low, high]). Such a layout's word 7 (the futures' total) is NO_COLLATERAL and its row (balance_size) the
 # 48-byte SpotBalance: base, quote (two's complement), base_received, base_sent, quote_received, quote_sent. It names
 # no credit line, oracle totals, transfer section or v2 bank (a spot sink is built with none). The driver reads
-# READ_WORDS words (cb_live_term_gpu.Checkpointer.WORDS, 96, holds them).
+# READ_WORDS words, including the optional weekly and ranges blocks below.
 SPOT_LAYOUT_AT = LAYOUT_WORDS
 SPOT_LAYOUT_MARK = int.from_bytes(b'SPOTCKP1', 'little')
 SPOT_LAYOUT = ('spot_layout', 'spot_total_base', 'spot_total_quote', 'spot_grid_lo', 'spot_grid_step', 'spot_grid_lot',
@@ -111,7 +124,21 @@ SPOT_LAYOUT = ('spot_layout', 'spot_total_base', 'spot_total_quote', 'spot_grid_
 SPOT_LAYOUT_WORDS = SPOT_LAYOUT_AT + len(SPOT_LAYOUT)     # 93 (core_b_spot.cuh CHECKPOINT_WORDS)
 SPOT_ROW = 48
 SPOT_EXPORT_MARK = int.from_bytes(b'SPOTMKT1', 'little')   # spot_state.SPOT_MARK: a spot export's first word
-READ_WORDS = SPOT_LAYOUT_WORDS                            # the layout words the driver reads
+RELIST_LAYOUT_AT = SPOT_LAYOUT_WORDS
+RANGES_LAYOUT_AT = RELIST_LAYOUT_AT + 3  # marker, adjacent week/expiry, adjacent lo/step/k
+RANGES_LAYOUT_MARK = 0x52414e4745533031
+RANGES_LAYOUT = ('ranges_layout', 'range_claim_format', 'range_terms', 'range_base', 'range_slope', 'range_claims', 'order_ranges')
+RANGES_LAYOUT_WORDS = RANGES_LAYOUT_AT + len(RANGES_LAYOUT)
+# A unified chain's sink (contract 14.6): the engine's block at words 96..159 (unified_state.CHECKPOINT_LAYOUT) after
+# UNIFIED_LAYOUT_MARK at word 96. A unified sink is never a spot, weekly or ranges one, so its block shares words
+# 93..102 with theirs: the mark at word 96 tells them apart (layout_of).
+UNIFIED_LAYOUT_AT = 96
+UNIFIED_LAYOUT_WORDS = 160
+UNIFIED_LAYOUT_MARK = int.from_bytes(b'UNIFCKP1', 'little')   # unified_state.CHECKPOINT_MARK
+# A spot house's unified sink (contract 21.6, TC_UNIFIED_SPOT_HOUSE) names its house words' offsets at 160..164
+# (unified_state.HOUSE_LAYOUT); every other sink leaves those words zero.
+UNIFIED_HOUSE_LAYOUT_WORDS = 168
+READ_WORDS = max(RANGES_LAYOUT_WORDS, UNIFIED_HOUSE_LAYOUT_WORDS)   # the layout words the driver reads (168)
 # Worm VM v2's bank (Slice 3, recovery; a TC_WORM_VM sink): its own kernel's words (tc_live_sink_worm_vm_layout,
 # core_b_worm_vm.cuh; the driver reads them once beside the layout above: worm_vm_host.checkpoint_layout), in this
 # order after VM_LAYOUT_MARK: the snapshot's size, where the state holds the bank and its words (units, the mark's
@@ -137,6 +164,13 @@ VM_LAYOUT = ('vm_layout', 'vm_version', 'vm_state_bytes', 'vm_bank', 'vm_units',
 # (05d36d1c9) writes the first 68 words only: its bank has no bridged AMBA.
 VM_AMBA_LAYOUT = ('vm_n_amba', 'vm_amba', 'vm_amba_size', 'vm_amba_owner', 'vm_amba_received', 'vm_amba_sent')
 VM_LAYOUT_WORDS = len(VM_LAYOUT) + len(VM_AMBA_LAYOUT)     # 74 (core_b_worm_vm.cuh WORM_VM_LAYOUT_WORDS)
+# Version 3 (the unified engine's bank, core_b_worm_vm_unified.cuh; stage 3): the staging table after them, so the host
+# forms the live manifest head the engine root binds: its place in the bank, its count (u32), its order (u32 slot
+# numbers in ascending id order), its parts and a part's size (the id its first 32 bytes), its capacity.
+VM_STAGING_LAYOUT = ('vm_staging', 'vm_staging_count', 'vm_staging_order', 'vm_staging_parts', 'vm_part_size',
+                     'vm_cap_parts')
+VM_LAYOUT_READ = VM_LAYOUT_WORDS + len(VM_STAGING_LAYOUT)  # 80: the words the driver reads (a futures sink writes 74)
+VM_UNIFIED_WORDS = dict(mark_n=0, margin_bps=10000)        # a unified bank's carried words but its units (worm_uni_words)
 TAG_CHANGED, TAG_WAY, ROOT_SLH, ROOT_CHANGED, ROOT_OPENED_INIT, SLH_BYTES = 2, 4, 1, 2, 4, 32
 BACKUP_COMMITTED = 544        # auth.cuh BackupContext: at, nonce, account, length, pieces, pad, id, R commitment, bytes, piece
 CHANGED_ENTRY = dict(version=0, tag=4, key=36, slh=933, changed_at=965, term=972, changes=980)   # auth.cuh ChangedKey
@@ -175,7 +209,38 @@ def layout_of(words):
             raise ValueError('invalid spot checkpoint marker')
         layout.update(zip(SPOT_LAYOUT, words[SPOT_LAYOUT_AT:SPOT_LAYOUT_WORDS]))
         validate_spot_layout(layout)
+    if len(words) > UNIFIED_LAYOUT_AT and words[UNIFIED_LAYOUT_AT] == UNIFIED_LAYOUT_MARK:
+        import unified_state
+        block = unified_state.checkpoint_layout(words)
+        if not block:
+            raise ValueError('invalid unified checkpoint marker')
+        layout.update(block)
+        unified_state.validate_checkpoint_layout(layout, layout['state_bytes'])
+        return layout
+    if any(words[RELIST_LAYOUT_AT:RANGES_LAYOUT_AT]):
+        from service_state import RELIST_MARK
+        if len(words) < RANGES_LAYOUT_AT or words[RELIST_LAYOUT_AT] != RELIST_MARK or 'spot_layout' in layout:
+            raise ValueError('invalid weekly checkpoint marker')
+        layout['relist_week'], layout['relist_terms'] = words[RELIST_LAYOUT_AT + 1:RANGES_LAYOUT_AT]
+    if any(words[RANGES_LAYOUT_AT:RANGES_LAYOUT_WORDS]):
+        if len(words) < RANGES_LAYOUT_WORDS or words[RANGES_LAYOUT_AT] != RANGES_LAYOUT_MARK or 'spot_layout' in layout:
+            raise ValueError('invalid ranges checkpoint marker')
+        layout.update(zip(RANGES_LAYOUT, words[RANGES_LAYOUT_AT:RANGES_LAYOUT_WORDS]))
+        validate_ranges_layout(layout)
+    if any(words[RANGES_LAYOUT_WORDS:UNIFIED_LAYOUT_WORDS]):
+        raise ValueError('invalid unified checkpoint marker')   # words past the ranges block are a unified block's
     return layout
+
+
+def validate_ranges_layout(layout):
+    if layout['ranges_layout'] != RANGES_LAYOUT_MARK or 'spot_layout' in layout:
+        raise ValueError('invalid futures ranges checkpoint layout')
+    if layout.get('range_claim_format') != (1 << 64) - 1:
+        raise ValueError('legacy single-range checkpoint layout cannot restore claim slots')
+    for name, size in (('range_terms', 12), ('range_base', 8), ('range_slope', 8 * layout['ticks']),
+                       ('range_claims', 64 * layout['accounts_cap']), ('order_ranges', 4 * layout['orders_cap'])):
+        if not 0 <= layout[name] <= layout['state_bytes'] - size:  # bound even a saved JSON layout
+            raise ValueError(f'ranges checkpoint offset outside state: {name}')
 
 
 def validate_spot_layout(L, size=None):
@@ -197,6 +262,17 @@ def validate_spot_layout(L, size=None):
         raise ValueError('a spot checkpoint layout outside its snapshot')
 
 
+def is_unified_export(raw):
+    """Whether the export's words are a unified chain's (unified_state.is_unified: UNIFMKT1 first)."""
+    import unified_state
+    return unified_state.is_unified(raw)
+
+
+def layout_accounts(layout):
+    """The snapshot's account rows: a unified layout's engine rows (u_accounts), else accounts_cap."""
+    return layout.get('u_accounts', layout['accounts_cap'])
+
+
 def is_spot_export(raw):
     """Whether the export's words are a spot market's (spot_state.is_spot: SPOT_MARK first)."""
     return len(raw) >= 8 and struct.unpack_from('<Q', raw)[0] == SPOT_EXPORT_MARK
@@ -210,6 +286,8 @@ def authority_at(raw, accounts):
     if is_spot_export(raw):
         import spot_state
         return 8 * spot_state.market_words(accounts, live)
+    if is_unified_export(raw):              # contract 14.3: W, the market words with the header, in word 9
+        return 8 * struct.unpack_from('<Q', raw, 72)[0]
     return 32 + 32 * accounts + 32 * live
 
 
@@ -217,6 +295,15 @@ def authority_tail(layout):
     """Whether the snapshot holds the worm guard's table after its authority (the guard's digest goes into its state
     root: snapshot_roots). Raises ValueError when the bytes after the authority are not what the layout names."""
     end = layout['deprecated_offset'] + 4 if 'deprecated_offset' in layout else layout['opened_root'] + 32
+    if 'vm_layout' in layout and vm_unified(layout):
+        # The unified engine's bank (version 3) is the engine's last member, inside the market's bytes: the bytes after
+        # the authority are as without it (no guard table: TC_UNIFIED refuses the guard).
+        validate_vm_layout(layout)
+        if 'unified_layout' not in layout:
+            raise ValueError('a version 3 (unified) v2 bank layout in a snapshot that is no unified chain\'s')
+        if layout['vm_bank'] + layout['vm_bank_bytes'] > end:
+            raise ValueError('the unified engine\'s v2 bank reaches past the authority')
+        return base_tail(layout)[0]
     if 'vm_layout' in layout:
         # A TC_WORM_VM sink's state (auth.cuh State): the worm table when the guard is built, then the v2 bank and its
         # words; the layout names the bank's place and the guard digest's.
@@ -258,16 +345,31 @@ def vm_layout_of(words):
     if len(words) < len(VM_LAYOUT) or words[0] != VM_LAYOUT_MARK:
         return {}
     layout = dict(zip(VM_LAYOUT, words[:len(VM_LAYOUT)]))
-    if layout.get('vm_version') == 2:
+    if layout.get('vm_version') in (2, 3):
         layout.update(zip(VM_AMBA_LAYOUT, words[len(VM_LAYOUT):VM_LAYOUT_WORDS]))
+    if layout.get('vm_version') == 3:
+        if len(words) < VM_LAYOUT_READ:
+            raise ValueError('a version-3 v2 bank layout without its staging words')
+        layout.update(zip(VM_STAGING_LAYOUT, words[VM_LAYOUT_WORDS:VM_LAYOUT_READ]))
     validate_vm_layout(layout)
     return layout
 
 
+def vm_unified(L):
+    """Whether a VM layout is the unified engine's bank (version 3: words 5 and 6 MASK, the staging table named)."""
+    return L.get('vm_version') == 3
+
+
 def validate_vm_layout(L):
-    if L.get('vm_layout') != VM_LAYOUT_MARK or L.get('vm_version') not in (1, 2) or any(name not in L for name in VM_LAYOUT):
-        raise ValueError('not a version 1 or 2 v2 bank layout')
-    if L['vm_version'] == 2 and (any(name not in L for name in VM_AMBA_LAYOUT) or
+    if L.get('vm_layout') != VM_LAYOUT_MARK or L.get('vm_version') not in (1, 2, 3) or any(name not in L for name in VM_LAYOUT):
+        raise ValueError('not a version 1, 2 or 3 v2 bank layout')
+    if vm_unified(L) and (any(name not in L for name in VM_STAGING_LAYOUT) or L['vm_mark_n'] != MASK or
+                          L['vm_margin_bps'] != MASK or L['vm_part_size'] < 32 or L['vm_cap_parts'] > 1 << 16 or
+                          L['vm_staging_count'] + 4 > L['vm_bank_bytes'] or
+                          L['vm_staging_order'] + 4 * L['vm_cap_parts'] > L['vm_bank_bytes'] or
+                          L['vm_staging_parts'] + L['vm_part_size'] * L['vm_cap_parts'] > L['vm_bank_bytes']):
+        raise ValueError('a version 3 (unified) v2 bank layout without its staging table, or with oracle words')
+    if L['vm_version'] in (2, 3) and (any(name not in L for name in VM_AMBA_LAYOUT) or
                                  L['vm_amba'] + L['vm_cap_owners'] * L['vm_amba_size'] > L['vm_bank_bytes'] or
                                  L['vm_n_amba'] + 4 > L['vm_bank_bytes']):
         raise ValueError('a version 2 v2 bank layout without its bridged AMBA, or outside its bank')
@@ -277,8 +379,8 @@ def validate_vm_layout(L):
             L['vm_cap_allocs'] > 1 << 20 or
             L['vm_worms'] + L['vm_cap_worms'] * L['vm_worm_size'] > L['vm_bank_bytes'] or
             L['vm_state'] + L['vm_cap_state'] > L['vm_bank_bytes'] or
-            any(L[f] + 8 > L['vm_state_bytes'] for f in ('vm_units', 'vm_mark_n')) or
-            any(L[f] + 4 > L['vm_state_bytes'] for f in ('vm_margin_bps', 'vm_open'))):
+            any(L[f] + 8 > L['vm_state_bytes'] for f in ('vm_units',) + (() if vm_unified(L) else ('vm_mark_n',))) or
+            any(L[f] + 4 > L['vm_state_bytes'] for f in ('vm_open',) + (() if vm_unified(L) else ('vm_margin_bps',)))):
         raise ValueError('a v2 bank layout outside its snapshot')
 
 
@@ -354,8 +456,37 @@ def vm_bank(state, layout):
         m['amba'] = [dict(owner=u32(x + L['vm_amba_owner']), received=u64(x + L['vm_amba_received']),
                           sent=u64(x + L['vm_amba_sent']))
                      for x in (b + L['vm_amba'] + i * L['vm_amba_size'] for i in range(n_amba))]
-    words = dict(units=u64(L['vm_units']), mark_n=u64(L['vm_mark_n']), margin_bps=u32(L['vm_margin_bps']))
+    if vm_unified(L):        # the unified bank's carried words (worm_uni_words): its units, no oracle position, 10,000
+        words = dict(units=u64(L['vm_units']), **VM_UNIFIED_WORDS)
+    else:
+        words = dict(units=u64(L['vm_units']), mark_n=u64(L['vm_mark_n']), margin_bps=u32(L['vm_margin_bps']))
     return True, m, words, blobs
+
+
+def vm_staged(state, layout):
+    """The ids (32 bytes each, in the manifest's ascending order) of the parts the snapshot's bank holds staged, from a
+    version-3 layout's staging table; [] for another layout or a bank never opened. What the live manifest binds and
+    the carried one leaves out (worm_vm_section.live_manifest)."""
+    L = layout
+    if 'vm_layout' not in L or not vm_unified(L):
+        return []
+    state = _view(state)
+    if not struct.unpack_from('<I', state, L['vm_open'])[0]:
+        return []
+    st = L['vm_bank'] + L['vm_staging']
+    count = struct.unpack_from('<I', state, st + L['vm_staging_count'])[0]
+    if count > L['vm_cap_parts']:
+        raise ValueError('the snapshot\'s staging table holds more than its capacity')
+    out = []
+    for i in range(count):
+        slot = struct.unpack_from('<I', state, st + L['vm_staging_order'] + 4 * i)[0]
+        if slot >= L['vm_cap_parts']:
+            raise ValueError('the snapshot\'s staging order names a slot past its capacity')
+        at = st + L['vm_staging_parts'] + slot * L['vm_part_size']
+        out.append(bytes(state[at:at + 32]))
+    if out != sorted(out) or len(set(out)) != len(out):
+        raise ValueError('the snapshot\'s staged parts are not in ascending id order')
+    return out
 
 
 def vm_section(state, layout, records):
@@ -591,7 +722,7 @@ def opening_at(offsets, account):
         raise ValueError(f'slot {account} has no opening key in the checkpoint') from None
 
 
-def resting_book(state, L):
+def resting_book(state, L, pads=None):
     """The snapshot's resting book in book order (bids then asks, price ascending, each level's list from its head):
     [side*1024 + tick, position, account, remaining] each, as book_readback exports it. ValueError where the card's
     export refuses: a list that does not walk (a slot outside the book, more orders than it holds), or a count other
@@ -607,6 +738,10 @@ def resting_book(state, L):
                 if at >= orders_cap or count >= orders_cap:
                     raise ValueError('the resting book does not walk (book_readback would not export it)')
                 o = L['orders'] + at * L['order_size']
+                if pads is not None:
+                    pad = u32(state, L['order_ranges'] + at * 4)[0]
+                    if pad:
+                        pads[str(u64(state, o)[0])] = pad
                 book.append(struct.pack('<4Q', side * 1024 + tick, u64(state, o)[0], u32(state, o + L['order_account'])[0],
                                         u32(state, o + L['order_remaining'])[0]))
                 count += 1
@@ -659,6 +794,10 @@ def export_words(state, keys, layout, falcon=b'', changed=b'', worm_vm=b''):
     view = memoryview(state)
     if 'spot_layout' in L:       # a spot market's words (spot_state.words; core_b_spot.cuh export_market)
         market = spot_market_words(state, L)
+    elif 'unified_layout' in L:  # a unified chain's market words (contract 14.3, laid out of the 14.6 block)
+        import unified_state
+        words = unified_state.snapshot_market_words(state, L, L['roots_count'])
+        market = struct.pack(f'<{len(words)}Q', *words)
     else:
         if L['balance_size'] != 32:
             raise ValueError('the export needs the collateral row (32 bytes)')
@@ -667,7 +806,10 @@ def export_words(state, keys, layout, falcon=b'', changed=b'', worm_vm=b''):
         total = u64(state, L['total_collateral'])[0] if L['total_collateral'] != NO_COLLATERAL else 0
         # Each Balance: net_lots, collateral, sent, received.
         rows = bytes(view[L['accounts']:L['accounts'] + 32 * L['accounts_cap']])
-        market = struct.pack('<4Q', executed, total, live, 1) + rows + resting_book(state, L)
+        if 'ranges_layout' in L:
+            validate_ranges_layout(L)
+        pads = {} if 'ranges_layout' in L else None
+        market = struct.pack('<4Q', executed, total, live, 1) + rows + resting_book(state, L, pads)
     # The carried authority (authority_readback): [R, C], R cursors [next, exhausted, revoked], C sessions, K, the K
     # opened slots [account, its Falcon key in 113 words], the opened root, the settlement record.
     roots, sessions = L['roots_count'], u32(state, L['session_count'])[0]
@@ -728,6 +870,17 @@ def export_words(state, keys, layout, falcon=b'', changed=b'', worm_vm=b''):
     deprecated = u32(state, L['deprecated_offset'])[0] if 'deprecated_offset' in L else 0
     if deprecated:
         words.append(struct.pack('<2Q', DEPRECATED_MARK, deprecated))
+    if 'relist_week' in L:
+        from service_state import RELIST_MARK, relist_at
+        for name, size in (('relist_week', 16), ('relist_terms', 24)):
+            offset = L.get(name)
+            if type(offset) is not int or offset < 0 or offset % 8 or offset + size > len(state):
+                raise ValueError(f'invalid weekly checkpoint offset {name}')
+        week, expiry = struct.unpack_from('<2Q', state, L['relist_week'])
+        terms = struct.unpack_from('<3Q', state, L['relist_terms'])
+        tagged = struct.pack('<6Q', RELIST_MARK, week, expiry, *terms)
+        relist_at(tagged, 0)
+        words.append(tagged)
     # The settlement record (authority_readback's last SETTLE_WORDS: phase, source, n, value, k, s); all zero while
     # Open, and for a layout that names none (version 1, or no settlement in the build).
     if L.get('settle_phase', NO_SETTLEMENT) == NO_SETTLEMENT:
@@ -754,8 +907,30 @@ def export_words(state, keys, layout, falcon=b'', changed=b'', worm_vm=b''):
                 bytes(view[L['total_collateral']+16:L['total_collateral']+48]) != transfer_hash(section)):
             raise ValueError('checkpoint transfer section disagrees with its frozen bank')
         raw += section
-        market_id = u32(state, L['executed'] + 8)[0]
-        parse(raw, L['accounts_cap'], L['roots_count'], market=market_id)
+    if 'ranges_layout' in L:
+        validate_ranges_layout(L)
+        from service_state import range_section, range_curve, NO_RANGE_POOL
+        sigma, spread, pool = struct.unpack_from('<3I', state, L['range_terms'])
+        claims = {}
+        for a in range(L['accounts_cap']):
+            for slot in range(8):
+                pad, lots = struct.unpack_from('<Ii', state, L['range_claims'] + a * 64 + slot * 8)
+                if pad or lots:
+                    claims.setdefault(str(a), []).append([slot, pad, lots])
+        base = struct.unpack_from('<q', state, L['range_base'])[0]
+        slopes = struct.unpack_from(f"<{L['ticks']}q", state, L['range_slope'])
+        value = maximum = base
+        for slope in slopes[:-1]:
+            value += slope
+            maximum = max(maximum, value)
+        capped = dict(sigma=sigma, spread_bps=spread, pool=None if pool == NO_RANGE_POOL else pool,
+                      exposure=max(0, maximum), pool_pay_at_0=base, claims=claims, order_ranges=pads)
+        wg_net = sum(n for n, _, _, _ in struct.iter_unpack('<qqQQ', rows))
+        if list(slopes) != range_curve(capped, wg_net, L['ticks']):
+            raise ValueError('checkpoint pool slopes disagree with claims')
+        raw += range_section(capped, L['roots_count'])
+    if 'transfer_layout' in L:
+        parse(raw, L['accounts_cap'], L['roots_count'], market=u32(state, L['executed'] + 8)[0])
     return raw + vm_section(state, L, worm_vm)
 
 
@@ -827,7 +1002,7 @@ def _queue_root(side, price, orders):
         return bytes(32)
     chk, qnd = _domain('amoeba/tensor/level-chunk/v3'), _domain('amoeba/tensor/queue-node/v3')
     digests = [_sha(chk + struct.pack('<IIII', side, price, c, len(orders[i:i + 32])) +
-                    b''.join(struct.pack('<QII', *o) for o in orders[i:i + 32]))
+                    b''.join(struct.pack('<QIII' if len(o) == 4 else '<QII', *o) for o in orders[i:i + 32]))
                for c, i in enumerate(range(0, len(orders), 32))]
 
     def fold(d):
@@ -838,7 +1013,7 @@ def _queue_root(side, price, orders):
     return fold(digests)
 
 
-def level_trees(raw, at, live, ticks, chunked):
+def level_trees(raw, at, live, ticks, chunked, order_ranges=None):
     """The bid and ask levels trees (commitment/market.cuh: levels-leaf/v3 over each level's count and chunked queue
     root, or levels-leaf/v2 over its orders) of the `live` resting orders at byte `at` of an export ([side*1024 + tick,
     position, account, remaining] each, in book order), and the byte after them. ValueError for orders out of book
@@ -851,7 +1026,12 @@ def level_trees(raw, at, live, ticks, chunked):
         if side > 1 or price >= ticks or account >> 32 or remaining >> 32 or (last is not None and (side, price) < last):
             raise ValueError('the book is not in book order')
         last = (side, price)
-        book.setdefault((side, price), []).append((position, account, remaining))
+        record = (position, account, remaining)
+        if order_ranges is not None:
+            record += (order_ranges.pop(str(position), 0),)
+        book.setdefault((side, price), []).append(record)
+    if order_ranges:
+        raise ValueError('range pad without resting order')
     level_domain = _domain('amoeba/tensor/levels-leaf/v3' if chunked else 'amoeba/tensor/levels-leaf/v2')
     sides = []
     for side in range(2):
@@ -924,8 +1104,25 @@ def node_events(genesis, market, base, executed, leaves):
                 _tree(list(leaves)))
 
 
+def unified_engine_root(raw, accounts, ticks, orders, chunked=True, sizes=None):
+    """(the engine root, the byte its authority starts at) of a unified export's market words (contract 14.3; the
+    engine root of contract 13 in form u2 (chunked levels) or u1). `sizes`: the engine's SECTIONS and DIRECTORY
+    (unified_commitment_model.Sizes; None: the contract's defaults, 8 and 256), which the export does not carry.
+    ValueError for words no unified chain holds."""
+    import unified_commitment_model as UC
+    import unified_state as US
+    words = struct.unpack(f'<{len(raw) // 8}Q', raw)
+    state, size = US.parse_market(words, accounts)
+    sizes = sizes or UC.Sizes(ticks, orders, accounts, US.SECTIONS_DEFAULT, US.DIRECTORY_DEFAULT)
+    if (sizes.ticks, sizes.orders, sizes.accounts) != (ticks, orders, accounts):
+        raise ValueError('the engine\'s sizes are not the export\'s')
+    for _, e, _ in state.live():
+        US.check_book(e.section, accounts, orders)   # a section whose book is not sound has no root (14.8)
+    return US.engine_view(state, sizes, 'u2' if chunked else 'u1').root, 8 * size
+
+
 def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None, sessions_max=None, events=None,
-                settled_fold=None, backup=None, chunked=True):
+                settled_fold=None, backup=None, chunked=True, unified_sizes=None, worm_staged=None):
     """The state roots of the export `raw`, {session leaves SG: root} (one per candidate session capacity: above)
     (service_state.py's
     words: the market, then the carried authority, then the settlement record) for a market `market` of `accounts`
@@ -936,6 +1133,12 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
     settled leaves folded only up to that many (an old sink's cut, OLD_SETTLED_FOLD_LEAVES); None: every leaf.
     `backup`: the backup contexts' tree root while one is open (backup_root; the export does not carry them), else None.
     Raises ValueError for words no state of the chain can have.
+    A unified chain's export (contract 14.3) binds its engine root under auth-state/u2 (u1 unchunked), 14.8;
+    `unified_sizes` gives its engine's SECTIONS and DIRECTORY (unified_engine_root). With the engine's worm (its export
+    ends with the bank's v2 section: the bank is open) the engine root is folded with the bank's live manifest head and
+    its subroot (unified_commitment_model.engine_worm_fold; docs/worm.md 6.8), the live
+    manifest being the carried one with `worm_staged` (the staged parts' ids, ascending: vm_staged's; None or [] for
+    none: a term end's export cannot name them, so its root is checked this way only while no part is staged).
     A TC_WORM_VM export's v2 section (last: worm_vm_section.split) binds the state root while a worm is active: the
     authority is then H("auth-worm/v2" || authority || the active subroot) after the deprecated set's fold (auth.cuh
     seal), computed here from the section's carried manifest (its headers and states)."""
@@ -953,7 +1156,18 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
     if accounts % GROUP or ticks % GROUP:
         raise ValueError('accounts and ticks are whole leaves')
     spot = is_spot_export(raw)
-    if spot:                 # a spot market's words and root (spot_market_root); the authority after them as below
+    unified = is_unified_export(raw)
+    if unified:              # a unified chain's market words and engine root (contract 13, 14.8); the authority as below
+        if worm_digest is not None:
+            raise ValueError('a unified chain holds no worm table (TC_UNIFIED refuses the guard)')
+        spot_root, at = unified_engine_root(raw, accounts, ticks, orders, chunked, unified_sizes)
+        if vm:               # the engine's worm bank, open (worm_vm_section.live_manifest; engine_worm_fold)
+            import unified_commitment_model as UC
+            d = WV.decode(vm)
+            live = WV.live_manifest(d['manifest'], worm_staged or ())
+            spot_root = UC.engine_worm_fold(spot_root, WV.manifest_head(live), WV.subroot(d['parsed']))
+        worm_subroot = None  # (the unified authority folds no worm: the engine root binds the bank)
+    elif spot:               # a spot market's words and root (spot_market_root); the authority after them as below
         spot_root, at = spot_market_root(raw, accounts, market, ticks, orders, chunked)
     else:
         executed, total, live, ok = struct.unpack_from('<4Q', raw)
@@ -966,7 +1180,8 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
         at = 32 + 32 * accounts
         if words < at // 8 + 4 * live + 2:
             raise ValueError('the export is shorter than its book')
-        sides, at = level_trees(raw, at, live, ticks, chunked)
+        levels_at = at
+        at += 32 * live
     roots, count = struct.unpack_from('<2Q', raw, at)
     at += 16
     if words < at // 8 + 3 * roots + 9 * count + 1 or roots >> 32 or count >> 32:
@@ -996,16 +1211,24 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
             raise ValueError('not a set of deprecated schemes')
         raw = raw[:at + 32] + raw[at + 48:]      # the rest of the words as without them
     from service_state import transfer_suffix, transfer_hash, parse
-    if spot:
-        # A spot export ends with its opened root and six zero record words: no settlement, credit line, oracle totals
-        # or transfer section (a spot sink is built with none; spot_state.words).
+    if spot or unified:
+        # A spot (or unified) export ends with its opened root and six zero record words: no settlement, credit line,
+        # oracle totals or transfer section (a spot sink is built with none; spot_state.words; contract 14.3).
         if len(raw) != at + 32 + 48 or any(raw[at + 32:]):
-            raise ValueError('a spot export does not end with its opened root and six zero record words')
+            raise ValueError(f'a {"unified" if unified else "spot"} export does not end with its opened root and six '
+                             'zero record words')
+        label = (('amoeba/tensor/auth-state/u2' if chunked else 'amoeba/tensor/auth-state/u1') if unified else None)
         return _candidates(roots, count, cursors, sessions, opened, opened_root, deprecated, backup, worm_subroot,
-                           worm_digest, sessions_max, genesis, spot_root)
+                           worm_digest, sessions_max, genesis, spot_root, label)
+    from service_state import relist_at, split_ranges, NO_RANGE_POOL
+    contract, record_at = relist_at(raw, at + 32)
+    original = raw
+    raw, capped = split_ranges(raw, record_at, roots)
+    if contract:
+        raw = raw[:at + 32] + raw[record_at:]
     section = transfer_suffix(raw, at + 32)
     if section:
-        parse(raw, accounts, roots, market=market)
+        parse(original, accounts, roots, market=market)
         raw = raw[:-len(section)]
     if len(raw) not in (at + 32, at + 32 + 48, at + 32 + 48 + 32, at + 32 + 48 + 32 + 16):
         raise ValueError('the export does not end with its opened root and settlement record')
@@ -1026,9 +1249,28 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
     if section:
         credit_bytes += transfer_hash(section)
     market_domain = _domain('amoeba/tensor/market-state/c2' if chunked else 'amoeba/tensor/market-state/c1')
+    if capped and not chunked:
+        raise ValueError('range markets require chunked levels')
+    sides, _ = level_trees(raw, levels_at, live, ticks, chunked, dict(capped['order_ranges']) if capped else None)
+    range_header = range_root = b''
+    if capped is not None:
+        market_domain = _domain('amoeba/tensor/market-state/r1')
+        pool = capped['pool'] if capped['pool'] is not None else NO_RANGE_POOL
+        range_header = struct.pack('<qQIII', capped['pool_pay_at_0'], capped['exposure'], capped['sigma'],
+                                   capped['spread_bps'], pool)
+        leaves = [bytes(32)] * (accounts // GROUP)
+        groups = {}
+        for account, slots in capped['claims'].items():
+            group, offset = divmod(int(account), GROUP)
+            data = groups.setdefault(group, bytearray(64 * GROUP))
+            for slot, pad, lots in slots:
+                struct.pack_into('<Ii', data, 64 * offset + 8 * slot, pad, lots)
+        for group, data in groups.items():
+            leaves[group] = _sha(_domain('amoeba/tensor/ranges-leaf/r1') + struct.pack('<I', group) + data)
+        range_root = _tree(leaves)
     market_root = _sha(market_domain + struct.pack('<IQQ', market, executed, total) +
-                       credit_bytes + struct.pack('<IIIII', ticks, orders, accounts, GROUP, live) +
-                       _tree(account_leaves) + sides[0] + sides[1])
+                       credit_bytes + range_header + struct.pack('<IIIII', ticks, orders, accounts, GROUP, live) +
+                       _tree(account_leaves) + sides[0] + sides[1] + range_root)
     phase, source, n, value, k, s = record
     if not phase and any(record):
         raise ValueError('an Open market holds no settlement record')
@@ -1040,6 +1282,8 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
         # settle/commit.cuh closed_hash_b: H("market-closed/b1" || the open market root || n u64 || events).
         market_root = _sha(_domain('amoeba/tensor/market-closed/b1') + market_root + struct.pack('<Q', n) + events)
     elif phase == 2:
+        if capped is not None and any(capped[k] for k in ('exposure', 'pool_pay_at_0', 'claims', 'order_ranges')):
+            raise ValueError('a Final market must have cleared its ranges')
         # settle/commit.cuh final_hash_b (TC_COLLATERAL): H("market-settled/c1" || market u32 || executed u64 || events ||
         # TICKS, ORDERS, ACCOUNTS, GROUP u32 || n u64 || source u8 || value, k, s u64 || total collateral u64 || the tree
         # of the settled-leaf/c1 leaves over the same 32-byte rows).
@@ -1060,8 +1304,9 @@ def state_roots(raw, accounts, market, genesis, ticks, orders, worm_digest=None,
 
 
 def _candidates(roots, count, cursors, sessions, opened, opened_root, deprecated, backup, worm_subroot, worm_digest,
-                sessions_max, genesis, market_root):
-    """state_roots' {session leaves: root} over the authority's parsed words and the market root."""
+                sessions_max, genesis, market_root, label=None):
+    """state_roots' {session leaves: root} over the authority's parsed words and the market root. `label`: a unified
+    chain's auth-state label (contract 14.8: H(label || genesis || engine root || authority), no worm table)."""
     if not any(opened_root) and opened:
         raise ValueError('slots opened this term with no opened root')
     rdom, sdom = _domain('amoeba/tensor/auth-roots/m1'), _domain('amoeba/tensor/auth-sess/m1')
@@ -1106,7 +1351,9 @@ def _candidates(roots, count, cursors, sessions, opened, opened_root, deprecated
         if worm_subroot is not None:     # a worm active in the v2 bank
             import worm_vm_section as WV
             authority = _sha(WV.WORM_FOLD_DOMAIN + authority + worm_subroot)
-        if worm_digest is None:
+        if label is not None:
+            candidates[size] = _sha(_domain(label) + genesis + market_root + authority)
+        elif worm_digest is None:
             candidates[size] = _sha(_domain('amoeba/tensor/auth-state/b2') + genesis + market_root + authority)
         else:
             candidates[size] = _sha(_domain('amoeba/tensor/auth-state/w2') + genesis + market_root + authority +
@@ -1131,6 +1378,17 @@ def snapshot_roots(state, raw, layout, genesis, old_fold=False, chunked=True):
     can hold beside the sessions is a candidate (each as binding: the root fixes the leaves, wherever they were read).
     `old_fold`: a Final market's root as a sink before 1 December's fix computed it (OLD_SETTLED_FOLD_LEAVES)."""
     L = layout
+    if 'unified_layout' in L:
+        # A unified chain's snapshot (contract 14.6): no single market, record or worm table; its sizes from the block.
+        import unified_commitment_model as UC
+        if authority_tail(L):
+            raise ValueError('a unified snapshot holds no worm table')
+        contexts, open_ = backup_root(state, L)
+        region = L['session_count'] - L['sessions']
+        sizes = UC.Sizes(L['u_ticks'], L['u_orders_cap'], L['u_accounts'], L['u_sections_cap'], L['u_directory_cap'])
+        return set(state_roots(raw, L['u_accounts'], 0, genesis, L['u_ticks'], L['u_orders_cap'], None,
+                               region // L['session_size'], backup=contexts if open_ else None, chunked=chunked,
+                               unified_sizes=sizes, worm_staged=vm_staged(state, L)).values())
     market = struct.unpack_from('<I', state, L['executed'] + 8)[0]   # MarketState: digest[32], executed u64, market u32
     # The fields after the opened root: a root pair layout's backup contexts, their tree and count and the deprecated
     # set (deprecated_offset is the last), then the worm table when the build has one.
@@ -1325,15 +1583,24 @@ def _vm_region(st, section, guard):
     """TEST (snapshot_of_export): appends to the snapshot `st` a v2 bank holding `section`'s, in a compact layout of
     its own after the worm table (or the authority), and its words; returns (the VM layout's fields, the blob records
     the driver would have read from the arena)."""
+    guard_digest = len(st) - 32 if guard else MASK
+    st.extend(bytes(-len(st) % 16))
+    region, f, records = _vm_bank(section, len(st), guard_digest)
+    st.extend(region)
+    f['vm_state_bytes'] = len(st)
+    return f, records
+
+
+def _vm_bank(section, bank, guard_digest, unified=False, staged=()):
+    """TEST: (the bank's bytes with its words after it, the VM layout's fields, the blob records) of `section`'s bank
+    laid out compact at byte `bank` of a snapshot (vm_state_bytes left for the caller). `unified`: the unified engine's
+    bank (version 3: no oracle position or margin words, MASK; a staging table holding `staged`, the parts' ids)."""
     import worm_vm_section as WV
     d = WV.decode(section)
     m, words = d['parsed'], d['words']
     amba = m.get('amba', [])
     caps = dict(worms=max(1, len(m['worms'])), owners=max(1, len(m['funds']), len(amba)), allocs=max(1, len(m['allocations'])),
                 orders=max([1] + [len(w['orders']) for w in m['worms']]), state=max(8, sum(len(w['state']) for w in m['worms'])))
-    guard_digest = len(st) - 32 if guard else MASK
-    st.extend(bytes(-len(st) % 16))
-    bank = len(st)
     f = dict(vm_chain=0, vm_market=32, vm_mark=36, vm_mark_present=38, vm_last_tick=40, vm_last_time_ms=48,
              vm_epoch=56, vm_min_slot_stake=64, vm_notional_per_amba=72, vm_levels_base=80, vm_levels_step=84,
              vm_levels_max=88, vm_fault_limit=92, vm_epoch_ms=96, vm_tape=104, vm_trade_size=24, vm_n_funds=296,
@@ -1351,6 +1618,12 @@ def _vm_region(st, section, guard):
     f.update(vm_n_amba=308, vm_amba=(f['vm_state'] + caps['state'] + 15) & ~15, vm_amba_size=24, vm_amba_owner=0,
              vm_amba_received=8, vm_amba_sent=16)
     f['vm_bank_bytes'] = (f['vm_amba'] + 24 * caps['owners'] + 15) & ~15
+    staged = [bytes(x) for x in staged]
+    if unified:                 # version 3: the staging table after the bridged AMBA (cap, count, order, parts' ids)
+        cap = max(1, len(staged))
+        f.update(vm_staging=f['vm_bank_bytes'], vm_staging_count=4, vm_staging_order=8, vm_staging_parts=8 + 4 * cap,
+                 vm_part_size=32, vm_cap_parts=cap)
+        f['vm_bank_bytes'] = (f['vm_bank_bytes'] + 8 + 4 * cap + 32 * cap + 15) & ~15
     region = bytearray(f['vm_bank_bytes'] + 32)
     region[0:32] = m['chain']
     struct.pack_into('<IHB', region, 32, m['market'], m['mark'] or 0, int(m['mark'] is not None))
@@ -1383,15 +1656,25 @@ def _vm_region(st, section, guard):
         region[f['vm_state'] + state_at:f['vm_state'] + state_at + len(w['state'])] = w['state']
         state_at += len(w['state'])
     words_at = bank + f['vm_bank_bytes']
-    struct.pack_into('<QQII', region, f['vm_bank_bytes'], words['units'], words['mark_n'], words['margin_bps'], 1)
-    st.extend(region)
-    f.update(vm_layout=VM_LAYOUT_MARK, vm_version=2, vm_state_bytes=len(st), vm_bank=bank, vm_units=words_at,
-             vm_mark_n=words_at + 8, vm_margin_bps=words_at + 16, vm_open=words_at + 20,
-             vm_cap_worms=caps['worms'], vm_cap_owners=caps['owners'], vm_cap_allocs=caps['allocs'],
+    if unified:
+        st_at = f['vm_staging']
+        struct.pack_into('<II', region, st_at, f['vm_cap_parts'], len(staged))
+        for i, part in enumerate(sorted(staged)):
+            struct.pack_into('<I', region, st_at + 8 + 4 * i, i)
+            region[st_at + f['vm_staging_parts'] + 32 * i:st_at + f['vm_staging_parts'] + 32 * (i + 1)] = part
+        struct.pack_into('<QI', region, f['vm_bank_bytes'], words['units'], 1)
+        f.update(vm_layout=VM_LAYOUT_MARK, vm_version=3, vm_bank=bank, vm_units=words_at, vm_mark_n=MASK,
+                 vm_margin_bps=MASK, vm_open=words_at + 8)
+    else:
+        struct.pack_into('<QQII', region, f['vm_bank_bytes'], words['units'], words['mark_n'], words['margin_bps'], 1)
+        f.update(vm_layout=VM_LAYOUT_MARK, vm_version=2, vm_bank=bank, vm_units=words_at, vm_mark_n=words_at + 8,
+                 vm_margin_bps=words_at + 16, vm_open=words_at + 20)
+    f.update(vm_cap_worms=caps['worms'], vm_cap_owners=caps['owners'], vm_cap_allocs=caps['allocs'],
              vm_cap_orders=caps['orders'], vm_cap_state=caps['state'], vm_blobs_address=0, vm_blob_used_address=0,
              vm_blob_capacity=0, vm_guard_digest=guard_digest)
-    assert set(f) == set(VM_LAYOUT) | set(VM_AMBA_LAYOUT)
-    return f, WV.blob_records(d['blobs'])
+    assert set(f) | {'vm_state_bytes'} == set(VM_LAYOUT) | set(VM_AMBA_LAYOUT) | (set(VM_STAGING_LAYOUT) if unified
+                                                                                    else set())
+    return region, f, WV.blob_records(d['blobs'])
 
 
 def _spot_shaped(raw, accounts):
@@ -1410,9 +1693,123 @@ def _spot_shaped(raw, accounts):
                         grid=header[10:13])
 
 
+def _unified_shaped(raw, accounts):
+    """TEST (snapshot_of_export): a unified export as a futures-shaped stand-in (its executed, no rows or book in the
+    futures' market words; the authority after them unchanged) and its engine state (unified_state.parse_market)."""
+    import unified_state as US
+    state, size = US.parse_market(struct.unpack(f'<{len(raw) // 8}Q', raw), accounts)
+    shaped = struct.pack('<4Q', state.executed, 0, 0, 1) + bytes(32 * accounts) + raw[8 * size:]
+    return shaped, dict(original=bytes(raw), state=state)
+
+
+# TEST (snapshot_of_export): the compact engine region of a unified snapshot, its fields' offsets (contract 14.6's
+# names; the card's own offsets are its layout kernel's, read the same way).
+UNIFIED_SECTION_FIELDS = dict(s_market=0, s_kind=4, s_executed=8, s_live=16, s_product=20, s_expiry=24, s_words=32,
+                              s_roll_lots=56, s_roll_ticks=72, s_rolls=88, s_n=96, s_value=104, s_k=112, s_s=120,
+                              s_phase=128, s_source=129, s_credit_owner=132, s_credit_limit=136, s_short_d=144,
+                              s_short_r=152, s_oracle_in=160, s_oracle_out=168, s_ed=176, s_eu=184, s_sigma=192,
+                              s_spread_bps=196, s_future=200)
+# A spot house's engine (contract 21.6, unified_state.spot_house): its five words after the futures slot, the levels
+# after them (unified_state.HOUSE_LAYOUT names them in the layout at words 160-164).
+UNIFIED_HOUSE_FIELDS = dict(s_house_target=208, s_house_ref=216, s_house_ref_n=224, s_house_ref_t=232,
+                            s_house_frozen=240)
+
+
+def unified_region(state, accounts, ticks, orders, sections, directory, base, future_slots=None):
+    """TEST: (the engine region's bytes, its 14.6 block {name: value}) of a unified state laid out compact at byte
+    `base` of a snapshot: the header (executed, totals, faucet, directory count), the directory (48-byte entries), the
+    rows (48 bytes), then `sections` slots (each: the header fields with its futures slot, levels [head, tail], orders
+    [position, account, remaining, next]), then `future_slots` futures slots (contract 18: net_lots, range; default
+    one a section), the live futures sections taking them in directory order."""
+    import unified_state as US
+    house = US.spot_house()
+    F = dict(UNIFIED_SECTION_FIELDS, **(UNIFIED_HOUSE_FIELDS if house else {}))
+    future_slots = sections if future_slots is None else future_slots
+    levels = 248 if house else 208
+    order_at = levels + 2 * ticks * 8
+    section_size = (order_at + orders * 24 + 7) // 8 * 8
+    net_at, range_at = 0, 8 * accounts
+    position_size = (range_at + 4 * accounts + 7) // 8 * 8
+    dir_at = 32
+    rows_at = dir_at + 48 * directory
+    sections_at = rows_at + 48 * accounts
+    positions_at = sections_at + sections * section_size
+    region = bytearray(positions_at + future_slots * position_size)
+    struct.pack_into('<QQQII', region, 0, state.executed, state.total_usdc & MASK, state.total_amba & MASK,
+                     state.faucet, len(state.directory))
+    for i, e in enumerate(state.directory):
+        root = e.final if e.state == US.RETIRED else bytes(32)
+        struct.pack_into('<IIII', region, dir_at + 48 * i, e.market, e.kind, e.state, state.slots[i])
+        region[dir_at + 48 * i + 16:dir_at + 48 * i + 48] = root
+    for a, r in enumerate(state.rows[:accounts]):
+        struct.pack_into('<qq4Q', region, rows_at + 48 * a, *r)
+    nil = 0xFFFFFFFF
+    for slot in range(sections):
+        struct.pack_into('<I', region, sections_at + slot * section_size + F['s_future'], nil)
+    futures = 0
+    for _, e, slot in state.live():
+        sec, b = e.section, sections_at + slot * section_size
+        pool = None
+        if sec.kind == US.FUTURES:
+            if futures >= future_slots:
+                raise ValueError('more futures sections than futures slots')
+            pool, futures = positions_at + futures * position_size, futures + 1
+            struct.pack_into('<I', region, b + F['s_future'], futures - 1)
+        struct.pack_into('<IIQIIQ', region, b, sec.market, sec.kind, sec.executed, sec.live, sec.product, sec.expiry)
+        struct.pack_into('<3Q', region, b + F['s_words'], *sec.words)
+        struct.pack_into('<2Q2QQ', region, b + F['s_roll_lots'], sec.roll_lots & MASK, sec.roll_lots >> 64,
+                         sec.roll_ticks & MASK, sec.roll_ticks >> 64, sec.rolls)
+        struct.pack_into('<4QBB', region, b + F['s_n'], sec.n, sec.value, sec.k, sec.s, sec.phase, sec.source)
+        struct.pack_into('<I7QII', region, b + F['s_credit_owner'], sec.credit_owner, sec.credit_limit, sec.short_d,
+                         sec.short_r, sec.oracle_in, sec.oracle_out, sec.ed, sec.eu, sec.sigma, sec.spread_bps)
+        if house:
+            struct.pack_into('<4QI', region, b + F['s_house_target'], *US.house_of(sec))
+        for i in range(2 * ticks):
+            struct.pack_into('<II', region, b + levels + 8 * i, nil, nil)
+        for i, (side, tick, position, account, remaining) in enumerate(US.book_order(sec)):
+            level = b + levels + 8 * (side * ticks + tick)
+            head, tail = struct.unpack_from('<II', region, level)
+            struct.pack_into('<QIII', region, b + order_at + 24 * i, position, account, remaining, nil)
+            if head == nil:
+                head = i
+            else:
+                struct.pack_into('<I', region, b + order_at + 24 * tail + 16, i)
+            struct.pack_into('<II', region, level, head, i)
+        for a, (n, rng) in sec.positions.items():
+            struct.pack_into('<q', region, pool + net_at + 8 * a, n)
+            struct.pack_into('<I', region, pool + range_at + 4 * a, rng)
+    block = dict(unified_layout=US.CHECKPOINT_MARK, u_executed=base, u_total_usdc=base + 8, u_total_amba=base + 16,
+                 u_test_faucet=base + 24, u_directory_count=base + 28, u_directory=base + dir_at, u_dir_size=48,
+                 u_directory_cap=directory, u_rows=base + rows_at, u_row_size=48, u_accounts=accounts,
+                 u_sections=base + sections_at, u_section_size=section_size, u_sections_cap=sections, u_ticks=ticks,
+                 u_orders_cap=orders, u_nil=nil, **F, s_levels=levels, s_level_size=8, s_orders=order_at,
+                 s_order_size=24, s_net_lots=net_at, s_range=range_at, o_position=0, o_account=8, o_remaining=12,
+                 o_next=16, l_head=0, d_market=0, d_kind=4, d_state=8, d_slot=12, d_root=16,
+                 u_positions=base + positions_at if future_slots else 0, u_position_size=position_size,
+                 u_future_slots=future_slots)
+    return bytes(region), block
+
+
+def layout_words(L):
+    """TEST: the layout kernel's 160 words of a layout dict (168 with a spot house's offsets: the inverse of layout_of:
+    each block at its words; words a block does not name zero)."""
+    import unified_state as US
+    words = [0] * (UNIFIED_HOUSE_LAYOUT_WORDS if 's_house_target' in L else UNIFIED_LAYOUT_WORDS)
+    names = LAYOUT_CREDIT if L.get('version') == CREDIT_LAYOUT_VERSION else LAYOUT
+    for i, name in enumerate(names):
+        words[i] = L[name]
+    for at, block in ((FALCON_LAYOUT_AT, FALCON_LAYOUT), (ROOT_PAIR_LAYOUT_AT, ROOT_PAIR_LAYOUT),
+                      (ORACLE_LAYOUT_AT, ORACLE_LAYOUT), (POOL_LAYOUT_AT, POOL_LAYOUT),
+                      (TRANSFER_LAYOUT_AT, TRANSFER_LAYOUT), (SPOT_LAYOUT_AT, SPOT_LAYOUT),
+                      (UNIFIED_LAYOUT_AT, US.CHECKPOINT_LAYOUT), (US.HOUSE_LAYOUT_AT, US.HOUSE_LAYOUT)):
+        if block[0] in L:
+            words[at:at + len(block)] = [L[name] for name in block]
+    return words
+
+
 def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_cap=4096, worm_digest=None,
                        node=None, history=64, opened_in=None, with_falcon=False, authority_history=None,
-                       worm_vm=None):
+                       worm_vm=None, unified_sizes=None, worm_staged=()):
     """TEST (the stand-in chain, service/fake_chain.py, and checkpoint_host_check.py): a raw snapshot, its opened-keys
     table and a version 2 layout of its own, compact (not the card's offsets), whose export_words are exactly the export
     `raw` (asserted), with the worm table last when `worm_digest` is given and, for a Closed or Final market, `node`:
@@ -1426,7 +1823,12 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     An export with a v2 section (a TC_WORM_VM market's) gets a v2 bank after the worm table (_vm_region) and the VM
     layout; `worm_vm` (a dict, required then) receives the blob records under 'records' (export_words' `worm_vm`).
     A spot market's export (spot_state.words) gets its 48-byte rows, both totals, the grid and the roll input in the
-    market's place and the spot layout (SPOT_LAYOUT); the authority after them as a futures export's."""
+    market's place and the spot layout (SPOT_LAYOUT); the authority after them as a futures export's.
+    A unified chain's export (contract 14.3) gets the engine region (unified_region) before the authority and a 14.6
+    layout: words 2-17 and 40-45 all ones, the UNIFCKP1 block. `unified_sizes`: (SECTIONS, DIRECTORY), the contract's
+    defaults (8, 256) when None. With the engine's worm (its export ends with the bank's v2 section) the bank lies after
+    the engine region, inside the state before the authority as the engine's last member does, in a version-3 VM layout
+    (no oracle words; a staging table holding `worm_staged`, the staged parts' ids: what the live head binds)."""
     import worm_vm_section as WV
     raw, vm = WV.split(bytes(raw))
     if vm and worm_vm is None:
@@ -1436,6 +1838,11 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
         if vm:
             raise ValueError('a spot export carries no v2 bank')
         raw, spot = _spot_shaped(raw, accounts)
+    unified = None
+    if is_unified_export(raw):
+        if worm_digest is not None or node is not None:
+            raise ValueError('a unified export carries no worm table or single market\'s node')
+        raw, unified = _unified_shaped(raw, accounts)
     live = struct.unpack_from('<Q', raw, 16)[0]
     o = dict(executed=32, live=48, levels=64)
     at = 64 + 2 * ticks * 8
@@ -1475,10 +1882,22 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     if after_root >= 16 and struct.unpack_from('<Q', raw, slots_at + opened_bytes + 32)[0] == DEPRECATED_MARK:
         deprecated = struct.unpack_from('<Q', raw, slots_at + opened_bytes + 40)[0]
         after_root -= 16
-    from service_state import transfer_suffix, transfer_hash, parse
+    from service_state import transfer_suffix, transfer_hash, parse, relist_at
+    contract_at = len(raw) - after_root
+    contract, record_at = relist_at(raw, contract_at)
+    from service_state import split_ranges, NO_RANGE_POOL
+    original = raw
+    base_raw, capped = split_ranges(raw, record_at, roots)
+    capped_section = raw[len(base_raw):]
+    raw = base_raw
+    after_root -= len(capped_section)
+    contract_bytes = raw[contract_at:record_at]
+    if contract:
+        raw = raw[:contract_at] + raw[record_at:]
+        after_root -= len(contract_bytes)
     section = transfer_suffix(raw, len(raw)-after_root)
     if section:
-        parse(raw, accounts, roots, market=market)
+        parse(original, accounts, roots, market=market)
         raw = raw[:-len(section)]
         after_root -= len(section)
         at += 32
@@ -1494,6 +1913,26 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     if oracle is not None:
         o.update(oracle_in=at, oracle_out=at + 8)
         at += 16
+    if unified:                # the engine region (contract 14.6), before the authority as the card's State holds it
+        import unified_state as US
+        sections, directory, *future = unified_sizes or (US.SECTIONS_DEFAULT, US.DIRECTORY_DEFAULT)
+        unified['region'], unified['block'] = unified_region(unified['state'], accounts, ticks, orders, sections,
+                                                             directory, at, future[0] if future else None)
+        unified['at'] = at
+        at += len(unified['region'])
+        if vm:                 # the engine's worm bank (stage 3): the engine's last member, before the authority
+            at += -at % 16
+            unified['vm_region'], unified['vm_fields'], unified['vm_records'] = _vm_bank(vm, at, MASK, True,
+                                                                                          worm_staged)
+            unified['vm_at'] = at
+            at += len(unified['vm_region'])
+    if contract:
+        o.update(relist_week=at, relist_terms=at + 16)
+        at += 40
+    if capped is not None:
+        o.update(range_claim_format=(1 << 64) - 1, range_terms=at, range_base=at + 16, range_slope=at + 24, range_claims=at + 24 + ticks * 8,
+                 order_ranges=at + 24 + ticks * 8 + accounts * 64)
+        at += 24 + ticks * 8 + accounts * 64 + orders * 4
     o['roots'] = at; at += roots * 32
     o['sessions'] = at; at += sessions_cap * 80
     receipts = at; at += history * receipt_bytes
@@ -1517,6 +1956,19 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     if count > sessions_cap or live > orders:
         raise ValueError('the export holds more sessions or orders than the snapshot')
     st = bytearray(at)
+    if capped is not None:
+        struct.pack_into('<3I', st, o['range_terms'], capped['sigma'], capped['spread_bps'],
+                         NO_RANGE_POOL if capped['pool'] is None else capped['pool'])
+        struct.pack_into('<q', st, o['range_base'], capped['pool_pay_at_0'])
+        wg_net = sum(struct.unpack_from('<q', raw, 32 + 32 * a)[0] for a in range(accounts))
+        from service_state import range_curve
+        slopes = range_curve(capped, wg_net, ticks)
+        for a, slots in capped['claims'].items():
+            for slot, pad, lots in slots:
+                struct.pack_into('<Ii', st, o['range_claims'] + 64 * int(a) + slot * 8, pad, lots)
+        struct.pack_into(f'<{ticks}q', st, o['range_slope'], *slopes)
+    if contract:
+        st[o['relist_week']:o['relist_week'] + 40] = contract_bytes[8:]
     keys = bytearray(accounts * entry_size)
     executed, total = struct.unpack_from('<2Q', raw)
     struct.pack_into('<QI', st, 32, executed, market)
@@ -1533,6 +1985,8 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     w = 32 + 32 * accounts
     for i in range(live):
         key, position, account, remaining = struct.unpack_from('<4Q', raw, w + 32 * i)
+        if capped is not None:
+            struct.pack_into('<I', st, o['order_ranges'] + i * 4, capped['order_ranges'].get(str(position), 0))
         level = 64 + 8 * ((key // 1024) * ticks + key % 1024)
         head, tail = struct.unpack_from('<II', st, level)
         struct.pack_into('<QIIII', st, o['orders'] + 24 * i, position, account, remaining, 0xffffffff, tail)
@@ -1620,15 +2074,28 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
     if oracle is not None:
         struct.pack_into('<QQ', st, o['oracle_in'], *oracle)
     vm_fields, vm_records = {}, b''
-    if vm:
+    if vm and unified:
+        st[unified['vm_at']:unified['vm_at'] + len(unified['vm_region'])] = unified['vm_region']
+        vm_fields, vm_records = dict(unified['vm_fields'], vm_state_bytes=len(st)), unified['vm_records']
+        worm_vm['records'] = vm_records
+    elif vm:
         vm_fields, vm_records = _vm_region(st, vm, worm_digest is not None)
         layout['state_bytes'] = len(st)
         worm_vm['records'] = vm_records
     layout = layout_of([layout[name] for name in (LAYOUT_CREDIT if credit is not None else LAYOUT)])
+    if contract:
+        layout.update(relist_week=o['relist_week'], relist_terms=o['relist_terms'])
+        raw = raw[:contract_at] + contract_bytes + raw[contract_at:]
+    if capped is not None:
+        layout.update(ranges_layout=RANGES_LAYOUT_MARK, **{k: o[k] for k in RANGES_LAYOUT[1:]})
     layout.update(vm_fields)
     if spot:
         layout.update(spot_layout=SPOT_LAYOUT_MARK, **{name: o[name] for name in SPOT_LAYOUT[1:]})
         validate_spot_layout(layout)
+    if unified:                # 14.6: no single market and no state-level record (all ones), then the engine's block
+        st[unified['at']:unified['at'] + len(unified['region'])] = unified['region']
+        layout.update({name: MASK for name in LAYOUT[2:18] + SETTLE})
+        layout.update(unified['block'])
     if oracle is not None:
         layout.update(oracle_layout=ORACLE_LAYOUT_MARK, oracle_in=o['oracle_in'], oracle_out=o['oracle_out'])
     if pair_layout:
@@ -1645,9 +2112,11 @@ def snapshot_of_export(raw, accounts, market, ticks=1024, orders=4096, sessions_
                       transfer_base=base, transfer_markets=n, state_bytes=len(st)+len(section))
         st.extend(section)
         raw += section
-    raw += vm
+    raw += capped_section + vm
     if spot:
         raw = spot['original']
+    if unified:
+        raw = unified['original'] + vm
     state, keys = bytes(st), bytes(keys)
     if not with_falcon and authority_history is None:
         assert export_words(state, keys, layout, worm_vm=vm_records) == bytes(raw), 'the snapshot lays out as the export'

@@ -127,11 +127,14 @@ using Balance = SpotBalance;
 constexpr uint8_t ASSET_QUOTE = 0, ASSET_BASE = 1;
 #else
 // The committed account row (spec section 2): collateral replaces cash_ticks.
+#if !TC_UNIFIED
+// (TC_UNIFIED: the row is tc/unified.cuh's uni::Row, and no Balance exists, so every path not yet ported refuses.)
 struct Balance {
   int64_t net_lots, collateral;
   uint64_t sent, received;
 };
 static_assert(sizeof(Balance) == 32, "the collateral row is 32 bytes");
+#endif
 #endif
 // Per account, NOT committed: the sums of its resting orders (bid lots, sum of
 // price times lots over bids, the same over asks). A function of the book:
@@ -152,6 +155,8 @@ struct Balance {
 // GPU scratch, not economic state. First-touch copies make preflight O(fills),
 // without clearing every account for every event. Markers are cleared on both
 // success and rejection; they do not depend on a wrapping generation counter.
+#if !TC_UNIFIED
+// (TC_UNIFIED: the market is a section of tc/unified.cuh's uni::Engine; no MarketState exists.)
 struct BalancePreflight {
   Balance projected[ACCOUNTS];
   uint32_t touched[ACCOUNTS], marked[ACCOUNTS];
@@ -183,6 +188,7 @@ struct MarketState {
   uint32_t co_pad;
 #endif
 };
+#endif
 
 // Which balances and which price levels an event wrote, for whoever keeps a
 // commitment tree over the state (commitment/market.cuh). Bookkeeping only: no

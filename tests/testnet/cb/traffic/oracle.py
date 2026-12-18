@@ -31,6 +31,13 @@ in a traffic corpus is admitted (auth APPLIED); the market decides the rest.
 The AMBA/USDC spot market (a TC_SPOT build, docs/markets.md) is `SpotBook`: two assets a
 row, the grid's cost a lot, both frees; its hand-computed cases are check_spot (`check` runs them), and
 traffic/spot_fuzz.py replays random streams through it and the kernel's scalar path (host build) side by side.
+
+The unified engine (TC_UNIFIED, the unified contract) is `UnifiedBook`: one row an account
+(USDC, AMBA, the bridge's counters) and every market a section (futures with its own k, terms, record, credit line and
+oracle cash; spot with its grid and roll), margin summed across sections, LIST/RETIRE/ROLL, the harness's PLACE. Its
+hand vectors are tensor/model/vectors/unified-u1.txt (check_unified; tensor/model/tests/unified.rs reads the same
+file), check_unified_equivalence replays Book's and SpotBook's checks through it with one section, and
+traffic/unified_fuzz.py drives random streams through it and the engine's host build.
 """
 from bisect import bisect_left, insort
 import struct
@@ -41,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pinned/bundle/driv
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'driver'))   # a kit (score.py plan) keeps the bundle's models in driver/
 from commitment_v2_model import ACCOUNTS, ORDERS, TICKS, domain, market_accounts, market_orders, sha, tree_hash  # noqa: E402
 from format_b_model import control_leaf, event_leaf, fill_bytes, outcome_head, receipt_leaf  # noqa: E402
+import unified_commitment_model as UC  # noqa: E402
 
 T = 1023
 COLLATERAL_SHORT, MARKET_CLOSED, CAPACITY, NOT_FOUND, NOT_OWNER = 15, 14, 11, 9, 10
@@ -775,6 +783,901 @@ class SpotBook:
                    tree_hash(accounts) + tree_hash(sides[0]) + tree_hash(sides[1]))
 
 
+# ---- The unified engine (TC_UNIFIED; the unified contract) --------------------------------
+U64_MAX = (1 << 64) - 1
+I64_MIN, I64_MAX = -(1 << 63), (1 << 63) - 1
+OP_ORACLE_IN, OP_MOVE = 11, 14
+REQUEST_OPS = (OP_LIMIT, OP_CANCEL, OP_DEPOSIT, OP_WITHDRAW, OP_BRIDGE_IN, OP_ORACLE_IN, OP_MOVE)
+CASH_OPS = (OP_DEPOSIT, OP_WITHDRAW, OP_BRIDGE_IN, OP_ORACLE_IN, OP_MOVE)
+IMP_CLOSE, IMP_SETTLE, IMP_ORACLE_PRICE, IMP_CREDIT, IMP_ORACLE_OUT, IMP_HOUSE_REVENUE = 3, 4, 5, 7, 8, 9
+IMP_LIST, IMP_RETIRE, IMP_ROLL = 20, 21, 22
+# Contract section 4's "Fields used" column: an import's field outside its op's set is BAD_FORMAT (flags, qty and pad
+# always are; the market is every op's). `side` is in the set where the op's rules name it (BAD_SIDE there). An op
+# outside this table uses no field (my reading: the contract names no fields for it).
+IMPORT_FIELDS = {
+    IMP_CLOSE: ('target',),
+    IMP_SETTLE: ('target', 'r0', 'side'),
+    IMP_ORACLE_PRICE: ('target', 'r0', 'side'),
+    IMP_CREDIT: ('target', 'r0', 'side'),
+    IMP_ORACLE_OUT: ('account', 'target', 'r0', 'side'),
+    IMP_HOUSE_REVENUE: ('account', 'target', 'r0', 'price', 'side'),
+    IMP_LIST: ('side', 'account', 'price', 'nonce', 'r0', 'r1', 'r2'),
+    IMP_RETIRE: (),
+    IMP_ROLL: ('target',),          # the coordinator's ruling of 10 December: the import carries no grid
+}
+ENTRY_REQUEST, ENTRY_IMPORT, ENTRY_PLACE = 0, 1, 2
+FUTURES, SPOT = 0, 1
+PHASE_OPEN, PHASE_CLOSED, PHASE_FINAL = 0, 1, 2
+DIR_LIVE, DIR_RETIRED = 1, 2
+ASSET_USDC, ASSET_AMBA = 0, 1               # a cash op's side; also the row's index of that asset
+SECTION_FULL, SECTION_BUSY, ROLL_MISMATCH = 24, 25, 26
+NOT_FOUND_, NOT_OWNER_ = 9, 10
+OPEN_TRANSFER_MIN = 1_000_000
+CREDIT_NONE = 0xFFFFFFFF
+UNIFIED_SECTIONS, UNIFIED_DIRECTORY = 8, 256  # TC_UNIFIED_SECTIONS, TC_UNIFIED_DIRECTORY defaults
+# Contract 21 (TC_UNIFIED_SPOT_HOUSE, `UnifiedBook(spot_house=True)`): the house's line and target on a spot section.
+IMP_HOUSE_LINE, IMP_HOUSE_TARGET = 40, 41
+HOUSE_IMPORT_FIELDS = {
+    IMP_HOUSE_LINE: ('account', 'target', 'r0'),                          # owner, the pool's line n, L*
+    IMP_HOUSE_TARGET: ('account', 'price', 'nonce', 'target', 'r0', 'r1'),  # step_bps, band_bps, t, n, price, window_s
+}
+HOUSE_BPS = 10_000
+METEORA_DIV = 10 ** 15                      # PRICE_SCALE (10^6) x AMBA atoms a whole AMBA (10^9)
+SPOT_CENTRE = 512                           # the grid's centre tick: a first target starts there
+
+
+def house_ref_cost(price, lot):
+    """Contract 21.3: a Meteora sample (USDC atoms a whole AMBA x 10^6, the credit pool's price) as USDC atoms a lot of
+    `lot` AMBA atoms, rounded down."""
+    return price * lot // METEORA_DIV
+
+
+def house_follow(base, last_t, ref, t, step_bps, window_s, band_bps):
+    """Contract 21.3, the target rule (a pure function every validator computes from committed state and the import):
+    the target moves from `base` toward `ref` by at most `step_bps` of `base` for each `window_s` seconds since the last
+    sample (pro rata, at most one window's worth: quiet time is never banked), rounded down; frozen when `ref` is more
+    than `band_bps` of the new target away from it. Returns (target', frozen')."""
+    dt = min(t - last_t, window_s)
+    allow = base * step_bps * dt // (HOUSE_BPS * window_s)
+    new = base + max(-allow, min(allow, ref - base))
+    return new, abs(ref - new) * HOUSE_BPS > band_bps * new
+
+
+def house_inside(sec, side, cost):
+    """Contract 21.4: a house bid costs at most min(target, ref), an ask at least max(target, ref): the lagging target
+    bounds the side that would chase a move, the last sample the side that would trade against it, so a Meteora that
+    moves (or is moved) only widens the house's quotes."""
+    return cost <= min(sec.target, sec.ref) if side == 0 else cost >= max(sec.target, sec.ref)
+
+
+class UnifiedSection:
+    """One market of the unified engine (contract section 1.3): a futures or a spot section's book, positions, terms or
+    grid, phase and record, credit line and oracle counters. Each account's resting orders are kept (`mine`) and every
+    sum is recounted from them; nothing is kept incrementally."""
+
+    def __init__(self, market, kind, product, expiry, words, owner):
+        self.market, self.kind, self.product, self.expiry = market, kind, product, expiry
+        self.words = tuple(words)               # futures (lo_value, value_per_tick, k); spot (lo, step, lot)
+        self.executed = 1                       # the LIST that made it
+        self.levels, self.prices = {}, ([], [])  # (side, price) -> FIFO of [position, account, remaining]
+        self.mine = {}                          # account -> {position: (side, price, order)}
+        self.count = 0                          # resting orders (checked against a recount)
+        self.net = {}                           # account -> lots (futures)
+        self.roll, self.rolls = [0, 0], 0       # spot: lots, lots x tick of fills between two accounts; ROLLs admitted
+        self.phase = PHASE_OPEN
+        self.record = [0, 0, 0, 0, 0]           # n, value, k, s, source
+        self.owner = owner
+        self.credit_limit = self.short_d = self.short_r = 0
+        self.oracle_in = self.oracle_out = 0
+        # Contract 21: the house's quoting target and the last Meteora sample (USDC atoms a lot), its number and time,
+        # and the circuit breaker. Spot only; zero until the first HOUSE_TARGET.
+        self.target = self.ref = self.ref_n = self.ref_t = self.frozen = 0
+
+    @property
+    def k(self):
+        return self.words[2]
+
+    def cost(self, price):
+        """Spot: USDC a lot at tick `price`."""
+        return self.words[0] + price * self.words[1]
+
+    def sums(self, acct):
+        """CoAgg's four sums recounted from the account's orders: bid lots, bid lots x tick, ask lots, ask lots x tick."""
+        out = [0, 0, 0, 0]
+        for side, price, order in self.mine.get(acct, {}).values():
+            out[2 * side] += order[2]
+            out[2 * side + 1] += order[2] * price
+        return out
+
+    def futures_req(self, n, sums):
+        """k (T max(0, -n) + reserve), reserve = max(0, -bid_gain, -ask_gain) (contract section 1.4)."""
+        b, sb, a, sa = sums
+        bid_gain = T * min(b, max(0, -n)) - sb
+        ask_gain = sa - T * max(0, a - max(0, n))
+        return self.k * (T * max(0, -n) + max(0, -bid_gain, -ask_gain))
+
+    def req(self, acct):
+        """(USDC, AMBA) the account holds back here."""
+        if self.kind == FUTURES:
+            return self.futures_req(self.net.get(acct, 0), self.sums(acct)), 0
+        b, sb, a, _ = self.sums(acct)
+        lo, step, lot = self.words
+        return b * lo + sb * step, a * lot
+
+    def best(self, side):
+        p = self.prices[side]
+        return (p[-1] if side == 0 else p[0]) if p else None
+
+    def book(self):
+        """[(side, price, position, account, remaining)] in book order: bids then asks, price ascending, FIFO."""
+        return [(side, price, *o) for side in (0, 1) for price in self.prices[side] for o in self.levels[(side, price)]]
+
+    def rest(self, acct, side, price, qty):
+        order = [self.executed, acct, qty]
+        level = self.levels.get((side, price))
+        if level is None:
+            level = self.levels[(side, price)] = []
+            insort(self.prices[side], price)
+        level.append(order)
+        self.mine.setdefault(acct, {})[order[0]] = (side, price, order)
+        self.count += 1
+
+    def remove(self, side, price, at):
+        level = self.levels[(side, price)]
+        order = level.pop(at)
+        mine = self.mine[order[1]]
+        del mine[order[0]]
+        if not mine:
+            del self.mine[order[1]]
+        self.count -= 1
+        if not level:
+            del self.levels[(side, price)]
+            del self.prices[side][bisect_left(self.prices[side], price)]
+        return order
+
+    def empty(self):
+        """Empty the book: (orders, lots) it held."""
+        orders, lots = self.count, sum(o[2] for q in self.levels.values() for o in q)
+        self.levels, self.prices, self.mine, self.count = {}, ([], []), {}, 0
+        return orders, lots
+
+    def plan(self, side, price, qty):
+        """The fills a limit would make, nothing changed: [(order, price, take)], remainder."""
+        opp, rem, plan = side ^ 1, qty, []
+        for p in (self.prices[opp] if opp == 1 else reversed(self.prices[opp])):
+            if (side == 0 and p > price) or (side == 1 and p < price):
+                break
+            for order in self.levels[(opp, p)]:
+                take = min(rem, order[2])
+                plan.append((order, p, take))
+                rem -= take
+                if not rem:
+                    return plan, 0
+        return plan, rem
+
+
+class UnifiedBook:
+    """The unified engine (TC_UNIFIED): one row an account (usdc, amba and the bridge's four counters) and every market a
+    section, written from the unified contract (the contract) and sharing no code with the
+    CUDA sources or with Book's code paths: each account's resting orders are kept per section and every requirement is
+    recounted from them (the engine's incremental req cache is checked against this honest recount).
+    - what a section holds back (contract 1.4): futures k_s (T max(0, -n) + reserve) in USDC, spot B lo + SB step in USDC
+      and A lot in AMBA; req_usdc and req_amba are their sums over the live sections, summed, never netted; free_usdc =
+      usdc - req_usdc, free_amba = amba - req_amba;
+    - two entry points (apply's `entry`): requests (LIMIT, CANCEL, DEPOSIT, WITHDRAW, BRIDGE_IN, ORACLE_IN, MOVE; form in
+      section 3.1's order) and imports (CLOSE, SETTLE, ORACLE_PRICE, CREDIT, ORACLE_OUT, HOUSE_REVENUE, LIST, RETIRE,
+      ROLL; section 4), plus the harness's PLACE (section 5: a rest with no check);
+    - positions (section 2): an event naming a live section takes its next position (its outcome's), whatever its
+      reason; one naming no live section takes 0; a LIST takes 1 of its new section when admitted, else 0. Every event
+      counts in the engine's `executed`;
+    - outcomes [position, status, reason, fills, filled, rested, notional]; a refusal changes nothing but the counts.
+      `fills` after an event: [(maker position, maker account, price, lots)] as they happened.
+    Readings where the contract is silent are marked "reading:" below; traffic/unified_fuzz.py lists them all."""
+
+    def __init__(self, accounts=ACCOUNTS, orders=ORDERS, sections=UNIFIED_SECTIONS, directory=UNIFIED_DIRECTORY,
+                 faucet=False, future_slots=None, spot_house=False):
+        self.accounts, self.capacity, self.faucet = accounts, orders, faucet
+        # Contract 21: a spot section may have a house (its credit owner, bound by HOUSE_LINE) with a line and a
+        # target (HOUSE_TARGET). Off: ops 40 and 41 are unknown and every rule is sections 1-20's.
+        self.spot_house = spot_house
+        # Contract 18: at most `future_slots` live futures sections (TC_UNIFIED_FUTURE_SLOTS, default one a slot).
+        self.future_slots = sections if future_slots is None else future_slots
+        self.rows = [[0] * 6 for _ in range(accounts)]  # usdc, amba, usdc_received, usdc_sent, amba_received, amba_sent
+        self.total = [0, 0]                            # total_usdc, total_amba
+        self.executed = 0
+        self.directory = []                            # [market, kind, state, slot] in listing order
+        self.directory_max = directory
+        self.slots = [None] * sections                 # the live sections by slot
+        self.final = {}                                # retired market -> {form: its final root} (contract 13)
+        self.fills, self.amount = [], 0
+
+    # ---- reads --------------------------------------------------------------------------------------------------
+    def genesis(self, acct, usdc, amba=0):
+        self.rows[acct][0] += usdc
+        self.rows[acct][1] += amba
+        self.total[0] += usdc
+        self.total[1] += amba
+
+    def section(self, market):
+        """The live section with this market id, or None."""
+        for sec in self.slots:
+            if sec is not None and sec.market == market:
+                return sec
+        return None
+
+    def live_sections(self):
+        """The live sections in directory order."""
+        return [self.slots[slot] for _, _, state, slot in self.directory if state == DIR_LIVE]
+
+    def req_usdc(self, acct):
+        return sum(sec.req(acct)[0] for sec in self.slots if sec is not None)
+
+    def req_amba(self, acct):
+        return sum(sec.req(acct)[1] for sec in self.slots if sec is not None)
+
+    def free_usdc(self, acct):
+        return self.rows[acct][0] - self.req_usdc(acct)
+
+    def free_amba(self, acct):
+        return self.rows[acct][1] - self.req_amba(acct)
+
+    def free(self, acct, asset):
+        return self.free_usdc(acct) if asset == ASSET_USDC else self.free_amba(acct)
+
+    def owner_of(self, acct):
+        """The live section whose credit owner the account is, or None (LIST keeps it to one)."""
+        for sec in self.slots:
+            if sec is not None and sec.owner == acct:
+                return sec
+        return None
+
+    def footprint(self, acct):
+        """Whether the account holds a position or a resting order in any live section."""
+        return any(sec.net.get(acct, 0) or acct in sec.mine for sec in self.slots if sec is not None)
+
+    def house_revenue(self, sec):
+        """Contract section 4: max(0, usdc - credit_limit - max(0, usdc_received - usdc_sent)) of the owner's row; 0 with
+        no owner or after a short settlement."""
+        if sec.owner == CREDIT_NONE or sec.short_d:
+            return 0
+        usdc, _, received, sent = self.rows[sec.owner][:4]
+        return max(0, usdc - sec.credit_limit - max(0, received - sent))
+
+    # ---- events -------------------------------------------------------------------------------------------------
+    def apply(self, entry, tx):
+        """One event: `entry` 0 request, 1 import, 2 PLACE; `tx` a TxVector (version, op, side, flags, market, account,
+        price, qty, pad, nonce, target, r0, r1, r2). Returns [position, status, reason, fills, filled, rested,
+        notional]; self.fills holds its fill records."""
+        self.executed += 1
+        self.fills, self.amount = [], 0
+        out = [0, 0, 0, 0, 0, 0]                       # status reason fills filled rested notional
+        market, op = tx[4], tx[1]
+        if entry == ENTRY_IMPORT and op == IMP_LIST:
+            reason = self.list_(tx, out)
+            position = 1 if not reason else 0
+        else:
+            sec = self.section(market)
+            position = 0
+            if sec is not None:
+                sec.executed += 1
+                position = sec.executed
+            if entry == ENTRY_REQUEST:
+                reason = self.request(sec, tx, out)
+            elif entry == ENTRY_IMPORT:
+                reason = self.import_(sec, tx, out)
+            elif entry == ENTRY_PLACE:
+                reason = self.place(sec, tx, out)
+            else:
+                raise ValueError(f'entry {entry}')
+        if reason:
+            self.fills = []
+            return [position, 1, reason, 0, 0, 0, 0]
+        return [position] + out
+
+    def request(self, sec, tx, out):
+        version, op, side, flags, _, acct, price, qty, pad, _, target, r0, r1, r2 = tx
+        cash = op in CASH_OPS
+        if version:
+            return BAD_VERSION
+        if (flags or pad or (not cash and r0) or (op not in (OP_WITHDRAW, OP_MOVE) and r1) or
+                (op != OP_WITHDRAW and r2) or (cash and (price or qty)) or (cash and op != OP_MOVE and target) or
+                (op == OP_ORACLE_IN and side) or (op == OP_MOVE and target >= 1 << 32) or
+                (op == OP_MOVE and r1 and r1 & 7 != 1)):
+            return BAD_FORMAT
+        if sec is None:
+            return BAD_MARKET
+        if op not in REQUEST_OPS or (op == OP_ORACLE_IN and sec.kind == SPOT):
+            return UNKNOWN_OP
+        if acct >= self.accounts:
+            return BAD_ACCOUNT
+        if side > 1:
+            return BAD_SIDE
+        if price >= TICKS:
+            return BAD_PRICE
+        if op == OP_LIMIT and qty == 0:
+            return BAD_QTY
+        if op in (OP_LIMIT, OP_CANCEL):
+            if sec.kind == FUTURES and sec.phase != PHASE_OPEN:
+                return MARKET_CLOSED
+            if op == OP_CANCEL:
+                return self.cancel(sec, acct, side, price, target, out)
+            house = self.owner_of(acct)
+            if self.spot_house and house is sec and sec.kind == SPOT:
+                return self.house_limit(sec, acct, side, price, qty, out)
+            if house is not None and (house is not sec or sec.credit_limit > 0):
+                return CREDIT_OWNER          # a house row trades only in its own section, and there not while it borrows
+            if sec.kind == FUTURES:
+                return self.futures_limit(sec, acct, side, price, qty, out)
+            return self.spot_limit(sec, acct, side, price, qty, out)
+        if op == OP_DEPOSIT:
+            if not self.faucet:
+                return UNKNOWN_OP
+            return self.bridge_in(acct, side, r0, out)
+        if op == OP_BRIDGE_IN:
+            return self.bridge_in(acct, side, r0, out)
+        if op == OP_WITHDRAW:
+            return self.withdraw(acct, side, r0, out)
+        if op == OP_MOVE:
+            return self.move(acct, side, r0, target, r1, out)
+        return self.oracle_in(sec, acct, r0, out)
+
+    def cancel(self, sec, acct, side, price, position, out):
+        level = sec.levels.get((side, price), [])
+        at = next((i for i, o in enumerate(level) if o[0] == position), None)
+        if at is None:
+            return NOT_FOUND_
+        if level[at][1] != acct:
+            return NOT_OWNER_
+        out[4] = sec.remove(side, price, at)[2]
+        return 0
+
+    def futures_after(self, sec, acct, side, price, qty):
+        """The taker's after-state of a futures limit (contract 3.2 item 4), nothing changed: (plan, remainder, rests,
+        n', usdc', req_s')."""
+        plan, rem = sec.plan(side, price, qty)
+        freed = sum(1 for order, _, take in plan if take == order[2])
+        rests = rem > 0 and sec.count - freed < self.capacity
+        n, usdc = sec.net.get(acct, 0), self.rows[acct][0]
+        took = {}
+        for order, p, take in plan:
+            if order[1] == acct:
+                took[order[0]] = take                  # a self fill: its own order shrinks, nothing moves
+            else:
+                lots = take if side == 0 else -take
+                n += lots
+                usdc -= sec.k * lots * p
+        sums = [0, 0, 0, 0]
+        for position, (s, p, order) in sec.mine.get(acct, {}).items():
+            left = order[2] - took.get(position, 0)
+            sums[2 * s] += left
+            sums[2 * s + 1] += left * p
+        if rests:
+            sums[2 * side] += rem
+            sums[2 * side + 1] += rem * price
+        return plan, rem, rests, n, usdc, sec.futures_req(n, sums)
+
+    def futures_free_after(self, sec, acct, side, price, qty):
+        """The taker's engine-wide free after the limit, or None when n' or usdc' leaves i64 (for the fuzz's edges)."""
+        _, _, _, n, usdc, req = self.futures_after(sec, acct, side, price, qty)
+        if not (I64_MIN <= n <= I64_MAX and I64_MIN <= usdc <= I64_MAX):
+            return None
+        return usdc - (self.req_usdc(acct) - sec.req(acct)[0] + req)
+
+    def futures_limit(self, sec, acct, side, price, qty, out):
+        plan, rem, rests, n, usdc, req = self.futures_after(sec, acct, side, price, qty)
+        if not (I64_MIN <= n <= I64_MAX and I64_MIN <= usdc <= I64_MAX):
+            return ARITHMETIC_OVERFLOW
+        if usdc - (self.req_usdc(acct) - sec.req(acct)[0] + req) < 0:
+            return COLLATERAL_SHORT
+        k, opp = sec.k, side ^ 1
+        for order, p, take in plan:
+            maker = order[1]
+            if maker != acct:
+                lots = take if side == 0 else -take   # the taker's lots; the maker takes the other side
+                sec.net[maker] = sec.net.get(maker, 0) - lots
+                self.rows[maker][0] += k * lots * p
+            order[2] -= take
+            self.fills.append((order[0], maker, p, take))
+            out[2] += 1
+            out[3] += take
+            out[5] += take * p
+            if not order[2]:
+                sec.remove(opp, p, 0)               # fills take each level front to back
+        sec.net[acct] = n
+        self.rows[acct][0] = usdc
+        self.rest_rem(sec, acct, side, price, rem, rests, out)
+        return 0
+
+    def rest_rem(self, sec, acct, side, price, rem, rests, out):
+        if rem:
+            if rests:
+                sec.rest(acct, side, price, rem)
+                out[4] = rem
+            else:
+                out[1] = CAPACITY                   # accepted: no slot for the rest (REMAINDER_DROPPED)
+
+    def spot_limit(self, sec, acct, side, price, qty, out):
+        need = qty * sec.cost(price) if side == 0 else qty * sec.words[2]
+        if need > self.free(acct, ASSET_USDC if side == 0 else ASSET_AMBA):
+            return COLLATERAL_SHORT
+        plan, rem = sec.plan(side, price, qty)
+        lot, opp = sec.words[2], side ^ 1
+        for order, p, take in plan:
+            maker = order[1]
+            if maker != acct:
+                sec.roll[0] += take
+                sec.roll[1] += take * p
+                buyer, seller = (acct, maker) if side == 0 else (maker, acct)
+                self.rows[buyer][1] += take * lot
+                self.rows[seller][1] -= take * lot
+                self.rows[buyer][0] -= take * sec.cost(p)
+                self.rows[seller][0] += take * sec.cost(p)
+            order[2] -= take
+            self.fills.append((order[0], maker, p, take))
+            out[2] += 1
+            out[3] += take
+            out[5] += take * p
+            if not order[2]:
+                sec.remove(opp, p, 0)
+        self.rest_rem(sec, acct, side, price, rem, rem > 0 and sec.count < self.capacity, out)
+        return 0
+
+    def house_limit(self, sec, acct, side, price, qty, out):
+        """Contract 21.4: the spot house's own LIMIT, whatever its line: a maker only (a LIMIT that would cross is
+        CREDIT_OWNER), a bid costing at most min(target, ref) and an ask at least max(target, ref) (else CREDIT_OWNER),
+        funded from the frees (a bid from its own cash, free_usdc - credit_limit, while the breaker holds). It never
+        fills, so it moves nothing but the book."""
+        other = sec.best(side ^ 1)
+        if other is not None and (other <= price if side == 0 else other >= price):
+            return CREDIT_OWNER
+        cost = sec.cost(price)
+        if not house_inside(sec, side, cost):
+            return CREDIT_OWNER
+        if side == 0:
+            need, free = qty * cost, self.free_usdc(acct) - (sec.credit_limit if sec.frozen else 0)
+        else:
+            need, free = qty * sec.words[2], self.free_amba(acct)
+        if need > free:
+            return COLLATERAL_SHORT
+        self.rest_rem(sec, acct, side, price, qty, sec.count < self.capacity, out)
+        return 0
+
+    def bridge_in(self, acct, asset, total, out):
+        row = self.rows[acct]
+        received = 2 + 2 * asset
+        credit = max(0, total - row[received])
+        if self.total[asset] + credit > TOTAL_MAX:
+            return COLLATERAL_SHORT
+        row[received] = max(row[received], total)
+        row[asset] += credit
+        self.total[asset] += credit
+        out[5] = credit
+        return 0
+
+    def withdraw(self, acct, asset, amount, out):
+        row = self.rows[acct]
+        sent = 3 + 2 * asset
+        if amount == 0:
+            return BAD_QTY
+        if row[sent] + amount > U64_MAX:
+            return ARITHMETIC_OVERFLOW
+        free = self.free(acct, asset)
+        house = self.owner_of(acct)
+        if amount > free or (asset == ASSET_USDC and house is not None and house.credit_limit > 0 and
+                             amount > free - house.credit_limit):
+            return COLLATERAL_SHORT
+        if asset == ASSET_AMBA and house is not None and house.kind == SPOT and row[0] < house.credit_limit:
+            return COLLATERAL_SHORT                 # contract 21.4: no AMBA leaves the spot house while it has drawn
+        row[asset] -= amount
+        row[sent] += amount
+        self.total[asset] -= amount
+        out[5] = amount
+        return 0
+
+    def move(self, acct, asset, amount, dest, tag, out):
+        if amount == 0:
+            return BAD_QTY
+        if dest >= self.accounts or dest == acct:
+            return BAD_ACCOUNT
+        if tag:
+            if asset == ASSET_AMBA:
+                return BAD_SIDE
+            if amount < OPEN_TRANSFER_MIN:
+                return BAD_QTY
+        if self.owner_of(acct) is not None or self.owner_of(dest) is not None:
+            return CREDIT_OWNER
+        if amount > self.free(acct, asset):
+            return COLLATERAL_SHORT
+        self.rows[acct][asset] -= amount
+        self.rows[dest][asset] += amount
+        out[5] = amount
+        return 0
+
+    def oracle_in(self, sec, acct, amount, out):
+        if sec.phase != PHASE_OPEN:
+            return MARKET_CLOSED
+        if amount == 0:
+            return BAD_QTY
+        if self.owner_of(acct) is not None:
+            return CREDIT_OWNER
+        if amount > self.free_usdc(acct) or sec.oracle_in + amount > U64_MAX:
+            return COLLATERAL_SHORT
+        self.rows[acct][0] -= amount
+        self.total[0] -= amount
+        sec.oracle_in += amount
+        out[5] = amount
+        return 0
+
+    # ---- imports ------------------------------------------------------------------------------------------------
+    def import_form(self, tx):
+        version, op, side, flags, _, acct, price, qty, pad, nonce, target, r0, r1, r2 = tx
+        if version:
+            return BAD_VERSION
+        used = IMPORT_FIELDS.get(op, ()) or (HOUSE_IMPORT_FIELDS.get(op, ()) if self.spot_house else ())
+        fields = dict(side=side, account=acct, price=price, nonce=nonce, target=target, r0=r0, r1=r1, r2=r2)
+        if flags or qty or pad or any(v for name, v in fields.items() if name not in used):
+            return BAD_FORMAT
+        return 0
+
+    def import_(self, sec, tx, out):
+        _, op, side, _, _, acct, price, _, _, _, target, r0, r1, r2 = tx
+        reason = self.import_form(tx)
+        if reason:
+            return reason
+        if sec is None:
+            return BAD_MARKET
+        if self.spot_house and op in HOUSE_IMPORT_FIELDS:
+            if sec.kind != SPOT:
+                return UNKNOWN_OP                   # contract 21: the house's line and target are spot imports
+            if op == IMP_HOUSE_LINE:
+                return self.house_line(sec, acct, r0, out)
+            return self.house_target(sec, tx, out)
+        if op not in IMPORT_FIELDS or (sec.kind == SPOT) != (op == IMP_ROLL):
+            return UNKNOWN_OP                       # spot takes only ROLL; futures every import but ROLL
+        if op == IMP_ROLL:
+            return self.roll_(sec, target, out)
+        if op == IMP_RETIRE:
+            if (sec.phase != PHASE_FINAL or sec.count or sec.oracle_in != sec.oracle_out or sec.credit_limit or
+                    sec.short_d):
+                return SECTION_BUSY
+            # The final root (contract 13): the section as RETIRE leaves it, its last position taken, in each form.
+            if self.sizes().committable:
+                self.final[sec.market] = {form: UC.section_root(form, self.section_view(sec), self.sizes())
+                                          for form in UC.FORMS}
+            self.slots[self.slots.index(sec)] = None
+            for entry in self.directory:
+                if entry[0] == sec.market:
+                    entry[2] = DIR_RETIRED            # reading: the entry keeps the slot it last occupied
+            return 0
+        if op == IMP_CLOSE:
+            if sec.phase != PHASE_OPEN:
+                return MARKET_CLOSED
+            out[4], out[5] = sec.empty()
+            sec.phase, sec.record[0] = PHASE_CLOSED, target
+            return 0
+        if op == IMP_ORACLE_PRICE:
+            if side:
+                return BAD_SIDE
+            return MARKET_CLOSED if sec.phase != PHASE_OPEN else 0
+        if op == IMP_SETTLE:
+            if side > 1:
+                return BAD_SIDE
+            if sec.phase == PHASE_FINAL:
+                return MARKET_CLOSED
+            return self.settle(sec, target, r0, side, out)
+        if side:
+            return BAD_SIDE
+        if op == IMP_CREDIT:
+            if sec.phase == PHASE_FINAL:
+                return MARKET_CLOSED
+            if sec.owner == CREDIT_NONE:
+                return BAD_ACCOUNT
+            line = max(r0, sec.credit_limit - self.free_usdc(sec.owner))
+            if line > TOTAL_MAX or self.total[0] + line - sec.credit_limit > TOTAL_MAX:
+                return COLLATERAL_SHORT
+            self.rows[sec.owner][0] += line - sec.credit_limit
+            self.total[0] += line - sec.credit_limit
+            sec.credit_limit = out[5] = line
+            return 0
+        if op == IMP_ORACLE_OUT:
+            if acct >= self.accounts:
+                return BAD_ACCOUNT
+            if r0 == 0:
+                return BAD_QTY
+            if target < r0 or target - r0 != sec.oracle_out or target > sec.oracle_in:
+                return ORACLE_OUT_ORDER
+            if self.total[0] + r0 > TOTAL_MAX:
+                return COLLATERAL_SHORT
+            self.rows[acct][0] += r0
+            self.total[0] += r0
+            sec.oracle_out, out[5] = target, r0
+            return 0
+        # HOUSE_REVENUE
+        if sec.owner == CREDIT_NONE or acct != sec.owner:
+            return BAD_ACCOUNT
+        if r0 == 0:
+            return BAD_QTY
+        dest = sec if price == 0 else self.section(price)
+        if dest is None or dest.kind != FUTURES:
+            return BAD_MARKET
+        if (sec.phase != PHASE_FINAL or r0 != self.house_revenue(sec) or dest.oracle_in + r0 > U64_MAX or
+                target != dest.oracle_in + r0):
+            return ORACLE_OUT_ORDER
+        self.rows[acct][0] -= r0
+        self.total[0] -= r0
+        dest.oracle_in, out[5] = target, r0
+        return 0
+
+    def house_line(self, sec, acct, wanted, out):
+        """Contract 21.3, HOUSE_LINE: the futures CREDIT's rule on a spot section, the owner named. The first line binds
+        the owner (LIST's owner checks: not another live section's, no position or resting order in any live section).
+        L' = max(L*, L - free_usdc(owner)); while the breaker holds the line does not rise: max(min(L*, L), L - free)."""
+        if acct >= self.accounts:
+            return BAD_ACCOUNT
+        if sec.owner == CREDIT_NONE:
+            if self.owner_of(acct) is not None or self.footprint(acct):
+                return BAD_ACCOUNT
+        elif acct != sec.owner:
+            return BAD_ACCOUNT
+        free = self.free_usdc(acct)
+        line = max(min(wanted, sec.credit_limit) if sec.frozen else wanted, sec.credit_limit - free)
+        if line > TOTAL_MAX or self.total[0] + line - sec.credit_limit > TOTAL_MAX:
+            return COLLATERAL_SHORT
+        sec.owner = acct
+        self.rows[acct][0] += line - sec.credit_limit
+        self.total[0] += line - sec.credit_limit
+        sec.credit_limit = out[5] = line
+        return 0
+
+    def house_target(self, sec, tx, out):
+        """Contract 21.3, HOUSE_TARGET: a Meteora sample moves the house's target by the rule (house_follow); then the
+        house's resting orders no longer inside (house_inside: bids above min(target, ref), asks below max(target, ref))
+        are removed (their holds return), and, when the breaker trips (frozen 0 -> 1), every resting bid of the house.
+        `rested` = orders removed, `notional` = their lots."""
+        _, _, _, _, _, step_bps, band_bps, _, _, t, n, price, window_s, _ = tx
+        if n <= sec.ref_n or t < sec.ref_t:
+            return ORACLE_OUT_ORDER
+        ref = house_ref_cost(price, sec.words[2])
+        if price == 0 or not 1 <= ref <= TOTAL_MAX or not 1 <= window_s < 1 << 32:
+            return BAD_PRICE
+        base = sec.target or sec.cost(SPOT_CENTRE)
+        target, frozen = house_follow(base, sec.ref_t, ref, t, step_bps, window_s, band_bps)
+        trip = frozen and not sec.frozen
+        sec.target, sec.frozen, sec.ref, sec.ref_n, sec.ref_t = target, int(frozen), ref, n, t
+        if sec.owner != CREDIT_NONE:
+            for position, (side, price_, order) in sorted(sec.mine.get(sec.owner, {}).items()):
+                if (side == 0 and trip) or not house_inside(sec, side, sec.cost(price_)):
+                    level = sec.levels[(side, price_)]
+                    out[4] += 1
+                    out[5] += sec.remove(side, price_, level.index(order))[2]
+        return 0
+
+    def settle(self, sec, n, value, source, out):
+        lo_value, vpt, k = sec.words
+        s = 0 if value <= lo_value else min((value - lo_value) * k // vpt, T * k)
+        out[4], out[5] = sec.empty()
+        for acct, lots in sec.net.items():
+            self.rows[acct][0] += lots * s
+        sec.net = {}
+        sec.record = [n, value, k, s, source]
+        sec.phase = PHASE_FINAL
+        if sec.owner != CREDIT_NONE:
+            row, line = self.rows[sec.owner], sec.credit_limit
+            paid = row[0]
+            if paid >= line:
+                row[0] = paid - line
+                self.total[0] -= line
+            else:
+                row[0] = 0
+                self.total[0] -= paid
+                sec.short_d, sec.short_r = line - paid, self.total[0]
+                out[2], out[3] = sec.short_d & 0xFFFFFFFF, sec.short_d >> 32
+        sec.credit_limit = 0
+        return 0
+
+    def roll_(self, sec, number, out):
+        """Contract 4 (the ROLL ruling of 10 December): the import names the section's next roll number; the grid is the
+        rule's (spot_state.roll) on the section's grid and roll input as the ROLL applies."""
+        import spot_state
+        if number != sec.rolls + 1:
+            return ROLL_MISMATCH
+        new, _, _ = spot_state.roll(sec.words, sec.roll, [])
+        lo, step, lot = sec.words
+        old = sec.levels
+        sec.levels, sec.prices = {}, ([], [])
+        for (side, price), level in sorted(old.items()):
+            tick = spot_state.tick_of(new, lo + price * step)
+            if tick is None:                          # the new grid has no tick of this cost: removed, its hold returns
+                for order in level:
+                    out[4] += 1
+                    out[5] += order[2]
+                    mine = sec.mine[order[1]]
+                    del mine[order[0]]
+                    if not mine:
+                        del sec.mine[order[1]]
+                    sec.count -= 1
+                continue
+            sec.levels[(side, tick)] = level          # the same orders in the same order: positions and FIFO kept
+            insort(sec.prices[side], tick)
+            for order in level:
+                sec.mine[order[1]][order[0]] = (side, tick, order)
+        sec.words = tuple(new)
+        sec.roll, sec.rolls = [0, 0], sec.rolls + 1
+        return 0
+
+    def list_(self, tx, out):
+        _, _, kind, _, market, owner, product, _, _, expiry, _, r0, r1, r2 = tx
+        reason = self.import_form(tx)
+        if reason:
+            return reason
+        if market == 0 or any(entry[0] == market for entry in self.directory):
+            return BAD_MARKET
+        if kind > 1:
+            return BAD_SIDE
+        if None not in self.slots or len(self.directory) >= self.directory_max:
+            return SECTION_FULL
+        if kind == FUTURES and sum(1 for sec in self.slots if sec is not None and sec.kind == FUTURES) >= \
+                self.future_slots:
+            return SECTION_FULL                       # contract 18: no futures slot free
+        if kind == FUTURES and (r1 == 0 or r2 == 0 or r2 > 1 << 32):
+            return BAD_PRICE
+        if kind == SPOT and not (r1 >= 1 and 1 <= r2 <= TOTAL_MAX and r0 <= TOTAL_MAX and r1 <= (TOTAL_MAX - r0) // T):
+            return BAD_PRICE                          # tc/market.cuh spot_grid_valid
+        if owner != CREDIT_NONE and (owner >= self.accounts or kind == SPOT or self.owner_of(owner) is not None or
+                                     self.footprint(owner)):
+            return BAD_ACCOUNT
+        slot = self.slots.index(None)                 # reading: the lowest free slot
+        self.slots[slot] = UnifiedSection(market, kind, product, expiry, (r0, r1, r2), owner)
+        self.directory.append([market, kind, DIR_LIVE, slot])
+        return 0
+
+    def place(self, sec, tx, out):
+        """The harness's PLACE (contract section 5): a rest with no check and no crossing. Readings: the request form's
+        order (BAD_MARKET, BAD_ACCOUNT, BAD_SIDE, BAD_PRICE for a price off the grid, BAD_QTY), then BAD_PRICE when it
+        would cross; admitted, its outcome is a rest's (status 0, rested = qty). Never on a full book (the fuzz keeps
+        to that)."""
+        _, _, side, _, _, acct, price, qty, _, _, _, _, _, _ = tx
+        if sec is None:
+            return BAD_MARKET
+        if acct >= self.accounts:
+            return BAD_ACCOUNT
+        if side > 1:
+            return BAD_SIDE
+        if price >= TICKS:
+            return BAD_PRICE
+        if qty == 0:
+            return BAD_QTY
+        other = sec.best(side ^ 1)
+        if other is not None and (other <= price if side == 0 else other >= price):
+            return BAD_PRICE
+        assert sec.count < self.capacity, 'PLACE on a full book'
+        sec.rest(acct, side, price, qty)
+        out[4] = qty
+        return 0
+
+    # ---- the commitments (contract section 13: pinned/bundle/driver/unified_commitment_model.py) --------------------
+    def sizes(self):
+        return UC.Sizes(TICKS, self.capacity, self.accounts, len(self.slots), self.directory_max)
+
+    def section_view(self, sec):
+        """A live section's committed words, book and positions as the commitment model takes them (the ranges' words
+        are zero: U1 has none; with spot_house the house's five words, contract 21.6, and a spot section's house)."""
+        n, value, k, s, source = sec.record
+        return UC.Section(
+            market=sec.market, kind=sec.kind, executed=sec.executed, product=sec.product, expiry=sec.expiry,
+            words=tuple(sec.words), roll_lots=sec.roll[0], roll_ticks=sec.roll[1], rolls=sec.rolls, phase=sec.phase,
+            source=source, n=n, value=value, k=k, s=s,
+            credit_owner=sec.owner if sec.kind == FUTURES or self.spot_house else CREDIT_NONE,
+            credit_limit=sec.credit_limit,
+            short_d=sec.short_d, short_r=sec.short_r, oracle_in=sec.oracle_in, oracle_out=sec.oracle_out,
+            house=(sec.target, sec.ref, sec.ref_n, sec.ref_t, sec.frozen) if self.spot_house else None,
+            book={key: [tuple(o) for o in q] for key, q in sec.levels.items()},
+            positions={a: (lots, 0) for a, lots in sec.net.items() if lots})
+
+    def engine_root(self, form):
+        """The engine's commitment in form 'u1' or 'u2' (contract 13): a unified_commitment_model.View, whose `root`,
+        `accounts` and `sections_root` are the engine root and its two parts, and whose row_proof and position_proof
+        give the proofs."""
+        directory = []
+        for market, kind, state, slot in self.directory:
+            if state == DIR_LIVE:
+                directory.append(UC.Entry(market, kind, state, self.section_view(self.slots[slot])))
+            else:
+                directory.append(UC.Entry(market, kind, state, final=self.final[market][form]))
+        engine = UC.Engine(self.executed, self.total[0], self.total[1], int(self.faucet),
+                           [tuple(row) for row in self.rows], directory, self.sizes())
+        return UC.engine_root(form, engine)
+
+    # ---- the checkpoint (contract section 5) ------------------------------------------------------------------------
+    def checkpoint(self, watch):
+        """Every word of the harness checkpoint but `flags`, as [(name, value)] in its order (signed words as Python
+        ints, u128 roll input as its [low, high] u64 words)."""
+        mask = U64_MAX
+        live = self.live_sections()
+        w = [('after', self.executed), ('sections', len(live)), ('executed', self.executed),
+             ('total_usdc', self.total[0]), ('total_amba', self.total[1]), ('directory', len(self.directory))]
+        for i, (market, kind, state, slot) in enumerate(self.directory):
+            w += [(f'dir[{i}].market', market), (f'dir[{i}].kind', kind), (f'dir[{i}].state', state),
+                  (f'dir[{i}].slot', slot)]
+        for sec in live:
+            at = f'section {sec.market}'
+            lots, ticks = sec.roll
+            w += [(f'{at} market', sec.market), (f'{at} kind', sec.kind), (f'{at} executed', sec.executed),
+                  (f'{at} live', sec.count), (f'{at} phase', sec.phase), (f'{at} product', sec.product),
+                  (f'{at} expiry', sec.expiry)]
+            w += [(f'{at} {name}', v) for name, v in zip(('lo_value', 'value_per_tick', 'k') if sec.kind == FUTURES
+                                                          else ('lo', 'step', 'lot'), sec.words)]
+            w += [(f'{at} roll lots low', lots & mask), (f'{at} roll lots high', lots >> 64),
+                  (f'{at} roll ticks low', ticks & mask), (f'{at} roll ticks high', ticks >> 64),
+                  (f'{at} rolls', sec.rolls)]
+            w += [(f'{at} record {name}', v) for name, v in zip(('n', 'value', 'k', 's', 'source'), sec.record)]
+            w += [(f'{at} credit_owner', sec.owner if sec.kind == FUTURES or self.spot_house else CREDIT_NONE),
+                  (f'{at} credit_limit', sec.credit_limit), (f'{at} short_d', sec.short_d),
+                  (f'{at} short_r', sec.short_r), (f'{at} oracle_in', sec.oracle_in),
+                  (f'{at} oracle_out', sec.oracle_out)]
+            if self.spot_house:                       # contract 21.6: the house block, every section (futures zero)
+                w += [(f'{at} {name}', getattr(sec, name)) for name in ('target', 'ref', 'ref_n', 'ref_t', 'frozen')]
+            for a in range(watch):
+                w.append((f'{at} account {a} net_lots', sec.net.get(a, 0)))
+                w += [(f'{at} account {a} agg {name}', v) for name, v in zip(('B', 'SB', 'A', 'SA'), sec.sums(a))]
+            for i, order in enumerate(sec.book()):
+                w += [(f'{at} order {i} {name}', v) for name, v in
+                      zip(('side', 'price', 'position', 'account', 'remaining'), order)]
+        for a in range(watch):
+            row = self.rows[a]
+            w += [(f'account {a} {name}', v) for name, v in
+                  zip(('usdc', 'amba', 'usdc_received', 'usdc_sent', 'amba_received', 'amba_sent'), row)]
+            w += [(f'account {a} req_usdc', self.req_usdc(a)), (f'account {a} req_amba', self.req_amba(a))]
+        return w
+
+    def invariants(self):
+        """Contract 1.4's invariants and the book's structure, on this state; [] when all hold, else what failed."""
+        bad = []
+        if sum(r[0] for r in self.rows) != self.total[0] or sum(r[1] for r in self.rows) != self.total[1]:
+            bad.append('the rows do not sum to the totals')
+        if not (0 <= self.total[0] <= TOTAL_MAX and 0 <= self.total[1] <= TOTAL_MAX):
+            bad.append('a total outside 0..2^62')
+        for a, row in enumerate(self.rows):
+            if row[0] < 0 or row[1] < 0:
+                bad.append(f'account {a}: a negative balance {row[:2]}')
+            if self.free_usdc(a) < 0 or self.free_amba(a) < 0:
+                bad.append(f'account {a}: a negative free ({self.free_usdc(a)}, {self.free_amba(a)})')
+        live = [entry for entry in self.directory if entry[2] == DIR_LIVE]
+        if sorted(e[3] for e in live) != sorted(i for i, s in enumerate(self.slots) if s is not None) or \
+                any(self.slots[e[3]].market != e[0] for e in live) or len({e[0] for e in self.directory}) != len(self.directory):
+            bad.append('the directory and the slots disagree')
+        for sec in self.slots:
+            if sec is None:
+                continue
+            if sec.kind == FUTURES and sum(sec.net.values()) != 0:
+                bad.append(f'section {sec.market}: positions do not sum to 0')
+            if sec.kind == SPOT and any(sec.net.values()):
+                bad.append(f'section {sec.market}: a spot position')
+            book = sec.book()
+            if len(book) != sec.count or sec.count > self.capacity:
+                bad.append(f'section {sec.market}: live {sec.count} for {len(book)} orders')
+            if any(o[4] <= 0 or not 0 < o[2] <= sec.executed or o[3] >= self.accounts for o in book) or \
+                    len({o[2] for o in book}) != len(book):
+                bad.append(f'section {sec.market}: an order out of form')
+            bid, ask = sec.best(0), sec.best(1)
+            if bid is not None and ask is not None and bid >= ask:
+                bad.append(f'section {sec.market}: the book is crossed ({bid} >= {ask})')
+            index = sorted((o[0], side, price, o[1]) for side, price, o in
+                           ((s, p, o) for m in sec.mine.values() for s, p, o in m.values()))
+            if index != sorted((o[2], o[0], o[1], o[3]) for o in book):
+                bad.append(f'section {sec.market}: the per-account index differs from the book')
+            if sec.kind == FUTURES and sec.phase != PHASE_OPEN and sec.count:
+                bad.append(f'section {sec.market}: orders rest in a closed section')
+            if self.spot_house and sec.kind == SPOT and sec.owner != CREDIT_NONE:
+                # contract 21.5: the house's bids cost at most min(target, ref), its asks at least max(target, ref)
+                for side, price, _ in sec.mine.get(sec.owner, {}).values():
+                    if not house_inside(sec, side, sec.cost(price)):
+                        bad.append(f'section {sec.market}: a house order outside the target ({side}, {price})')
+            if sec.kind == FUTURES and any((sec.target, sec.ref, sec.ref_n, sec.ref_t, sec.frozen)):
+                bad.append(f'section {sec.market}: house words on a futures section')
+        return bad
+
+
 # ---- checks (host only) ----------------------------------------------------------------------------------------
 def check_vectors(path):
     """Every case of the collateral rulebook vectors."""
@@ -1084,6 +1987,377 @@ def check_spot():
     return n + 4
 
 
+# ---- the unified engine's checks --------------------------------------------------------------------------------------
+VECTOR_REQUESTS = dict(limit=OP_LIMIT, cancel=OP_CANCEL, deposit=OP_DEPOSIT, withdraw=OP_WITHDRAW,
+                       bridge_in=OP_BRIDGE_IN, oracle_in=OP_ORACLE_IN, move=OP_MOVE)
+VECTOR_IMPORTS = dict(close=IMP_CLOSE, settle=IMP_SETTLE, oracle_price=IMP_ORACLE_PRICE, credit=IMP_CREDIT,
+                      oracle_out=IMP_ORACLE_OUT, house_revenue=IMP_HOUSE_REVENUE, list=IMP_LIST, retire=IMP_RETIRE,
+                      roll=IMP_ROLL, house_line=IMP_HOUSE_LINE, house_target=IMP_HOUSE_TARGET)
+VECTOR_FIELDS = dict(v=0, op=1, side=2, f=3, m=4, a=5, p=6, q=7, pad=8, nonce=9, t=10, r0=11, r1=12, r2=13)
+
+
+def vector_int(text):
+    """A vector file's number: decimal, 0x hex, `none` (CREDIT_NONE), 2^N, 2^N+K or 2^N-K; `_` separators."""
+    import re
+    text = text.replace('_', '')
+    if text == 'none':
+        return CREDIT_NONE
+    if text in ('live', 'retired'):
+        return DIR_LIVE if text == 'live' else DIR_RETIRED
+    power = re.fullmatch(r'2\^(\d+)(?:([+-])(\d+))?', text)
+    if power:
+        value = 1 << int(power.group(1))
+        if power.group(2):
+            value += int(power.group(3)) * (1 if power.group(2) == '+' else -1)
+        return value
+    return int(text, 16) if text.lower().startswith('0x') else int(text)
+
+
+def vector_pairs(words):
+    out = {}
+    for word in words:
+        key, _, value = word.partition('=')
+        if not _:
+            raise ValueError(f'not KEY=VALUE: {word}')
+        out[key] = value
+    return out
+
+
+def unified_vectors(path):
+    """The vector file's cases: [(name, options, [(line number, words), ...])]."""
+    cases = []
+    for number, raw in enumerate(Path(path).read_text().splitlines(), 1):
+        words = raw.split('#', 1)[0].split()
+        if not words:
+            continue
+        if words[0] == 'case':
+            cases.append((words[1], {k: vector_int(v) for k, v in vector_pairs(words[2:]).items()}, []))
+        else:
+            cases[-1][2].append((number, words))
+    return cases
+
+
+def section_word(sec, key):
+    """A `section` line's key, read from a UnifiedSection."""
+    named = dict(kind=sec.kind, executed=sec.executed, live=sec.count, phase=sec.phase, product=sec.product,
+                 expiry=sec.expiry, roll_lots=sec.roll[0], roll_ticks=sec.roll[1], rolls=sec.rolls, owner=sec.owner,
+                 credit_limit=sec.credit_limit, short_d=sec.short_d, short_r=sec.short_r, oracle_in=sec.oracle_in,
+                 oracle_out=sec.oracle_out, n=sec.record[0], value=sec.record[1], rk=sec.record[2], s=sec.record[3],
+                 source=sec.record[4], target=sec.target, ref=sec.ref, ref_n=sec.ref_n, ref_t=sec.ref_t,
+                 frozen=sec.frozen)
+    if key in named:
+        return named[key]
+    words = ('lo_value', 'vpt', 'k') if sec.kind == FUTURES else ('lo', 'step', 'lot')
+    if key in words:
+        return sec.words[words.index(key)]
+    if key.startswith('net.'):
+        return sec.net.get(int(key[4:]), 0)
+    if key.startswith('agg.'):
+        return sec.sums(int(key[4:]))
+    raise ValueError(f'no section key {key}')
+
+
+def run_unified_case(name, options, lines, book_class=None):
+    """One case of the vector file through UnifiedBook (or `book_class`, the same interface). Returns (events, checks)."""
+    b = (book_class or UnifiedBook)(accounts=options.get('accounts', 8), orders=options.get('orders', 24),
+                                    sections=options.get('sections', UNIFIED_SECTIONS),
+                                    directory=options.get('directory', UNIFIED_DIRECTORY),
+                                    faucet=bool(options.get('faucet', 1)),
+                                    **(dict(spot_house=True) if options.get('house') else {}))
+    events = checks = 0
+    for number, w in lines:
+        where = f'unified-u1 {name} (line {number})'
+        kind = w[0]
+        if kind == 'genesis':
+            b.genesis(vector_int(w[1]), vector_int(w[2]), vector_int(w[3]) if len(w) > 3 else 0)
+            continue
+        if kind in ('req', 'imp', 'place'):
+            bar = w.index('=>')
+            tx = [0] * 14
+            fields = w[1:bar] if kind == 'place' else w[2:bar]
+            if kind == 'place':
+                tx[1] = OP_LIMIT
+            elif '=' not in w[1]:
+                tx[1] = (VECTOR_REQUESTS if kind == 'req' else VECTOR_IMPORTS)[w[1]]
+            else:
+                fields = w[1:bar]
+            for key, value in vector_pairs(fields).items():
+                tx[VECTOR_FIELDS[key]] = vector_int(value)
+            entry = dict(req=ENTRY_REQUEST, imp=ENTRY_IMPORT, place=ENTRY_PLACE)[kind]
+            got = b.apply(entry, tuple(tx))
+            want = [vector_int(x) for x in w[bar + 1:]]
+            assert got == want, f'{where}: {" ".join(w[:bar])}: got {got}, want {want}'
+            events += 1
+            continue
+        checks += 1
+        if kind == 'fills':
+            want = [tuple(vector_int(x) for x in item.split(':')) for item in w[1:]]
+            assert b.fills == want, f'{where}: fills {b.fills}, want {want}'
+        elif kind == 'row':
+            a = vector_int(w[1])
+            row = b.rows[a]
+            have = dict(usdc=row[0], amba=row[1], usdc_received=row[2], usdc_sent=row[3], amba_received=row[4],
+                        amba_sent=row[5], req_usdc=b.req_usdc(a), req_amba=b.req_amba(a), free_usdc=b.free_usdc(a),
+                        free_amba=b.free_amba(a))
+            for key, value in vector_pairs(w[2:]).items():
+                assert have[key] == vector_int(value), f'{where}: row {a} {key} {have[key]}, want {value}'
+        elif kind == 'section':
+            sec = b.section(vector_int(w[1]))
+            assert sec is not None, f'{where}: section {w[1]} is not live'
+            for key, value in vector_pairs(w[2:]).items():
+                want = [vector_int(x) for x in value.split(',')] if key.startswith('agg.') else vector_int(value)
+                have = section_word(sec, key)
+                assert have == want, f'{where}: section {w[1]} {key} {have}, want {value}'
+        elif kind == 'book':
+            sec = b.section(vector_int(w[1]))
+            assert sec is not None, f'{where}: section {w[1]} is not live'
+            want = [tuple(vector_int(x) for x in item.split(':')) for item in w[2:]]
+            assert sec.book() == want, f'{where}: book {sec.book()}, want {want}'
+        elif kind == 'dir':
+            market = vector_int(w[1])
+            entry = next((e for e in b.directory if e[0] == market), None)
+            assert entry is not None, f'{where}: {market} is not in the directory'
+            for key, value in vector_pairs(w[2:]).items():
+                have = dict(kind=entry[1], state=entry[2], slot=entry[3])[key]
+                assert have == vector_int(value), f'{where}: dir {market} {key} {have}, want {value}'
+        elif kind == 'engine':
+            have = dict(executed=b.executed, total_usdc=b.total[0], total_amba=b.total[1],
+                        sections=len(b.live_sections()), directory=len(b.directory))
+            for key, value in vector_pairs(w[1:]).items():
+                assert have[key] == vector_int(value), f'{where}: engine {key} {have[key]}, want {value}'
+        else:
+            raise ValueError(f'{where}: unknown line {w[0]}')
+    bad = b.invariants()
+    assert not bad, f'unified-u1 {name}: invariants: {bad}'
+    return events, checks
+
+
+def check_unified(path=None):
+    """The hand vectors of tensor/model/vectors/unified-u1.txt (also read by tensor/model/tests/unified.rs) through
+    UnifiedBook: every outcome, fill and checked word, and the invariants at each case's end."""
+    path = path or Path(__file__).resolve().parents[4] / 'model/vectors/unified-u1.txt'
+    cases = events = checks = 0
+    for name, options, lines in unified_vectors(path):
+        e, c = run_unified_case(name, options, lines)
+        cases += 1
+        events += e
+        checks += c
+    return dict(cases=cases, events=events, checks=checks)
+
+# ---- single-section equivalence: Book's and SpotBook's checks replayed through UnifiedBook --------------------------
+TWIN_MARKET = 1
+TWIN = dict(events=0, places=0, loads=0, skipped={})
+
+
+def twin_skip(why):
+    TWIN['skipped'][why] = TWIN['skipped'].get(why, 0) + 1
+
+
+class TwinBook(Book):
+    """Book, with a UnifiedBook of one futures section (id TWIN_MARKET) beside it. Every event Book applies is applied
+    to the unified engine too and must give the same outcome, fills, position and state (rows, positions, frees, book,
+    phase, line, oracle counters). A check that writes Book's fields directly (a genesis, an owner, a phase) is seen
+    before the next event and the unified engine is loaded from Book's state again (counted in TWIN['loads'])."""
+
+    unified = None
+
+    def load(self):
+        u = UnifiedBook(accounts=len(self.rows), orders=self.capacity, faucet=True)
+        sec = UnifiedSection(TWIN_MARKET, FUTURES, 0, 0, (self.lo, self.vpt, self.k), self.credit_owner)
+        u.slots[0] = sec
+        u.directory.append([TWIN_MARKET, FUTURES, DIR_LIVE, 0])
+        for a, (net, coll, sent, received) in enumerate(self.rows):
+            u.rows[a] = [coll, 0, received, sent, 0, 0]
+            if net:
+                sec.net[a] = net
+        u.total = [self.total, 0]
+        for side in (0, 1):
+            for price in self.prices[side]:
+                for position, acct, rem in self.levels[(side, price)]:
+                    sec.executed = position
+                    sec.rest(acct, side, price, rem)
+        sec.executed = u.executed = self.pos
+        sec.phase, sec.record[3] = self.phase, self.s
+        sec.credit_limit, sec.short_d, sec.short_r = self.credit_limit, self.short_d, self.short_r
+        sec.oracle_in, sec.oracle_out = self.oracle_in, self.oracle_out
+        self.unified = u
+        TWIN['loads'] += 1
+
+    def differs(self):
+        """Where the unified engine's state differs from Book's, or None."""
+        u = self.unified
+        sec = u.section(TWIN_MARKET)
+        if u.total != [self.total, 0]:
+            return f'totals {u.total} vs {self.total}'
+        for a, (net, coll, sent, received) in enumerate(self.rows):
+            if u.rows[a] != [coll, 0, received, sent, 0, 0] or sec.net.get(a, 0) != net:
+                return f'account {a}: {u.rows[a]} net {sec.net.get(a, 0)} vs Book {self.rows[a]}'
+            if sec.sums(a) != self.agg[a] or u.free_usdc(a) != self.free(a):
+                return f'account {a}: sums {sec.sums(a)} free {u.free_usdc(a)} vs Book {self.agg[a]} {self.free(a)}'
+        book = [(side, price, *o) for side in (0, 1) for price in self.prices[side] for o in self.levels[(side, price)]]
+        if sec.book() != book:
+            return 'the book'
+        if (sec.executed, sec.phase, sec.record[3], sec.owner, sec.credit_limit, sec.short_d, sec.short_r,
+                sec.oracle_in, sec.oracle_out) != (self.pos, self.phase, self.s, self.credit_owner, self.credit_limit,
+                                                   self.short_d, self.short_r, self.oracle_in, self.oracle_out):
+            return 'the section header'
+        return None
+
+    def translate(self, ev):
+        """(entry, TxVector) of a Book event, or (None, why) for one contract section 9 (or 8, O1) makes differ."""
+        op, args = ev[0], [int(x) for x in ev[1:]]
+        tx = [0] * 14
+        tx[4] = TWIN_MARKET
+        if op in ('limit', 'cancel'):
+            tx[1] = OP_LIMIT if op == 'limit' else OP_CANCEL
+            tx[5], tx[2], tx[6] = args[:3]
+            tx[7 if op == 'limit' else 10] = args[3]
+            return ENTRY_REQUEST, tx
+        if op == 'deposit':
+            if self.phase:
+                return None, 'a deposit naming a closed market credits (contract 9)'
+            tx[1], tx[5], tx[11] = OP_BRIDGE_IN, args[0], args[1]
+            return ENTRY_REQUEST, tx
+        if op == 'withdraw':
+            if self.phase == 2 and self.short_d:
+                return None, 'a withdraw after a short settlement is not haircut (contract 8, O1)'
+            tx[1], tx[5], tx[11] = OP_WITHDRAW, args[0], args[1]
+            return ENTRY_REQUEST, tx
+        if op == 'oracle_in':
+            tx[1], tx[5], tx[11] = OP_ORACLE_IN, args[0], args[1]
+            return ENTRY_REQUEST, tx
+        if op in ('close', 'settle', 'credit'):
+            tx[1] = dict(close=IMP_CLOSE, settle=IMP_SETTLE, credit=IMP_CREDIT)[op]
+            if args:
+                tx[11] = args[0]
+            return ENTRY_IMPORT, tx
+        if op in ('oracle_out', 'house_revenue'):
+            tx[1] = IMP_ORACLE_OUT if op == 'oracle_out' else IMP_HOUSE_REVENUE
+            tx[5], tx[10], tx[11] = args
+            return ENTRY_IMPORT, tx
+        return None, f'{op}: kind-13 shared USDC is not in the unified engine (design 2.5)'
+
+    def apply(self, ev):
+        if self.unified is None or self.differs():
+            self.load()
+        entry, tx = self.translate(ev)
+        want = super().apply(ev)
+        if entry is None:
+            twin_skip(tx)
+            self.unified = None
+            return want
+        got = self.unified.apply(entry, tuple(tx))
+        assert got == [self.pos] + want, f'twin: {ev}: unified {got}, Book {[self.pos] + want}'
+        assert self.unified.fills == self.fills, f'twin: {ev}: fills {self.unified.fills} vs {self.fills}'
+        diff = self.differs()
+        assert diff is None, f'twin: {ev}: {diff}'
+        TWIN['events'] += 1
+        return want
+
+
+def twin_rest(book, acct, side, price, qty):
+    """oracle.rest (a WORM_PLACE quote) on Book and, for a twin, the harness's PLACE on the unified engine."""
+    twin = isinstance(book, TwinBook)
+    if twin and (book.unified is None or book.differs()):
+        book.load()
+    ORIGINAL['rest'](book, acct, side, price, qty)
+    if twin:
+        got = book.unified.apply(ENTRY_PLACE, (0, OP_LIMIT, side, 0, TWIN_MARKET, acct, price, qty, 0, 0, 0, 0, 0, 0))
+        assert got == [book.pos, 0, 0, 0, 0, qty, 0], f'twin: PLACE {acct} {side} {price} {qty}: {got}'
+        diff = book.differs()
+        assert diff is None, f'twin: PLACE: {diff}'
+        TWIN['places'] += 1
+
+
+class TwinSpotBook(SpotBook):
+    """SpotBook with a UnifiedBook of one spot section beside it (usdc = quote, amba = base), as TwinBook."""
+
+    unified = None
+
+    def uid(self):
+        return self.market or TWIN_MARKET          # a section id is never 0
+
+    def load(self):
+        u = UnifiedBook(accounts=len(self.rows), orders=self.capacity, faucet=self.faucet)
+        sec = UnifiedSection(self.uid(), SPOT, 0, 0, (self.lo, self.step, self.lot), CREDIT_NONE)
+        u.slots[0] = sec
+        u.directory.append([self.uid(), SPOT, DIR_LIVE, 0])
+        for a, (base, quote, base_received, base_sent, quote_received, quote_sent) in enumerate(self.rows):
+            u.rows[a] = [quote, base, quote_received, quote_sent, base_received, base_sent]
+        u.total = [self.total[1], self.total[0]]
+        for side in (0, 1):
+            for price in self.prices[side]:
+                for position, acct, rem in self.levels[(side, price)]:
+                    sec.executed = position
+                    sec.rest(acct, side, price, rem)
+        sec.executed = u.executed = self.pos
+        sec.roll = list(self.roll)
+        self.unified = u
+        TWIN['loads'] += 1
+
+    def differs(self):
+        u = self.unified
+        sec = u.section(self.uid())
+        if u.total != [self.total[1], self.total[0]] or u.faucet != self.faucet:
+            return 'totals or faucet'
+        for a, (base, quote, base_received, base_sent, quote_received, quote_sent) in enumerate(self.rows):
+            if u.rows[a] != [quote, base, quote_received, quote_sent, base_received, base_sent]:
+                return f'account {a}: {u.rows[a]} vs SpotBook {self.rows[a]}'
+            if u.free_usdc(a) != self.free(a, ASSET_QUOTE) or u.free_amba(a) != self.free(a, ASSET_BASE) or \
+                    sec.sums(a) != self.sums(a):
+                return f'account {a}: frees'
+        book = [(side, price, *o) for side in (0, 1) for price in self.prices[side] for o in self.levels[(side, price)]]
+        if sec.book() != book or sec.executed != self.pos or sec.roll != list(self.roll) or \
+                sec.words != (self.lo, self.step, self.lot):
+            return 'the section'
+        return None
+
+    def apply_row(self, row):
+        if self.unified is None or self.differs():
+            self.load()
+        op, r0 = row[1], row[11]
+        want = super().apply_row(row)
+        why = None
+        if op == OP_MOVE:
+            why = 'MOVE is new (contract 3.3)'
+        if why:
+            twin_skip(why)
+            self.unified = None
+            return want
+        tx = list(row)
+        tx[4] = self.uid() if row[4] == self.market else 0
+        got = self.unified.apply(ENTRY_REQUEST, tuple(tx))
+        assert got == [self.pos] + want, f'twin spot: {row}: unified {got}, SpotBook {[self.pos] + want}'
+        assert self.unified.fills == self.fills, f'twin spot: {row}: fills'
+        diff = self.differs()
+        assert diff is None, f'twin spot: {row}: {diff}'
+        TWIN['events'] += 1
+        return want
+
+
+ORIGINAL = {}
+
+
+def check_unified_equivalence():
+    """Contract's equivalence target: Book's checks (the collateral vectors, check_oracle_cash, check_house_revenue,
+    check_credit) and SpotBook's (check_spot) replayed through UnifiedBook with one section, event for event, by
+    running them with Book, SpotBook and rest standing for the twins above. Skipped (contract 9 and 8's deliberate
+    differences): a deposit naming a closed market, a withdraw after a short settlement (no haircut), kind-13 transfers;
+    for spot, MOVE. Returns the counts."""
+    module = globals()
+    ORIGINAL.update(Book=module['Book'], SpotBook=module['SpotBook'], rest=module['rest'])
+    TWIN.update(events=0, places=0, loads=0, skipped={})
+    module.update(Book=TwinBook, SpotBook=TwinSpotBook, rest=twin_rest)
+    try:
+        check_vectors(Path(__file__).resolve().parents[4] / 'model/vectors/collateral-v1.txt')
+        check_oracle_cash()
+        check_house_revenue()
+        check_credit()
+        check_spot()
+    finally:
+        module.update(ORIGINAL)
+    return dict(events=TWIN['events'], places=TWIN['places'], loads=TWIN['loads'], skipped=dict(TWIN['skipped']))
+
 def check_differential(seed, events, accounts=6, capacity=24):
     """Event for event against collateral_vectors.Market on random books built to hit every rule:
     self fills, refusals near the bound, capacity drops, missing and foreign cancels, deposits."""
@@ -1164,6 +2438,8 @@ if __name__ == '__main__':
                   oracle_cash_events=check_oracle_cash(),
                   house_revenue_events=check_house_revenue(),
                   spot_events=check_spot(),
+                  unified=check_unified(),
+                  unified_single_section=check_unified_equivalence(),
                   recorded_roots_and_state=check_recorded(args.data) if args.data.exists() else None,
                   seconds=round(time.monotonic() - started, 1))
     print(json.dumps(result))

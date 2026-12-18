@@ -38,12 +38,16 @@
 # $R/mh-agent), all from the bundle's driver; then the service with --roster. Every other host's key holder and agent
 # (the same names there) are started by l1-dev.sh or `hosts.py up`. Key holders are always on in this layout.
 # `stop-hosts` stops this host's agent and hub (the endpoints on it, and with the hub every other host's endpoints);
-# `stop-holders` this host's holders, as before.
+# `stop-holders` this host's holders, as before. `stop-mm-bot` the operator's market maker (L1SVC_MM_BOT below),
+# `stop-worm-pilot` the AMBA worms' pilot (L1SVC_WORM_PILOT below).
 set -u
 R=${L1SVC:-/root/l1svc}
 [[ -f $R/service.env ]] && . "$R/service.env"
 loop=$R/loop.pid
 HOLDERS=$R/validator-keys
+# `start.sh check`: the profile check only (service.py --check-profile) on the arguments a start would give, with the
+# service running or not: no key holder, bot or loop started, no pid file written. Its verdict on stdout, its exit code.
+CHECK_ONLY=; [[ ${1:-} == check ]] && CHECK_ONLY=1
 if [[ ${1:-} == stop ]]; then
   [[ -f $loop ]] && kill "$(cat "$loop")" 2>/dev/null
   [[ -f $R/service.pid ]] && kill "$(cat "$R/service.pid")" 2>/dev/null
@@ -51,6 +55,14 @@ if [[ ${1:-} == stop ]]; then
 fi
 if [[ ${1:-} == stop-holders ]]; then
   for i in 0 1 2 3; do [[ -f $HOLDERS/holder-$i.pid ]] && kill "$(cat "$HOLDERS/holder-$i.pid")" 2>/dev/null; done
+  exit 0
+fi
+if [[ ${1:-} == stop-mm-bot ]]; then
+  [[ -f $R/mm-bot.pid ]] && kill "$(cat "$R/mm-bot.pid")" 2>/dev/null; rm -f "$R/mm-bot.pid"
+  exit 0
+fi
+if [[ ${1:-} == stop-worm-pilot ]]; then
+  [[ -f $R/worm-pilot.pid ]] && kill -- -"$(cat "$R/worm-pilot.pid")" 2>/dev/null; rm -f "$R/worm-pilot.pid"
   exit 0
 fi
 if [[ ${1:-} == stop-hosts ]]; then
@@ -114,6 +126,7 @@ elif [[ ${L1SVC_VALIDATOR_KEYS:-0} == 1 ]]; then
   mkdir -p -m 700 "$HOLDERS"
   for i in 0 1 2 3; do
     python3 -B ../pinned/bundle/driver/validator_keys.py public --dir "$HOLDERS" --validator $i > /dev/null 2>&1 && continue
+    [[ -n $CHECK_ONLY ]] && continue
     # Validator i's keys live on card i (L1SVC_HOLDER_CARDS, default 0 1 2 3), in the holder's own CUDA context.
     cards=(${L1SVC_HOLDER_CARDS:-0 1 2 3})
     TRAFFIC_FALCON_LIB=$R/ref/falcon-reference.so setsid nohup python3 -B ../pinned/bundle/driver/validator_keys.py serve \
@@ -122,7 +135,30 @@ elif [[ ${L1SVC_VALIDATOR_KEYS:-0} == 1 ]]; then
     echo $! > "$HOLDERS/holder-$i.pid"
   done
 fi
-if [[ -f $loop ]] && kill -0 "$(cat "$loop")" 2>/dev/null; then echo "running $(cat "$loop")"; exit 0; fi
+# L1SVC_MM_BOT=DIR (mm_bot.py keygen's folder): the operator's market maker on the unified AMBA chain (contract 21.20),
+# mm_bot.py run: house_maker.py --reference chain for its slot (L1SVC_MM_BOT_ACCOUNT, default 99999) once the house is
+# bound, with DIR's keys; L1SVC_MM_BOT_ARGS its settings (--levels, --size, ...). Like the key holders it outlives the
+# service and its restarts (`stop` leaves it running, `stop-mm-bot` stops it): started here whenever it does not run.
+if [[ -z $CHECK_ONLY && -n ${L1SVC_MM_BOT:-} ]] && ! alive "$R/mm-bot.pid"; then
+  TRAFFIC_FALCON_LIB=$R/ref/falcon-reference.so setsid nohup python3 -B mm_bot.py run --dir "$L1SVC_MM_BOT" \
+    --gateway "${L1SVC_MM_BOT_GATEWAY:-http://127.0.0.1:4500}" --account "${L1SVC_MM_BOT_ACCOUNT:-99999}" \
+    ${L1SVC_MM_BOT_ARGS:-} >> "$R/mm-bot.log" 2>&1 < /dev/null &
+  echo $! > "$R/mm-bot.pid"
+  echo "mm-bot $(cat "$R/mm-bot.pid")"
+fi
+# L1SVC_WORM_PILOT=DIR (amba_worm_pilot.py keygen's folder: the worms' owner): the AMBA spot market's two worms once
+# registered (amba_worm_pilot.py setup), the house ladder and the arb: amba_worm_pilot.py run keeps their weights fresh
+# and resumes one that stops; L1SVC_WORM_PILOT_ARGS its settings. With it the house quotes through its worm, so
+# L1SVC_MM_BOT is unset. Like the bot it outlives the service (`stop-worm-pilot` stops it), and it is run again 10 s
+# after it exits.
+if [[ -z $CHECK_ONLY && -n ${L1SVC_WORM_PILOT:-} ]] && ! alive "$R/worm-pilot.pid"; then
+  TRAFFIC_FALCON_LIB=$R/ref/falcon-reference.so setsid nohup bash -c 'while :; do python3 -B amba_worm_pilot.py run \
+    --owner "$0" --state "$1/worm-pilot-state.json" --gateway "$2" $3; sleep 10; done' "$L1SVC_WORM_PILOT" "$R" \
+    "${L1SVC_WORM_PILOT_GATEWAY:-http://127.0.0.1:4500}" "${L1SVC_WORM_PILOT_ARGS:-}" >> "$R/worm-pilot.log" 2>&1 < /dev/null &
+  echo $! > "$R/worm-pilot.pid"
+  echo "worm-pilot $(cat "$R/worm-pilot.pid")"
+fi
+if [[ -z $CHECK_ONLY && -f $loop ]] && kill -0 "$(cat "$loop")" 2>/dev/null; then echo "running $(cat "$loop")"; exit 0; fi
 FAUCET=
 [[ ${L1SVC_TEST_FAUCET:-0} == 1 ]] && FAUCET=--test-faucet
 # L1SVC_SOLANA_RPC: the gateway's (and, without L1SVC_BRIDGE_SOURCES, devnet's observers') Solana endpoint (mainnet
@@ -160,12 +196,31 @@ if [[ -n ${L1SVC_CREDIT_SVC:-} ]]; then
   [[ $CREDIT_CLAIMS != none ]] && PROFILE_FLAGS+=" --credit-claims $CREDIT_CLAIMS"
 fi
 [[ ${L1SVC_PRODUCTION_ROOTS:-0} == 1 ]] || KEYS="$KEYS --test-recipe-roots"
+# L1SVC_SHARED_CARD_HOST=1 shares one CUDA context per local card. With six markets on 4080 SUPERs,
+# the estimated stack/context saving is about 10-13 GB per card, with fewer processes and CUDA
+# driver workers. Key holders remain separate. The default (0) gives every endpoint its own process.
+[[ ${L1SVC_SHARED_CARD_HOST:-0} == 1 ]] && PROFILE_FLAGS+=" --shared-card-host"
+# L1SVC_UNIFIED_WORM_OPEN=market;units[;params]: the engine's worm on the unified chain's spot section (--unified-worm;
+# docs/worm.md 6.8): L1SVC_UNIFIED_BUNDLE is then the profile's -unified-house-worm build, the
+# bank opened with these words at its first worm-on term (TC_TERM_UNIFIED_WORM_VM_OPEN; only the unified chain takes it)
+# and carried after.
+[[ -n ${L1SVC_UNIFIED_WORM_OPEN:-} ]] && PROFILE_FLAGS+=" --unified-worm --set TC_TERM_UNIFIED_WORM_VM_OPEN=$L1SVC_UNIFIED_WORM_OPEN"
+# L1SVC_CAPPED_RANGES enables capped orders on each futures market. At listing its tail pool defaults
+# to the house/credit owner, sigma to Solana's 40% annualized vol scaled to market ticks and time
+# to expiry, and spread to 25 bps on gross tail premium. Overrides apply to fresh listings.
+[[ ${L1SVC_CAPPED_RANGES:-0} == 1 ]] && PROFILE_FLAGS+=" --ranges"
+[[ -n ${L1SVC_RANGE_POOL:-} ]] && PROFILE_FLAGS+=" --range-pool $L1SVC_RANGE_POOL"
+[[ -n ${L1SVC_RANGE_SIGMA:-} ]] && PROFILE_FLAGS+=" --range-sigma $L1SVC_RANGE_SIGMA"
+[[ -n ${L1SVC_RANGE_SPREAD_BPS:-} ]] && PROFILE_FLAGS+=" --range-spread-bps $L1SVC_RANGE_SPREAD_BPS"
 RANGES="--spares 512"
 [[ -n ${L1SVC_RANGE_RING:-} && ${L1SVC_RANGE_RING} != 0 ]] && RANGES="--range-ring $L1SVC_RANGE_RING"
 [[ -n ${L1SVC_SPOT_CENTRE:-} ]] && PROFILE_FLAGS+=" --spot-centre $L1SVC_SPOT_CENTRE"
-SPOT_BUNDLE=${L1SVC_SPOT_BUNDLE:-} BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARKETS:-} STATE=${L1SVC_STATE:-state3} RANGES=$RANGES \
-  EXTRA="$KEYS $MULTIHOST $FAUCET $PROFILE_FLAGS ${L1SVC_EXTRA:-}" CHECK=${L1SVC_PROFILE:+--check-profile} nohup bash -c '
-  echo $$ > "$0/loop.pid"
+# A weekly market (SYMBOL=ID:DEVICES:CLIENT_PORT:weekly) runs L1SVC_WEEKLY_BUNDLE (else L1SVC_BUNDLE); beside non-relisting
+# futures, its transfer-format terms run its own re-listing transfer build, L1SVC_WEEKLY_TRANSFER_BUNDLE
+# (--weekly-transfer-bundle), while the futures keep --transfer-bundle.
+[[ -n ${L1SVC_WEEKLY_TRANSFER_BUNDLE:-} ]] && PROFILE_FLAGS+=" --weekly-transfer-bundle $L1SVC_WEEKLY_TRANSFER_BUNDLE"
+BODY='
+  [[ -n ${CHECK_ONLY:-} ]] || echo $$ > "$0/loop.pid"
   trap "exit 0" TERM
   # One pipeline a market (bundles from build-markets.sh), each with its leader on its own card.
   # MARKETS (from L1SVC_MARKETS, default all three) picks the pipelines this box runs.
@@ -178,13 +233,18 @@ SPOT_BUNDLE=${L1SVC_SPOT_BUNDLE:-} BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARK
       # Any other market as SYMBOL=ID:DEVICES:CLIENT_PORT, e.g. the 2027-Q1 contract RAMX-27Q1=3:0,1,2,3:9314
       # (docs/markets.md); its bundle is L1SVC_BUNDLE, else bundle-m<ID>.
       # A spot market (SYMBOL=ID:DEVICES:CLIENT_PORT:spot): its own bundle, SPOT_BUNDLE (L1SVC_SPOT_BUNDLE).
+      *=*:*:*:weekly) id=${m#*=}; id=${id%%:*}; args+=(--market "${m%%=*}=$id:${WEEKLY_BUNDLE:-${BUNDLE:-$0/bundle-m$id}}:${m#*=$id:}") ;;
       *=*:*:*:spot) id=${m#*=}; id=${id%%:*}; args+=(--market "${m%%=*}=$id:${SPOT_BUNDLE:-$0/bundle-m$id}:${m#*=$id:}") ;;
+      # A unified chain (SYMBOL=ID:DEVICES:CLIENT_PORT:unified, service_unified.py): its own bundle, UNIFIED_BUNDLE
+      # (L1SVC_UNIFIED_BUNDLE, else bundle-u<ID>); never the futures or the spot build.
+      *=*:*:*:unified) id=${m#*=}; id=${id%%:*}; args+=(--market "${m%%=*}=$id:${UNIFIED_BUNDLE:-$0/bundle-u$id}:${m#*=$id:}") ;;
       *=*:*:*) id=${m#*=}; id=${id%%:*}; args+=(--market "${m%%=*}=$id:${BUNDLE:-$0/bundle-m$id}:${m#*=$id:}") ;;
     esac
   done
   # exec: run & leaves service.pid the service itself (start.sh stop kills it); the check runs in a subshell.
   run() { TRAFFIC_FALCON_LIB=$0/ref/falcon-reference.so exec python3 -B service.py --state-dir "$0/$STATE" \
             --http 127.0.0.1:4500 "${args[@]}" $RANGES $EXTRA "$@"; }
+  if [[ -n ${CHECK_ONLY:-} ]]; then (run --check-profile); exit $?; fi
   if [[ -n $CHECK ]] && ! (run $CHECK) >> "$0/service.log" 2>&1; then
     echo "{\"event\": \"profile-refused\", \"at\": \"$(date -u +%FT%TZ)\"}" >> "$0/service.log"
     rm -f "$0/loop.pid"
@@ -196,6 +256,13 @@ SPOT_BUNDLE=${L1SVC_SPOT_BUNDLE:-} BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARK
     wait $!
     echo "{\"event\": \"service-exited\", \"code\": $?, \"at\": \"$(date -u +%FT%TZ)\"}" >> "$0/service.log"
     sleep 5
-  done' "$R" > /dev/null 2>&1 < /dev/null &
+  done'
+if [[ -n $CHECK_ONLY ]]; then
+  UNIFIED_BUNDLE=${L1SVC_UNIFIED_BUNDLE:-} WEEKLY_BUNDLE=${L1SVC_WEEKLY_BUNDLE:-} SPOT_BUNDLE=${L1SVC_SPOT_BUNDLE:-} BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARKETS:-} STATE=${L1SVC_STATE:-state3} RANGES=$RANGES \
+    EXTRA="$KEYS $MULTIHOST $FAUCET $PROFILE_FLAGS ${L1SVC_EXTRA:-}" CHECK=${L1SVC_PROFILE:+--check-profile} CHECK_ONLY=1 bash -c "$BODY" "$R"
+  exit $?
+fi
+UNIFIED_BUNDLE=${L1SVC_UNIFIED_BUNDLE:-} WEEKLY_BUNDLE=${L1SVC_WEEKLY_BUNDLE:-} SPOT_BUNDLE=${L1SVC_SPOT_BUNDLE:-} BUNDLE=${L1SVC_BUNDLE:-} MARKETS=${L1SVC_MARKETS:-} STATE=${L1SVC_STATE:-state3} RANGES=$RANGES \
+  EXTRA="$KEYS $MULTIHOST $FAUCET $PROFILE_FLAGS ${L1SVC_EXTRA:-}" CHECK=${L1SVC_PROFILE:+--check-profile} nohup bash -c "$BODY" "$R" > /dev/null 2>&1 < /dev/null &
 sleep 1
 echo "started $(cat "$loop")"

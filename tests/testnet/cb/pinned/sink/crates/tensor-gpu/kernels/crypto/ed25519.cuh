@@ -57,7 +57,16 @@ TC_FN bool canonical_scalar(const uint8_t scalar[32]) {
 
 struct VerifyScratch {
   Hash512 hash;
+#if TC_COMPACT_STACK
+  // The reference verifier and the ref10 scalar fallbacks use this workspace at disjoint times.
+  union {
+    struct { gf point[4], other[4], subgroup[4]; };
+    struct { ref10::ge_cached multiples[8]; signed char digits[256]; } radix;
+  };
+  static_assert(sizeof(radix) == 12 * sizeof(gf));
+#else
   gf point[4], other[4], subgroup[4];
+#endif
   uint8_t digest[64], encoded[32], order[32];
 };
 
@@ -115,7 +124,11 @@ static __device__ __noinline__ bool public_key_point(const uint8_t key[32], ref1
   if (!canonical_key_point(key, negated, s)) return false;
   for (unsigned i = 0; i < 32; ++i) { s.order[i] = L[i]; s.digest[i] = 0; }
   ref10::ge_p2 multiple;
+#if TC_COMPACT_STACK
+  ref10::ge_double_scalarmult_scratch(&multiple, s.order, &negated, s.digest, s.radix.multiples, s.radix.digits); // [L](-A) + [0]B
+#else
   ref10::ge_double_scalarmult_vartime(&multiple, s.order, &negated, s.digest); // [L](-A) + [0]B
+#endif
   ref10::ge_tobytes(s.encoded, &multiple);
   return identity(s.encoded); // prime order
 }
@@ -129,7 +142,11 @@ static __device__ __noinline__ bool equation(const uint8_t* key, const uint8_t* 
                                              VerifyScratch& s) {
   challenge(key, message, message_len, signature, s);
   ref10::ge_p2 sum;
+#if TC_COMPACT_STACK
+  ref10::ge_double_scalarmult_scratch(&sum, s.digest, &negated, signature + 32, s.radix.multiples, s.radix.digits);
+#else
   ref10::ge_double_scalarmult_vartime(&sum, s.digest, &negated, signature + 32);
+#endif
   ref10::ge_tobytes(s.encoded, &sum);
   return crypto_verify_32(s.encoded, signature) == 0;
 }

@@ -12,6 +12,8 @@
 //   worm_init(ctx, models, S, owners, view_fn, notice)  build the bank in the chain's context, capture the graph
 //   worm_tick()                                          launch one evaluation if a commit is new and none is running
 //   worm_stats(buf, n)                                   JSON counters; worm_mailbox(slot, out) the latest mailbox
+//   worm_create(.., &status) -> r, worm_tick_of(r), worm_stats_of(r, ..), worm_mailbox_of(r, ..),
+//   worm_device_mailbox_of(r, slot), worm_destroy(r)     the same, one runtime a validator (a process that hosts several)
 // CLI (no chain):
 //   worm kat <model> <views.bin> <out.bin>               evaluate each 632-byte view, write outputs (known answer)
 //   worm bench <model|s|m|l> <S> [iters]                 time per bank evaluation on an idle card
@@ -496,58 +498,65 @@ static void describe(const Bank& b, FILE* out) {
 }
 
 // ---------------- library: inside the validator process ----------------
-static Bank g_bank; static cudaStream_t g_st; static cudaGraphExec_t g_ge = nullptr; static cudaEvent_t g_done, g_t0e, g_t1e;
-static CUcontext g_ctx; static const volatile u64* g_notice = nullptr; static u64 g_seen = ~0ull;
-static u64 g_ticks = 0, g_launched = 0, g_busy = 0, g_same = 0, g_odd = 0, g_timed = 0; static double g_eval_ms = 0, g_eval_ms_max = 0, g_t0 = 0;
-static int g_flat = 0, g_timing = 0;
+// One Runtime a validator endpoint (worm_create .. worm_destroy). The shared card host (the bundle driver's
+// card_host.py) runs every market's endpoints on a card in one process, where a library is loaded once: state kept in
+// file-scope variables would be one runtime for all of them (12 December: the fifth futures market's validator 1
+// shares a card with another market's). worm_init/worm_tick/worm_stats/worm_mailbox/worm_device_mailbox/worm_stop
+// remain, on one runtime of the library's own (a process of its own: one validator).
+struct Runtime {
+  Bank bank; cudaStream_t st = nullptr; cudaGraphExec_t ge = nullptr; cudaEvent_t done = nullptr, t0e = nullptr, t1e = nullptr;
+  CUcontext ctx = nullptr; const volatile u64* notice = nullptr; u64 seen = ~0ull;
+  u64 ticks = 0, launched = 0, busy = 0, same = 0, odd = 0, timed = 0; double eval_ms = 0, eval_ms_max = 0, t0 = 0;
+  int flat = 0, timing = 0;
+};
 // models: S paths (one per slot; the same shape). owners: S accounts. view_fn: the sink's tc_live_sink_worm_view
 // (a CUfunction). notice: host-mapped copy of tc_worm_seq (core_b_exec.cuh), or null; with it an evaluation starts
 // only after a new commit (flags bit 0 = flat out instead: evaluate whenever the last one finished).
-extern "C" int worm_init(void* ctx, const char* const* models, int S, const uint32_t* owners, void* view_fn,
-                         const volatile u64* notice, int flags) {
-  g_ctx = (CUcontext)ctx; if (cuCtxSetCurrent(g_ctx) != CUDA_SUCCESS) return 1;
+static int runtime_init(Runtime& r, void* ctx, const char* const* models, int S, const uint32_t* owners, void* view_fn,
+                        const volatile u64* notice, int flags) {
+  r.ctx = (CUcontext)ctx; if (cuCtxSetCurrent(r.ctx) != CUDA_SUCCESS) return 1;
   std::vector<Model> ms(S);
   for (int s = 0; s < S; s++) if (!load_model(models[s], ms[s])) { fprintf(stderr, "worm: %s: %s\n", models[s], ms[s].err.c_str()); return 2; }
-  if (int e = build_bank(g_bank, ms)) return e;
-  CK(cudaMemcpy(g_bank.owners, owners, S * 4, cudaMemcpyHostToDevice));
+  if (int e = build_bank(r.bank, ms)) return e;
+  CK(cudaMemcpy(r.bank.owners, owners, S * 4, cudaMemcpyHostToDevice));
   int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-  CK(cudaStreamCreateWithPriority(&g_st, cudaStreamNonBlocking, lo));     // the lowest priority: chain kernels go first
-  cudaGraph_t g; CK(cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal));
-  if (enqueue(g_bank, g_st, (CUfunction)view_fn, 1)) { cudaStreamEndCapture(g_st, &g); return 3; }
-  CK(cudaStreamEndCapture(g_st, &g)); CK(cudaGraphInstantiate(&g_ge, g, 0)); CK(cudaGraphDestroy(g));
-  CK(cudaEventCreateWithFlags(&g_done, cudaEventDisableTiming)); CK(cudaEventCreate(&g_t0e)); CK(cudaEventCreate(&g_t1e));
-  g_notice = notice; g_flat = flags & 1; g_timing = !(flags & 2); g_t0 = now();
-  describe(g_bank, stdout); fflush(stdout);
+  CK(cudaStreamCreateWithPriority(&r.st, cudaStreamNonBlocking, lo));     // the lowest priority: chain kernels go first
+  cudaGraph_t g; CK(cudaStreamBeginCapture(r.st, cudaStreamCaptureModeThreadLocal));
+  if (enqueue(r.bank, r.st, (CUfunction)view_fn, 1)) { cudaStreamEndCapture(r.st, &g); return 3; }
+  CK(cudaStreamEndCapture(r.st, &g)); CK(cudaGraphInstantiate(&r.ge, g, 0)); CK(cudaGraphDestroy(g));
+  CK(cudaEventCreateWithFlags(&r.done, cudaEventDisableTiming)); CK(cudaEventCreate(&r.t0e)); CK(cudaEventCreate(&r.t1e));
+  r.notice = notice; r.flat = flags & 1; r.timing = !(flags & 2); r.t0 = now();
+  describe(r.bank, stdout); fflush(stdout);
   return 0;
 }
 // Called from the validator loop (host gives resources only; it reads no chain data). Returns 1 if it launched.
-extern "C" int worm_tick() {
-  if (!g_ge) return 0;
-  ++g_ticks;
-  if (g_launched && cudaEventQuery(g_done) == cudaErrorNotReady) { ++g_busy; return 0; }
-  if (g_launched && g_timing) {                    // the evaluation that just finished (timed every 16th)
-    float ms; if (cudaEventElapsedTime(&ms, g_t0e, g_t1e) == cudaSuccess) { g_eval_ms += ms; g_eval_ms_max = std::max(g_eval_ms_max, (double)ms); ++g_timed; }
+static int runtime_tick(Runtime& r) {
+  if (!r.ge) return 0;
+  ++r.ticks;
+  if (r.launched && cudaEventQuery(r.done) == cudaErrorNotReady) { ++r.busy; return 0; }
+  if (r.launched && r.timing) {                    // the evaluation that just finished (timed every 16th)
+    float ms; if (cudaEventElapsedTime(&ms, r.t0e, r.t1e) == cudaSuccess) { r.eval_ms += ms; r.eval_ms_max = std::max(r.eval_ms_max, (double)ms); ++r.timed; }
   }
-  if (!g_flat && g_notice) {
-    const u64 n = *g_notice;
-    if (n & 1) { ++g_odd; return 0; }
-    if (n == g_seen) { ++g_same; return 0; }
-    g_seen = n;
+  if (!r.flat && r.notice) {
+    const u64 n = *r.notice;
+    if (n & 1) { ++r.odd; return 0; }
+    if (n == r.seen) { ++r.same; return 0; }
+    r.seen = n;
   }
-  const bool timed = g_timing && (g_launched % 16 == 0);
-  if (timed) cudaEventRecord(g_t0e, g_st);
-  if (cudaGraphLaunch(g_ge, g_st) != cudaSuccess) return -1;
-  if (timed) cudaEventRecord(g_t1e, g_st);
-  cudaEventRecord(g_done, g_st);
-  ++g_launched;
+  const bool timed = r.timing && (r.launched % 16 == 0);
+  if (timed) cudaEventRecord(r.t0e, r.st);
+  if (cudaGraphLaunch(r.ge, r.st) != cudaSuccess) return -1;
+  if (timed) cudaEventRecord(r.t1e, r.st);
+  cudaEventRecord(r.done, r.st);
+  ++r.launched;
   return 1;
 }
 // The device mailbox of local slot `slot` (spec 5.3 layout): the validator's ordering module reads it on the card to
 // build the slot's signed WORM section on its vote (TC_WORM_GUARD slice 4), with no host copy.
-extern "C" void* worm_device_mailbox(int slot) { return slot >= 0 && slot < g_bank.S ? (void*)(g_bank.mb + slot) : nullptr; }
-extern "C" int worm_mailbox(int slot, Mailbox* out) {
-  if (slot < 0 || slot >= g_bank.S) return 1;
-  const volatile Mailbox* q = g_bank.mirror + slot;
+static void* runtime_device_mailbox(Runtime& r, int slot) { return slot >= 0 && slot < r.bank.S ? (void*)(r.bank.mb + slot) : nullptr; }
+static int runtime_mailbox(Runtime& r, int slot, Mailbox* out) {
+  if (slot < 0 || slot >= r.bank.S) return 1;
+  const volatile Mailbox* q = r.bank.mirror + slot;
   for (int tries = 0; tries < 1000; tries++) {
     const u64 a = q->seq; if (a & 1) continue;
     memcpy(out, (const void*)q, sizeof(Mailbox));
@@ -556,18 +565,58 @@ extern "C" int worm_mailbox(int slot, Mailbox* out) {
   }
   return 2;
 }
-extern "C" int worm_stats(char* buf, int n) {
-  cuCtxSetCurrent(g_ctx);
-  Meta m{}; if (g_bank.S) cudaMemcpyAsync(&m, g_bank.arena, sizeof m, cudaMemcpyDeviceToHost, g_st), cudaStreamSynchronize(g_st);
-  const double el = now() - g_t0;
+static int runtime_stats(Runtime& r, char* buf, int n) {
+  cuCtxSetCurrent(r.ctx);
+  Meta m{}; if (r.bank.S) cudaMemcpyAsync(&m, r.bank.arena, sizeof m, cudaMemcpyDeviceToHost, r.st), cudaStreamSynchronize(r.st);
+  const double el = now() - r.t0;
   return snprintf(buf, n, "{\"S\":%d,\"seconds\":%.2f,\"ticks\":%llu,\"launched\":%llu,\"busy\":%llu,\"same_commit\":%llu,\"odd\":%llu,"
                   "\"evals_per_s\":%.1f,\"eval_ms_mean\":%.4f,\"eval_ms_max\":%.4f,\"timed\":%llu,"
                   "\"slot0\":{\"evals\":%llu,\"fresh\":%llu,\"invalid\":%llu,\"stale\":%llu,\"reoffers\":%llu,\"out_seq\":%llu,\"last_seq\":%llu},\"model\":\"%s\"}",
-                  g_bank.S, el, g_ticks, g_launched, g_busy, g_same, g_odd, g_launched / std::max(el, 1e-9),
-                  g_timed ? g_eval_ms / g_timed : 0.0, g_eval_ms_max, g_timed, m.evals, m.fresh_evals, m.invalid, m.stale, m.reoffers, m.out_seq, m.last_seq,
-                  g_bank.hashes.empty() ? "" : g_bank.hashes[0].c_str());
+                  r.bank.S, el, r.ticks, r.launched, r.busy, r.same, r.odd, r.launched / std::max(el, 1e-9),
+                  r.timed ? r.eval_ms / r.timed : 0.0, r.eval_ms_max, r.timed, m.evals, m.fresh_evals, m.invalid, m.stale, m.reoffers, m.out_seq, m.last_seq,
+                  r.bank.hashes.empty() ? "" : r.bank.hashes[0].c_str());
 }
-extern "C" void worm_stop() { if (g_ge) { cuCtxSetCurrent(g_ctx); cudaStreamSynchronize(g_st); } }
+static void runtime_stop(Runtime& r) { if (r.ge) { cuCtxSetCurrent(r.ctx); cudaStreamSynchronize(r.st); } }
+// Everything the runtime made in the chain's context, after its last evaluation finished: a runtime that stays loaded
+// in a process that outlives its validator holds nothing (and no graph that names the validator's unloaded view kernel).
+static void runtime_free(Runtime& r) {
+  if (r.ctx) cuCtxSetCurrent(r.ctx);
+  if (r.st) cudaStreamSynchronize(r.st);
+  if (r.ge) cudaGraphExecDestroy(r.ge);
+  for (cudaEvent_t e : {r.done, r.t0e, r.t1e}) if (e) cudaEventDestroy(e);
+  if (r.st) cudaStreamDestroy(r.st);
+  Bank& b = r.bank;
+  for (void* p : {(void*)b.arena, (void*)b.ar, (void*)b.mb, (void*)b.raw, (void*)b.views, (void*)b.owners, (void*)b.models})
+    if (p) cudaFree(p);
+  if (b.mirror) cudaFreeHost(b.mirror);
+  r = Runtime{};
+}
+
+extern "C" void* worm_create(void* ctx, const char* const* models, int S, const uint32_t* owners, void* view_fn,
+                             const volatile u64* notice, int flags, int* status) {
+  Runtime* r = new Runtime;
+  const int e = runtime_init(*r, ctx, models, S, owners, view_fn, notice, flags);
+  if (status) *status = e;
+  if (e) { runtime_free(*r); delete r; return nullptr; }
+  return r;
+}
+extern "C" int worm_tick_of(void* r) { return r ? runtime_tick(*static_cast<Runtime*>(r)) : 0; }
+extern "C" void* worm_device_mailbox_of(void* r, int slot) { return r ? runtime_device_mailbox(*static_cast<Runtime*>(r), slot) : nullptr; }
+extern "C" int worm_mailbox_of(void* r, int slot, Mailbox* out) { return r ? runtime_mailbox(*static_cast<Runtime*>(r), slot, out) : 1; }
+extern "C" int worm_stats_of(void* r, char* buf, int n) { return r ? runtime_stats(*static_cast<Runtime*>(r), buf, n) : 0; }
+extern "C" void worm_destroy(void* r) { if (r) { runtime_free(*static_cast<Runtime*>(r)); delete static_cast<Runtime*>(r); } }
+
+// The single runtime of a process of its own (the API before worm_create).
+static Runtime g_runtime;
+extern "C" int worm_init(void* ctx, const char* const* models, int S, const uint32_t* owners, void* view_fn,
+                         const volatile u64* notice, int flags) {
+  return runtime_init(g_runtime, ctx, models, S, owners, view_fn, notice, flags);
+}
+extern "C" int worm_tick() { return runtime_tick(g_runtime); }
+extern "C" void* worm_device_mailbox(int slot) { return runtime_device_mailbox(g_runtime, slot); }
+extern "C" int worm_mailbox(int slot, Mailbox* out) { return runtime_mailbox(g_runtime, slot, out); }
+extern "C" int worm_stats(char* buf, int n) { return runtime_stats(g_runtime, buf, n); }
+extern "C" void worm_stop() { runtime_stop(g_runtime); }
 
 #ifndef WORM_LIB
 // ---------------- CLI ----------------

@@ -371,9 +371,10 @@ def header(genesis, kind, account, nonce, session, body_size):
             struct.pack('<QQII', nonce, session, body_size, 0))
 
 
-def trade_signed(genesis, account, session, nonce, op, side, price, qty, target):
-    """The 168 signed bytes of a limit (op 1) or cancel (op 2)."""
-    body = TRADE_BODY.pack(0, op, side, 0, MARKET, account, price, qty, 0, nonce, target, 0, 0, 0)
+def trade_signed(genesis, account, session, nonce, op, side, price, qty, target, pad=0):
+    """The 168 signed bytes of a limit (op 1) or cancel (op 2). `pad`: a limit's capped range, lo | (T - hi) << 16
+    (docs/markets.md, "Capped ranges"; 0 is [0, T], today's order, bit for bit)."""
+    body = TRADE_BODY.pack(0, op, side, 0, MARKET, account, price, qty, pad, nonce, target, 0, 0, 0)
     return header(genesis, TRADE, account, nonce, session, 64) + body
 
 

@@ -369,11 +369,20 @@ template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN void init(State<R,S,H>& s, const Genesis<R>& genesis, uint32_t market) {
   static_assert(R && R <= ACCOUNTS && S && H, "nonempty prototype storage and valid account indices");
   s = {};
+#if TC_UNIFIED
+  // The unified engine (contract 14.2): empty (no rows, sections or directory) with the genesis flag; the opening
+  // writes the rest. `chain`: the chain's market id (contract 14.1). Its kept trees start rebuilt.
+  uni::engine_init(&s.market, genesis.test_faucet);
+  s.chain = market;
+  uni::kept_reset(s.kept);
+#else
   market_init(&s.market, market);
+#endif
   // A Falcon-512 public key starts with its header byte 9 (committee.cuh configure); a keyless slot is all zero.
   for (uint32_t a = 0; a < R; ++a) s.roots[a].keyed = genesis.keys[a][0] == 9;
   s.deprecated = genesis.deprecated;
-#if TC_SPOT
+#if TC_UNIFIED
+#elif TC_SPOT
   {
     // The spot market's genesis (Genesis above): each root's base and quote, both totals, the grid, the faucet flag.
     uint64_t base = 0, quote = 0;
@@ -410,7 +419,8 @@ TC_FN void init(State<R,S,H>& s, const Genesis<R>& genesis, uint32_t market) {
 #if TC_WORM_GUARD
   worm::table_init(s.worm);  // no slot assigned (assignment: the sink's tc_live_sink_worm_assign before any range)
 #endif
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
+  // (A unified chain's bank is closed by engine_init until its opening: worm/worm_vm_unified.cuh.)
   // No funds, allocations or parameters until the opening's (tc_live_sink_worm_vm_open): every v2 request is refused.
   tc_worm::coreb::init(s.worm_vm, genesis.id, market);
   s.worm_vm_margin_bps = 10000;

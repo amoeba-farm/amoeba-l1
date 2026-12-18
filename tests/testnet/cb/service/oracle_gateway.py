@@ -44,6 +44,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -201,14 +202,18 @@ def apply_import(market, position, request):
             market.settlement = dict(phase=1, source=0, n=n, value=0, k=0, s=0)
         else:
             market.settlement = dict(phase=2, source=source, n=n, value=value, k=book.k, s=book.s)
-            # Every account's payout (net x per lot), kept for the account views; the rule's own check: cash conserved.
-            market.payouts = {a: net * book.s for a, (net, _) in enumerate(before) if net}
+            # Cash movement includes capped tails and the pool's side of them. Exclude the line repayment.
+            repaid = lent - book.short_d
+            market.payouts = {}
+            for a, (net, cash) in enumerate(before):
+                payout = book.rows[a][1] - cash + (repaid if a == book.credit_owner else 0)
+                if net or payout:
+                    market.payouts[a] = payout
             total_before = sum(c for _, c in before)
             total_after = sum(r[1] for r in book.rows)
             # With a credit line (section 2.5) the owner's row gives the line back: the total falls by L, or by the
             # owner's whole payout P when that is short of L (then D = L - P).
-            given = lent - book.short_d
-            if total_before - given != total_after or total_after != book.total or any(r[0] for r in book.rows) or \
+            if total_before - repaid != total_after or total_after != book.total or any(r[0] for r in book.rows) or \
                     any(r[1] < 0 for r in book.rows):
                 raise RuntimeError(f'position {position}: the settlement does not conserve cash or leaves a position')
     return dict(kind='close' if op == OP_CLOSE else 'settle', status=status, reason=reason, fills=fills,
@@ -235,10 +240,21 @@ def apply_mark(market, position, n, value):
     if book.pos != position:
         raise RuntimeError(f'reader position {book.pos} differs from the chain position {position}')
     reason = 14 if book.phase else table.mark_reason(n)           # 14: MARKET_CLOSED (settle.cuh)
+    # Worm VM v2's certified mark (chain_auth.cuh, TC_WORM_VM): only an oracle position above the bank's mark index
+    # replaces it, the bank's index rising with each import taken. The bank carries the index across every term end
+    # (worm_vm_section words), a re-anchor too, while a re-anchored chain's oracle rows are numbered from 0 again: the
+    # card refuses those imports (MARK_NOT_NEWER) until they pass it, and so must this replay, or every one is an
+    # outcome-mismatch (card run 3 on 12 December: index 28 carried, 16 and 27 refused, 39 taken).
+    vm = getattr(market, 'worm_vm', None)
+    vm_n = int(getattr(vm, 'mark_n', 0) or 0) if vm is not None else 0
+    if not reason and vm_n and n <= vm_n:
+        reason = MARK_NOT_NEWER
     tick = 0
     if not reason:
         tick = oracle_tick(book, value)
         table.set_mark(tick, n, position)
+        if vm is not None:
+            vm.mark_n = n
     return dict(kind='mark', status=1 if reason else 0, reason=reason, fills=0, filled=0, rested=0, notional=tick)
 
 
@@ -247,6 +263,39 @@ def oracle_mark(market):
     table = market.worm[0] if getattr(market, 'worm', None) is not None else getattr(market, 'mark_table', None)
     m = table.mark if table is not None else None
     return None if m is None else dict(tick=m.tick, n=m.n, position=m.position)
+
+
+# ---- the price rows' base on a re-anchored chain (tensor-oracle-svc --price-base) ---------------------------------
+# A re-anchored opening carries the worm VM bank's mark index (worm_vm_section words `mark_n`: 5729 on RAMX, 5716 on
+# NANDX at the loss of 11 December), and the card refuses every price import at or below it (chain_auth.cuh TC_WORM_VM:
+# MARK_NOT_NEWER), while a new chain's services number their price rows from its oracle position, about 0. The worm
+# table's mark starts absent each term, so the house worm omitted every quote until the rows passed the index (about
+# 1.7 hours at a 1 s feed on 12 December). With a base, n = base + the oracle position: the chain's first term's
+# carried index + 1, the same for the chain's four services and for the life of the chain (PRICE_BASE_FILE in the
+# chain's oracle folder). The card takes the first price import; the replay (apply_mark) takes it too.
+PRICE_BASE_FILE = 'price-base'
+
+
+def carried_mark_n(manifest, market):
+    """The worm VM bank's mark index a term's opening carries (its manifest's `worm_vm` section, the words' `mark_n`:
+    the card's s.worm_vm_mark_n at its open), 0 when it carries no bank. ValueError (worm_vm_section.Refused) for a
+    section no installer takes: the card refuses that opening too."""
+    section = (manifest or {}).get('worm_vm')
+    if not section:
+        return 0
+    import worm_vm_section as WVS          # pinned/bundle/driver: plain hashlib and struct
+    return int(WVS.decode(bytes.fromhex(section), market)['words']['mark_n'])
+
+
+def services_ran(cdir):
+    """Whether any of a chain's four services ran in `cdir` (tensor-oracle-svc's `earlier`: a note or an import in its
+    outbox, a batch in its store)."""
+    for v in range(4):
+        d = Path(cdir) / f'v{v}'
+        if any((d / 'outbox').glob('notes-*.bin')) or any((d / 'outbox').glob('import-*.bin')) or \
+                any(p for p in (d / 'batches').glob('*') if not p.suffix):
+            return True
+    return False
 
 
 # ---- the market's definition ---------------------------------------------------------------------------------------
@@ -307,6 +356,8 @@ def wall_of(d, log_t):
     clock = d.get('clock', 'host')
     if clock == 'host':
         return int(log_t)
+    if clock.startswith('test-offset:'):
+        return int(log_t) - int(Path(clock.partition(':')[2]).read_text())
     _, w0, l0, speed = clock.split(':')
     return -(-(int(w0) + (int(log_t) * 1000 - int(l0)) // int(speed)) // 1000)
 
@@ -318,6 +369,8 @@ def log_time(d, wall=None):
     clock = d.get('clock', 'host')
     if clock == 'host':
         return int(wall)
+    if clock.startswith('test-offset:'):
+        return int(wall) + int(Path(clock.partition(':')[2]).read_text())
     _, w0, l0, speed = clock.split(':')
     return (int(l0) + (int(wall * 1000) - int(w0)) * int(speed)) // 1000
 
@@ -333,7 +386,7 @@ def board_files(directory):
             continue
         if b.get('schema') == 'amoeba.l1.board.v1':
             quarters = out.setdefault(b['product'], {})
-            q = b.get('quarter')
+            q = 'weekly' if b.get('schedule') == 'weekly' else b.get('quarter')
             if not q:
                 raise SystemExit(f'--oracle-boards: {f} names no quarter')
             if q in quarters:
@@ -369,6 +422,31 @@ def adopt_board(directory, product, d, board, now):
     if not d.get('test_users') and d.get('clock', 'host') == 'host':
         d.update(t0=now, live_since=now)
     return True
+
+
+def weekly_definition(directory, boards, clock):
+    import weekly as WK
+    board = (boards or {}).get('AMBA', {}).get('weekly')
+    if not board:
+        raise TermsMismatch('AMBA-WK needs amba.heads.weekly.json')
+    data = json.loads(board.read_bytes())
+    sources = data.get('sources', [])
+    f = sources[0].get('fetch', {}) if len(sources) == 1 else {}
+    if (data.get('base') != 50 or not data.get('locked') or f.get('kind') != 'l1-spot'
+            or str(f.get('market')).upper() not in ('5', 'L1-5', 'AMBA') or f.get('window_s') != WK.TILE):
+        raise TermsMismatch('AMBA weekly requires base 50 and its single market 5 spot tile source')
+    path = Path(directory) / 'amba-weekly.json'
+    if path.exists():
+        d = json.loads(path.read_bytes())
+        if d['board_sha256'] != hashlib.sha256(board.read_bytes()).hexdigest():
+            raise TermsMismatch('the running AMBA weekly chain has a different board')
+        return d
+    now = log_time(clock)
+    d = dict(market=6, product='AMBA', schedule='weekly', expiry=WK.first_expiry(now), t0=now,
+             base=WK.BASE, terms=[0, WK.VPT, 1], clock=clock.get('clock', 'host'), scenario='live')
+    adopt_board(directory, 'AMBA', d, board, now)
+    durable_replace(path, json.dumps(d).encode(), 0o644)
+    return d
 
 
 def market_spec(item):
@@ -437,6 +515,10 @@ def definitions(directory, symbols, terms, test=None, live=False, boards=None):
             anchor = next_quarter(wall)
             log_now = anchor - int(test['expiry_in_s']) * speed
             clock = f"test:{wall * 1000}:{log_now * 1000}:{speed}"
+            if test.get('clock'):
+                clock = test['clock']
+                log_now = log_time(test, wall)
+                anchor = next_quarter(log_now)
             scenario = test.get('scenario', 'oracle')
             if test.get('users'):
                 extra['test_users'] = test['users']
@@ -610,8 +692,9 @@ class ChainOracle:
         # the contract's live value in their ring files as oracle price rows (op 5) and the leader's imports them
         # (tensor_model::pipe::Pipe::price_row), each validator's on its own host like the close and the settle.
         args = getattr(chain, 'args', None)
-        self.prices = bool(getattr(args, 'oracle_mark', False)) and self.live
+        self.prices = self.live and (getattr(chain, 'weekly', False) or bool(getattr(args, 'oracle_mark', False)))
         self.price_max_age = getattr(args, 'oracle_mark_max_age', None)
+        self.price_base = None      # the running chain's price row base (chain_price_base); None: no price rows
         self.reference = None       # what make-log printed: the rows the whole log gives (stand-in checks)
         self.stopping = False
         self.remote_services = None # multihost.Services, for the validators on other hosts (--roster)
@@ -708,7 +791,7 @@ class ChainOracle:
             return
         if not self.binary:
             raise RuntimeError('the oracle needs --oracle-service (tensor-oracle-svc)')
-        d = self.d
+        d = json.loads((self.dir / 'amba-weekly.json').read_bytes()) if getattr(self.c, 'weekly', False) else self.d
         out = subprocess.run([str(self.binary), 'make-log', str(self.log_path) + '.tmp', '--product', d['product'],
                               '--market', str(d['market']), '--t0', str(d['t0']), '--expiry', str(d['expiry']),
                               '--terms', ','.join(map(str, d['terms'])), '--scenario', d.get('scenario', 'oracle'),
@@ -948,6 +1031,7 @@ class ChainOracle:
             (cdir / 'pipe.conf').write_text('\n'.join(conf) + '\n')
             self.feed = (cdir / 'feed.bin').open('ab', buffering=0)
             self.feed_positions = self.last_feed_position(cdir / 'feed.bin')
+            self.price_base = self.chain_price_base(term, cdir) if self.prices else None
             if self.d.get('quarter_start') and log_time(self.d) < int(self.d['t0']):
                 self.pending = (chain_hex, cdir, accounts, weights, quorum, remote)
                 self.log('oracle-waits-for-quarter', chain=chain_hex[:16], quarter=self.d.get('quarter'),
@@ -959,6 +1043,70 @@ class ChainOracle:
                 self.ready.set()
                 return
             self.launch(chain_hex, cdir, accounts, weights, quorum, remote)
+
+    def first_manifest(self, term):
+        """(number, manifest) of the chain's first term, the one whose opening the chain began with: `term` itself when
+        its genesis is the chain id (a chain's first term: a new chain, a re-anchored one too), else the market's term
+        folder whose genesis is the running chain's id (manifests name `genesis` and `chain_id` in their first lines:
+        only that one is read whole). (None, None) when no folder has it."""
+        if term.genesis == term.chain:
+            return term.number, term.manifest
+        want = term.chain.hex().encode()
+        root = getattr(self.c, 'root', None)
+        for d in sorted((root / 'terms').glob('[0-9]*')) if root is not None else ():
+            path = d / 'genesis' / 'manifest.json'
+            try:
+                with open(path, 'rb') as f:
+                    head = f.read(4096)
+            except OSError:
+                continue
+            found = re.search(rb'"genesis": "([0-9a-f]{64})"', head)
+            if found is None or found.group(1) == want:
+                try:
+                    manifest = json.loads(path.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                if manifest.get('genesis', '').encode() == want:
+                    return int(d.name), manifest
+        return None, None
+
+    def chain_price_base(self, term, cdir):
+        """The running chain's price row base (tensor-oracle-svc --price-base; tensor_model::pipe::Pipe::price_base):
+        the mark index its first term's opening carries + 1, so its first price import is above it (the card's
+        MARK_NOT_NEWER rule; apply_mark the replay's), else 0 (a chain whose opening carries no bank or index 0: rows
+        numbered as before). Decided at the chain's first start here and kept in the chain's folder (PRICE_BASE_FILE):
+        every restart and later term of the chain gives its four services the same base. A chain whose services ran
+        before the file existed numbered its rows from 0 and keeps 0, as each service does (tensor-oracle-svc
+        price_base). An unreadable file stops the chain's oracle (RuntimeError, oracle-error): a guess could give the
+        services another base than the rows they posted."""
+        path = Path(cdir) / PRICE_BASE_FILE
+        try:
+            text = path.read_text()
+        except FileNotFoundError:
+            text = None
+        if text is not None:
+            try:
+                return int(text.strip())
+            except ValueError:
+                raise RuntimeError(f'{path}: not a price base ({text[:40]!r})') from None
+        number, carried, why = None, 0, None
+        if services_ran(cdir):
+            why = 'the chain\'s services ran before the base existed: its rows are numbered from 0'
+        else:
+            number, manifest = self.first_manifest(term)
+            if manifest is None:
+                number, manifest = term.number, term.manifest
+                why = 'the chain\'s first term was not found: the running term\'s carried index'
+            try:
+                carried = carried_mark_n(manifest, self.c.market_id)
+            except ValueError as error:
+                self.log('oracle-price-base-error', chain=term.chain.hex()[:16], term=number, error=repr(error)[:200])
+                carried = 0
+        base = carried + 1 if carried else 0
+        durable_replace(path, f'{base}\n'.encode(), 0o644)
+        self.log('oracle-price-base', chain=term.chain.hex()[:16], base=base, carried=carried, term=number,
+                 **({'why': why} if why else {}))
+        return base
 
     def launch_when_due(self):
         """Wait for the log's clock to reach t0 (the quarter's start), then start the services of the chain the last
@@ -1002,6 +1150,9 @@ class ChainOracle:
                 command += ['--price-rows']
                 if self.price_max_age is not None:
                     command += ['--price-max-age', str(int(self.price_max_age))]
+                if self.price_base:
+                    # The chain's base (chain_price_base): the same for the four, for the life of the chain.
+                    command += ['--price-base', str(int(self.price_base))]
             if v in remote:     # beside its validator, on its host (the same binary path there)
                 self.procs[v] = self.remote().start(f'oracle-m{self.c.market_id}-v{v}', remote[v], command,
                                                     cwd='{oracle}', mirrors=[self.mirror(cdir, v)],
@@ -1014,7 +1165,8 @@ class ChainOracle:
                                                          if isinstance(p, subprocess.Popen)]))
         self.log('oracle-services', chain=chain_hex[:16], quorum=quorum, weights=weights,
                  accounts={v: e['account'] for v, e in accounts.items()}, expiry=self.d['expiry'],
-                 clock=self.d.get('clock', 'host'), hosts={v: h for v, h in remote.items()} or None)
+                 clock=self.d.get('clock', 'host'), hosts={v: h for v, h in remote.items()} or None,
+                 priceBase=self.price_base)
         if not self.pumps:
             self.pumps = [threading.Thread(target=self.pump, args=(v,), name=f'oracle-pump-{self.c.symbol}-{v}',
                                            daemon=True) for v in range(4)]
@@ -1081,6 +1233,18 @@ class ChainOracle:
                     for request in self.unframed((box / name).read_bytes()):
                         what = 'oracle-note' if name.startswith('notes-') else 'oracle-import'
                         account = struct.unpack_from('<I', request, 72)[0] if what == 'oracle-note' else None
+                        if getattr(self.c, 'weekly', False) and name.startswith(f'import-{OP_SETTLE}-'):
+                            import weekly
+                            row = import_row(request)
+                            # A crash can leave an already committed outbox file unmarked.
+                            # Its archived record proves it was paid under the previous terms.
+                            if any((r['source'], r['n'], r['value']) == row[2:]
+                                   for w in term.manifest.get('past_weeks', []) for r in [w['settlement']]):
+                                continue
+                            expected = weekly.settlement_value(self.c)
+                            if row[2] != 0 or row[4] != expected:
+                                raise ValueError(f'weekly settlement disagrees with the five spot tiles: '
+                                                 f'oracle {row[4]} (source {row[2]}), spot {expected}')
                         try:
                             self.submit_one(account, request, what, tries=PRICE_TRIES if price else 1_000_000)
                         except Refused as refused:
@@ -1313,6 +1477,11 @@ class ChainOracle:
                     oracleTime=lead.get('oracleTime') if lead else None, rows=lead.get('rows') if lead else [],
                     imports=lead.get('imports') if lead else [], feedPosition=self.feed_positions,
                     running={v: p.poll() is None for v, p in self.procs.items()}, errors=self.errors[-5:],
+                    # The chain's price row base (chain_price_base) and whether every service runs on it (a service
+                    # binary from before --price-base shows none: it numbers from 0 whatever it is given).
+                    priceBase=self.price_base,
+                    priceBaseAgreed=(all(s and s.get('priceBase') == (self.price_base or 0) for s in services)
+                                     if services and self.price_base is not None else None),
                     # A quarter's market listed before its quarter: its services start at t0 (start, launch_when_due).
                     startsAt=int(self.d['t0']), waitingForQuarter=self.pending is not None)
 
@@ -1418,6 +1587,8 @@ def config_programs(hub):
     """/v1/config programs.oracle: the oracle's identity on the L1: the hash of the markets' definitions (the lists'
     genesis inputs), or None when no oracle runs."""
     path = getattr(hub, 'oracle_dir', None)
-    if not path or not (Path(path) / 'markets.json').exists():
+    if not path:
         return None
-    return 'l1-lists:' + hashlib.sha256((Path(path) / 'markets.json').read_bytes()).hexdigest()[:32]
+    definitions = [Path(path) / name for name in ('markets.json', 'amba-weekly.json')]
+    pieces = [p.read_bytes() for p in definitions if p.exists()]
+    return 'l1-lists:' + hashlib.sha256(b'\0'.join(pieces)).hexdigest()[:32] if pieces else None

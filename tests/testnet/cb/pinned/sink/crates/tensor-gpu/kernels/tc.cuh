@@ -60,15 +60,35 @@ __device__ inline void lap(unsigned k) {
 
 #include "tc/switches_slices.cuh"
 #include "tc/switches_core_b.cuh"
+#if TC_UNIFIED_WORM_VM
+// The engine's worm (tc/unified_worm.cuh): the Core B embedding of Worm VM v2 (crates/tensor-gpu/worm_vm, the pinned
+// copy of crates/tensor-gpu/kernels/worm_vm) outside namespace tc, at protocol/auth.cuh's sizes: the tick's working book
+// holds the whole order pool and the state arena every registered worm at its tier's largest state.
+#ifndef TC_MARKET_ORDERS
+#define TC_MARKET_ORDERS 4096
+#endif
+#ifndef TC_WORM_VM_BOOK
+#define TC_WORM_VM_BOOK TC_MARKET_ORDERS
+#endif
+#ifndef TC_WORM_VM_STATE_BYTES
+#define TC_WORM_VM_STATE_BYTES (80u * 16384u)
+#endif
+#include "../worm_vm/coreb/coreb.cuh"
+#endif
 namespace tc {
 
 #include "tc/types.cuh"
 #include "tc/sha256.cuh"
 // ---- The market -------------------------------------------------------------
 
+#if TC_UNIFIED
+// The unified engine (switches_core_b.cuh TC_UNIFIED): its rows, sections, rules and checks, in place of the market's.
+#include "tc/unified.cuh"
+#else
 #if TC_MARKET_TRANSFER
 #include "transfer.cuh"
 #endif
 #include "tc/market.cuh"
 #include "tc/events.cuh"
+#endif
 }  // namespace tc

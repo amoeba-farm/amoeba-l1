@@ -103,6 +103,37 @@ TC_FN uint32_t row_account(const volatile RingRow& row) {
 TC_FN void set_row_account(RingRow& row, uint32_t account) {
   for (unsigned i = 0; i < 4; ++i) row.reserved[i] = uint8_t(account >> (8 * i));
 }
+#if TC_UNIFIED_INGRESS
+// A unified chain's ring row is the import body, field for field (contract 14.7): market, op, source = side, n =
+// target, value = reserved[0], reserved bytes 0..4 account, 4..8 price, 8..16 nonce, 16..24 reserved[1], 24..32
+// reserved[2], 32..40 zero. The key is (market, op, n); every other field must be equal (MATCH), else MISMATCH.
+TC_FN void unified_row_reserved(const TxVector& tx, uint8_t out[40]) {
+  for (unsigned i = 0; i < 40; ++i) out[i] = 0;
+  for (unsigned i = 0; i < 4; ++i) { out[i] = uint8_t(tx.account >> (8 * i)); out[4 + i] = uint8_t(tx.price >> (8 * i)); }
+  for (unsigned i = 0; i < 8; ++i) {
+    out[8 + i] = uint8_t(tx.nonce >> (8 * i));
+    out[16 + i] = uint8_t(tx.reserved[1] >> (8 * i));
+    out[24 + i] = uint8_t(tx.reserved[2] >> (8 * i));
+  }
+}
+static __device__ __noinline__ RingCheck ring_check_unified(const Ring* ring, const TxVector& tx) {
+  if (!ring) return RING_ABSENT;
+  uint8_t want[40];
+  unified_row_reserved(tx, want);
+  const volatile Ring* r = ring;
+  uint64_t published = r->published;
+  __threadfence();
+  uint64_t first = published > RING_ROWS ? published - RING_ROWS : 0;
+  for (uint64_t i = published; i > first; --i) {  // newest first
+    const volatile RingRow& row = r->rows[(i - 1) % RING_ROWS];
+    if (row.market != tx.market || row.op != tx.op || row.n != tx.target) continue;
+    bool same = row.value == tx.reserved[0] && row.source == tx.side && !row.pad[0] && !row.pad[1];
+    for (unsigned k = 0; k < 40; ++k) same = same && row.reserved[k] == want[k];
+    return same ? RING_MATCH : RING_MISMATCH;
+  }
+  return RING_ABSENT;
+}
+#endif
 static __device__ __noinline__ RingCheck ring_check(const Ring* ring, uint32_t market, uint8_t op, uint64_t n,
                                                     uint64_t value, uint8_t source, uint32_t account) {
   if (!ring) return RING_ABSENT;
@@ -195,6 +226,15 @@ TC_FN bool parse_import(const uint8_t* bytes, uint32_t length, TxVector& tx, uin
   tx.nonce = le64(b + 24); tx.target = le64(b + 32);
   for (unsigned i = 0; i < 3; ++i) tx.reserved[i] = le64(b + 40 + 8 * i);
   bool known = tx.op == OP_CLOSE || tx.op == OP_SETTLE;
+#if TC_UNIFIED_INGRESS
+  // The unified engine's imports (contract 4): its own rules decide each (an op it does not take is UNKNOWN_OP there).
+  known = known || tx.op == OP_ORACLE_PRICE || tx.op == 7 || tx.op == 8 || tx.op == 9 || tx.op == 20 || tx.op == 21 ||
+          tx.op == 22;
+#if TC_UNIFIED_SPOT_HOUSE
+  // The spot house's line and target (contract 21.3): ring rows like every unified import's (14.7).
+  known = known || tx.op == 40 || tx.op == 41;
+#endif
+#endif
 #if TC_MAKER_SLOTS || TC_WORM_GUARD
   // TC_WORM_GUARD: the oracle mark, the worm guard's reference while the book is not two-sided (worm.cuh Mark).
   known = known || tx.op == OP_ORACLE_PRICE;
@@ -211,8 +251,14 @@ TC_FN bool parse_import(const uint8_t* bytes, uint32_t length, TxVector& tx, uin
   return known && tx.market == market;
 }
 // What the ring row says about this import row: value and source as the row carries them.
+#if TC_UNIFIED_INGRESS
+// (Contract 14.7: the body's own reserved[0] and side, whatever the op; ring_check_unified compares the rest.)
+TC_FN uint64_t row_value(const TxVector& tx) { return tx.reserved[0]; }
+TC_FN uint8_t row_source(const TxVector& tx) { return tx.side; }
+#else
 TC_FN uint64_t row_value(const TxVector& tx) { return tx.op == OP_CLOSE ? 0 : tx.reserved[0]; }
 TC_FN uint8_t row_source(const TxVector& tx) { return tx.op == OP_SETTLE ? tx.side : 0; }
+#endif
 
 static __device__ __noinline__ void put_le_bytes(uint8_t* p, uint64_t v, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) p[i] = uint8_t(v >> (8 * i));
@@ -223,11 +269,23 @@ static __device__ __noinline__ uint32_t import_request(uint8_t* out, const uint8
   for (unsigned i = 0; i < 32; ++i) { out[i] = AUTH_DOMAIN[i]; out[32 + i] = genesis[i]; }
   put_le_bytes(out + 64, IMPORT_KIND, 4); put_le_bytes(out + 68, row.market, 4); put_le_bytes(out + 96, 64, 4);
   uint8_t* b = out + 104;
+#if TC_UNIFIED_INGRESS
+  // Contract 14.7: the body is the ring row's fields one to one (the service posts zero where an op uses none).
+  b[0] = VERSION; b[1] = row.op; b[2] = row.source;
+  put_le_bytes(b + 4, row.market, 4);
+  for (unsigned i = 0; i < 8; ++i) {
+    if (i < 4) { b[8 + i] = row.reserved[i]; b[12 + i] = row.reserved[4 + i]; }
+    b[24 + i] = row.reserved[8 + i]; b[48 + i] = row.reserved[16 + i]; b[56 + i] = row.reserved[24 + i];
+  }
+  put_le_bytes(b + 32, row.n, 8);
+  put_le_bytes(b + 40, row.value, 8);
+#else
   b[0] = VERSION; b[1] = row.op; b[2] = row.op == OP_SETTLE ? row.source : 0;
   put_le_bytes(b + 4, row.market, 4);
   put_le_bytes(b + 8, row_account(row), 4);  // an oracle payout's payee; 0 in every other row
   put_le_bytes(b + 32, row.n, 8);
   if (row.op != OP_CLOSE) put_le_bytes(b + 40, row.value, 8);
+#endif
   return IMPORT_BYTES;
 }
 

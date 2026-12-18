@@ -5,12 +5,14 @@ on_proof), committing and replaying replies in chain position order (commit), re
 
 The methods are Chain's, moved here unchanged: they run with `self` a service.Chain.
 """
+import collections
 import hashlib
 import heapq
 import itertools
 import json
 import os
 import random
+import re
 import socket
 import struct
 import threading
@@ -21,7 +23,8 @@ from service_wire import (
     ALREADY_EXECUTED, APPLIED, BUSY, BUSY_RETRY_S, BUSY_TAG, cash_signed, CERT_TAG, chain_outcome, COMPACT_HEADER,
     COMPACT_REPLY_TAG, COMPACT_ROW, FRAME_HEADER, KEY_PART, OP_DEPOSIT, OP_WITHDRAW, OPEN, OPEN_REFUSED_NOT_TAKEN,
     ORPHAN_KEEP_S, OUTCOME_FIELDS, OVERTAKEN_S, PENDING_KEYS, REPAIR_AFTER_S, repair_probe, REPLY_ROWS,
-    REPLY_WAIT_S, RESEND_AFTER_S, RESENDS, RETRY, RING_KEEP_RANGES, RING_KEEP_S, RING_PRUNE_PLACED, ROLLOVER_MARGIN,
+    REPLY_WAIT_S, RESEND_AFTER_S, RESENDS, resendable, RETRY, RING_KEEP_RANGES, RING_KEEP_S, RING_PRUNE_PLACED,
+    ROLLOVER_MARGIN,
     submission, trade_signed, UNPLACED_RANGES, UNPLACED_S, verify_certificate, leader_row_record, LEADER_ROW_WHAT,
     WORM_REFUSED, WORM_VM_KINDS, WORM_VM_LEADER_KINDS
 )
@@ -36,7 +39,18 @@ import row_proofs as RP  # this folder: a reply row against its range's certifie
 # The rows the replay applied, kept per term by position for a late second reply of the same row (commit): at most this
 # many, oldest out.
 APPLIED_KEEP = 4096
+HEAL_RETRY_S = 5.0          # the replay heal's tries (heal_check): a newer certified checkpoint comes every second or so
+EVENT_LEAVES_KEEP = 4096     # proven rows' event leaves kept for the next TICK's parent (worm_replay_check)
 
+
+
+def due_resends(pending, now):
+    """The requests without any reply the repairer sends again (RESEND_AFTER_S, at most RESENDS times): never a grant or
+    a worm row, and a KEY part only when it was never sent (resendable: the card applies a copy again)."""
+    return [q for q in pending.values() if q.reply is None and q.what not in (
+                'grant', 'worm-place', 'worm-vote', *LEADER_ROW_WHAT.values())
+            and now - q.sent > RESEND_AFTER_S and q.attempts <= RESENDS
+            and (resendable(q.request) or not q.attempts)]
 
 class ChainLink:
     """service.Chain's keys, requests and gateway link (the module docstring)."""
@@ -98,10 +112,108 @@ class ChainLink:
         """Whether `public` is `account`'s first key on this chain: the one its immutable bridge recipient names (an
         OPEN's here, else its genesis key, kept through a ROOT_CHANGE; a slot keyless here: the one any market bound it
         to). A stake id is a first key (credit_gateway.account_key); only a chain where it is the slot's first key may
-        authorize for that id (security finding 20). False between terms."""
+        authorize for that id (security finding 20). False between terms.
+
+        A pinned recipient names the chain id it was pinned under: a ROOT_CHANGE's, the chain's then; a re-anchor's
+        (service_market.reanchor_recipients), the OLD chain's. So a re-anchored chain's slots (production's RAMX and
+        NANDX since 8 December) match only under one of the ids this market ran under (past_chain_ids), never under
+        the running term's: checking that one alone refused every stake route of theirs."""
         term = self.term
         first = self.bridge_recipient(account) if term is not None and public is not None else None
-        return first is not None and first == BV.recipient(term.chain, public)
+        if first is None:
+            return False
+        if first == BV.recipient(term.chain, public):
+            return True
+        if not (term.manifest.get('bridge_recipients') or {}).get(str(account)):
+            return False
+        return any(first == BV.recipient(chain, public) for chain in self.past_chain_ids() if chain != term.chain)
+
+    def past_chain_ids(self):
+        """Every chain id this market's terms ran under (a re-anchor gives the chain a new one), read from its term
+        folders: each term's bridge-config.json chainId, else its genesis manifest's chain_id (the head of the file;
+        manifests are megabytes), else its genesis id. Kept; read again when the running term's id is new."""
+        held = self.__dict__.get('_past_chain_ids')
+        term = self.term
+        if held is not None and (term is None or term.chain in held):
+            return held
+        held = set()
+        root = getattr(self, 'root', None)
+        for directory in (sorted((root / 'terms').glob('[0-9]*')) if root is not None else ()):
+            try:
+                held.add(bytes.fromhex(json.loads((directory / 'bridge-config.json').read_text())['chainId']))
+                continue
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            try:
+                with open(directory / 'genesis' / 'manifest.json', 'rb') as f:
+                    head = f.read(4096)
+            except OSError:
+                continue
+            found = re.search(rb'"chain_id": "([0-9a-f]{64})"', head) or re.search(rb'"genesis": "([0-9a-f]{64})"', head)
+            if found:
+                held.add(bytes.fromhex(found.group(1).decode()))
+        if term is not None:
+            held.add(term.chain)
+        self.__dict__['_past_chain_ids'] = held
+        return held
+
+    def first_keys(self):
+        """The slots' first keys on this chain as kept in first-keys.json: {account: (key, its bridge recipient)}."""
+        held = self.__dict__.get('_first_keys')
+        if held is None:
+            root = getattr(self, 'root', None)
+            raw = B.load_state(root / 'first-keys.json', {}) if root is not None else {}
+            held = self.__dict__['_first_keys'] = {int(a): (bytes.fromhex(v['key']), bytes.fromhex(v['recipient']))
+                                                   for a, v in raw.items()}
+        return held
+
+    def first_key(self, account):
+        """Slot `account`'s first key on this chain, or None: the key its immutable bridge recipient names (its first
+        OPEN's here, else its genesis key), kept through a ROOT_CHANGE and every later term. With shared USDC a stake id
+        is this key's (credit_gateway.account_key): each market hands out its own slots, so a slot number names
+        different owners on different markets and only the market's own first key is its owner's.
+
+        Found among what may hold it (this term's OPEN, the genesis key, an opening deposit's key, the key any market
+        bound the slot to before shared USDC: hub.opened), each checked against the slot's recipient (first_key_is),
+        and then kept with that recipient in first-keys.json (beside the market's terms: a market started afresh
+        moves it aside with them), since after a ROOT_CHANGE the next term's genesis names only the changed key. A kept
+        key counts while its recipient is still the slot's; between terms (nothing to check against) as kept."""
+        held = self.first_keys().get(account)
+        term = self.term
+        if term is None:
+            return held[0] if held else None
+        recipient = self.bridge_recipient(account)
+        if recipient is None:
+            return None
+        if held is not None and held[1] == recipient:
+            return held[0]
+        a = term.market.authority
+        candidates = (a.opened_init.get(account), self.genesis_key(account), getattr(self, 'funding', {}).get(account),
+                      getattr(self.hub, 'opened', {}).get(account))
+        key = next((k for k in candidates if k is not None and self.first_key_is(account, k)), None)
+        if key is not None and a.keyed(account):
+            self.keep_first_key(account, key, recipient)
+        return key
+
+    def keep_first_key(self, account, key, recipient):
+        """Keeps `key` as slot `account`'s first key (first-keys.json, synced), once."""
+        with self.hub.lock:
+            held = self.first_keys()
+            if held.get(account) == (key, recipient):
+                return
+            held[account] = (key, recipient)
+            if getattr(self, 'root', None) is not None:
+                B.save_json(self.root / 'first-keys.json',
+                            {str(a): dict(key=k.hex(), recipient=r.hex()) for a, (k, r) in sorted(held.items())})
+        self.log('first-key-kept', account=account, root=hashlib.sha256(key).hexdigest()[:16])
+
+    def remember_first_key(self, account):
+        """At a committed OPEN or ROOT_CHANGE (Chain.commit): the slot's first key kept while this term still names
+        it. Never fails the commit."""
+        try:
+            self.first_key(account)
+        except Exception as error:      # noqa: BLE001
+            self.log('first-key-error', account=account, error=repr(error)[:300])
 
     def fund(self, account, public):
         """An opening deposit credited keyless slot `account` for the key `public` (Authority.fund): kept, and the
@@ -109,6 +221,8 @@ class ChainLink:
         if self.funding.get(account) != public:
             self.funding[account] = public
             B.save_json(self.root / 'funding.json', {str(a): k.hex() for a, k in self.funding.items()})
+            if self.term is not None:
+                self.term.__dict__.pop('shared_authorities', None)      # the slot has a recipient now
         self.hub.reserve(account, public)
 
     # -- keys and requests (the gateway's TEST keys: legacy signing only) --
@@ -148,7 +262,7 @@ class ChainLink:
                     return v['id']
         return None
 
-    def trade(self, account, op, side, price, qty, target=0):
+    def trade(self, account, op, side, price, qty, target=0, pad=0):
         """A trade on the account's gateway session; its nonce continues the session's carried window."""
         session = self.gateway_session(account)
         session = G.SESSION if session is None else session
@@ -157,7 +271,7 @@ class ChainLink:
             v = self.term.market.authority.find(account, session)
             nonce = v['top'] if v else 0
         self.nonces[account] = nonce + 1
-        signed = trade_signed(self.market_id, self.term.chain, account, session, nonce, op, side, price, qty, target)
+        signed = trade_signed(self.market_id, self.term.chain, account, session, nonce, op, side, price, qty, target, pad)
         v = self.term.market.authority.find(account, session)
         return F.finish(signed, self.key_of(account, session, self.scheme_of(v or {})).sign(signed))
 
@@ -247,6 +361,22 @@ class ChainLink:
                              OP_DEPOSIT if kind == 'deposit' else OP_WITHDRAW, amount, destination, asset)
         return F.finish(signed, self.root_sign(account, signed))
 
+    def worm_stake(self, account, op, amount):
+        """TEST (--legacy-signing: the gateway holds the roots): a root-signed CASH 15 STAKE or 16 UNSTAKE of `amount`
+        AMBA (side 1) on a unified chain with the engine's worm (docs/worm.md 6.8)."""
+        nonce = self.root_nonce(account)
+        signed = cash_signed(self.market_id, self.term.chain, account, nonce, op, amount, None, 1)
+        return F.finish(signed, self.root_sign(account, signed))
+
+    def move(self, account, dest, amount, asset=0, tag=0, market=None):
+        """A root-signed MOVE (a unified chain's CASH op 14) of `amount` of `asset` to slot `dest` (open tag `tag`), in
+        the section `market` names (the chain's own by default: a row op, the section only takes the position)."""
+        from service_wire import move_signed
+        nonce = self.root_nonce(account)
+        signed = move_signed(self.market_id if market is None else market, self.term.chain, account, nonce, dest, amount,
+                             asset, tag)
+        return F.finish(signed, self.root_sign(account, signed))
+
     def counters(self, account, asset='USDC'):
         """(received, sent) of the account's `asset` in this market: the open term's replay, else the last term's end
         (USDC only: a spot market's AMBA counters come from its open term)."""
@@ -306,26 +436,54 @@ class ChainLink:
             p.first_sent = p.sent
             with self.hub.lock:
                 heapq.heappush(self.unanswered, (p.first_sent, next(self.queue_seq), p))
+        term = self.term
+        if term is None or term.leader is None:
+            # A term starting (its leader's port not known yet): not sent, nor counted as an attempt; the repairer sends
+            # it once the leader is up (an oracle pump's note at a term's start raised TypeError here, the port None).
+            return
         p.attempts += 1
         if self.lost():
             return
-        self.sock.sendto(datagram, ('127.0.0.1', self.term.leader))
+        self.sock.sendto(datagram, ('127.0.0.1', term.leader))
 
     def receiver(self):
-        while not self.hub.stop.is_set():
-            try:
-                self.sock.settimeout(0.5)
-                data, _ = self.sock.recvfrom(65535)
-            except socket.timeout:
-                continue
-            except OSError:
+        """The chain's datagrams (replies, certificates, row proofs, busy notes), in arrival order. A drain thread only
+        reads the socket into `inbox`; this thread handles them (on_datagram, under the hub lock). Handled in the
+        reading thread, every hub-lock wait (another chain's commit, a slow view route) stopped the read, and the socket's
+        buffer (the kernel's rmem_max: 416 KB on the 4060 Ti box, a few hundred datagrams) overflowed: 17 December, half
+        of all datagrams dropped (RcvbufErrors), replies lost, a request dropped unanswered after the chain applied it,
+        and AMBA's replay stopped at that position for the rest of its term (shared USDC skips no gap)."""
+        inbox, ready = collections.deque(), threading.Event()
+        stop = self.hub.replies_stop
+        self.sock.settimeout(0.5)
+
+        def drain():
+            while not stop.is_set():
+                try:
+                    data, _ = self.sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                inbox.append(data)
+                ready.set()
+            stop_drain.set()
+            ready.set()
+        stop_drain = threading.Event()
+        threading.Thread(target=drain, daemon=True, name=f'rx-drain-{getattr(self, "symbol", "")}').start()
+        while not stop.is_set():
+            ready.wait(0.5)
+            ready.clear()
+            while inbox:
+                data = inbox.popleft()
+                if self.lost():
+                    continue
+                try:
+                    self.on_datagram(data)
+                except Exception:
+                    self.log('reply-error', trace=traceback.format_exc(limit=3))
+            if stop_drain.is_set() and not inbox:
                 return
-            if self.lost():
-                continue
-            try:
-                self.on_datagram(data)
-            except Exception:
-                self.log('reply-error', trace=traceback.format_exc(limit=3))
 
     def on_datagram(self, data):
         if data[FRAME_HEADER:FRAME_HEADER + 16] == CERT_TAG:
@@ -427,6 +585,30 @@ class ChainLink:
         self.pending[identity] = pend
         return pend
 
+    def worm_replay_check(self, term, q, position, outcome):
+        """The engine's worm beside the replay (service_unified.UnifiedMarket.rust): an applied v2 row's manifest head
+        after it, the bank's, must be the one the row's proof carries (the chain's), and a PAUSE's cancellations the
+        chain's count; a TICK's end leaf is kept for the next TICK's parent. The first time the bank is off, logged
+        once with why. Hub lock held."""
+        m = term.market
+        if getattr(m, 'worm_replay_error', 'n/a') == 'n/a':
+            return
+        if outcome['kind'] == 'vm-tick' and getattr(m, 'tick_end', None) is not None:
+            leaves = term.__dict__.setdefault('event_leaves', {})
+            leaves[m.tick_end[0]] = m.tick_end[1]
+        proven = (q.reply.get('proof') or {}).get('manifestHead')
+        if outcome.get('manifest_head') and proven and outcome['manifest_head'] != proven:
+            m.worm_off(f'position {position}: {outcome["kind"]}: the manifest head differs from the proven one')
+        if outcome.get('cancelled') is not None and outcome['cancelled'] != q.reply['chain']['rested']:
+            m.worm_off(f'position {position}: a PAUSE cancelled {outcome["cancelled"]} orders here, '
+                       f'{q.reply["chain"]["rested"]} on the chain')
+        if m.worm_replay_error is not None and not term.__dict__.get('worm_replay_logged'):
+            term.worm_replay_logged = True
+            self.log('worm-replay-off', term=term.number, position=position, reason=m.worm_replay_error)
+        elif outcome['kind'] == 'vm-tick' and outcome.get('replayed') and not term.__dict__.get('worm_replay_first'):
+            term.worm_replay_first = position
+            self.log('worm-replay-tick', term=term.number, position=position)
+
     def worm_vm_model(self, term):
         """The term's v2 bank as the replies show it (service_market.WormVm), opened before the term's first row as
         the validators open theirs: from the bank its opening carries (the manifest's `worm_vm`), else from this
@@ -443,6 +625,11 @@ class ChainLink:
                 m.worm_vm = WormVm()
                 m.worm_vm.carry_error = str(error) or type(error).__name__
                 self.log('worm-vm-carried-unread', term=term.number, error=m.worm_vm.carry_error)
+        elif spec and getattr(self, 'unified', False):
+            # A unified chain's fresh engine bank (TC_TERM_UNIFIED_WORM_VM_OPEN; worm_vm_host.open_unified_bank).
+            m.worm_vm = WormVm.unified(spec)
+            if getattr(m, 'book', None) is not None and getattr(m.book, 'worm_held', 0) is None:
+                m.book.worm_held = m.worm_vm.held()
         elif spec:
             m.worm_vm = WormVm(spec)
         return m.worm_vm
@@ -617,7 +804,7 @@ class ChainLink:
         if leader:
             request = RP.leader_row_request(term.chain, self.market_id, kind, proof['group'], proof['time'])
         ok, why = RP.verify_row(request, reply['raw'], proof, bytes.fromhex(term.certs[k]['receiptRoot']),
-                                getattr(self, 'spot', False))
+                                getattr(self, 'spot', False), getattr(self, 'unified', False))
         if not ok:
             term.proof_refused[why] = term.proof_refused.get(why, 0) + 1
             term.proof_refused_rows.add(key)
@@ -635,6 +822,19 @@ class ChainLink:
                 term.cut_position = max(getattr(term, 'cut_position', 0), reply['position'] + placed)
         term.proven += 1
         term.proven_positions[reply['position']] = reply['raw'][:32]
+        if getattr(self, 'unified', False) and (term.market.worm_vm is not None or getattr(self, 'worm_vm_spec', None)):
+            # The engine's worm beside the replay (worm_replay.py): a TICK runs on the parent hash the chain gave it,
+            # the event leaf of the row before it (auth/record.cuh history). This gateway knows the leaves of the rows
+            # it proved: kept by position for the next TICK's stand-in (commit); a TICK's own proof gives its time
+            # and the manifest head after it.
+            event, _ = RP.proven_event(request, reply['raw'], proof, getattr(self, 'spot', False), True)
+            leaves = term.__dict__.setdefault('event_leaves', {})
+            if event is not None:
+                leaves[reply['position']] = event
+                if len(leaves) > EVENT_LEAVES_KEEP:
+                    leaves.pop(next(iter(leaves)))
+            if leader and event is not None:
+                pend.tick_proof = dict(time=proof['time'], head=proof['head'], leaf=event)
         reply['proof'] = dict(leaf=proof['leaf'], leaves=proof['leaves'], fills=proof['fills'],
                               arrival=proof['arrival'], slot=proof['slot'])
         if proof.get('head') is not None:
@@ -814,7 +1014,12 @@ class ChainLink:
                     self.replay_fault(term, q, f'passed at {term.market.position}')
                     continue
                 if position != term.market.position + 1:
-                    if not self.open_clients or getattr(self.hub,'shared',None):
+                    # Shared USDC fills another client's positions from the validators' public archive (SharedUsdc
+                    # .read_archives) and never skips one; a chain it does not archive (held out of the transfers,
+                    # --transfer-hold: production's AMBA) skips them as an open-client chain does. Skipped nowhere,
+                    # one row sent straight to AMBA's leader stopped its replay for the rest of the term (17 December).
+                    archived = getattr(self.hub, 'shared', None) and getattr(term.market, 'transfer', None)
+                    if not self.open_clients or archived:
                         break
                     floor = self.own_floor(term)
                     if floor is not None and floor < position:
@@ -824,8 +1029,23 @@ class ChainLink:
                     term.foreign += position - 1 - term.market.position
                     term.market.skip_to(position - 1)
                 heapq.heappop(self.ready_by_position)
+                if q.what in LEADER_ROW_WHAT.values() and getattr(q, 'tick_proof', None) is not None and \
+                        len(q.request) == 80:
+                    # The TICK's stand-in with what the bank beside the replay runs it on (service_wire.leader_row_tick):
+                    # its proof's time and head, its parent (the leaf of the row before it, when this gateway proved it),
+                    # the chain's fills, lots and clearing tick to check the answer against. Ledgered so, a restart's
+                    # replay runs it the same.
+                    kind, market_id, _, code = struct.unpack_from('<IIII', q.request, 64)
+                    chain = q.reply['chain']
+                    q.request = leader_row_record(q.identity, kind, market_id, code, tick=dict(
+                        q.tick_proof, parent=term.__dict__.get('event_leaves', {}).get(position - 1),
+                        fills=chain['fills'], filled=chain['filled'], notional=chain['notional']))
                 try:
-                    outcome = term.market.apply(position, q.request, q.reply['ms'])
+                    ms = q.reply['ms']
+                    if getattr(self, 'spot', False) and getattr(self.hub, 'spot_clock', {}).get('clock', 'host') != 'host':
+                        import oracle_gateway as OG
+                        ms = 1000 * OG.log_time(self.hub.spot_clock, ms / 1000)
+                    outcome = term.market.apply(position, q.request, ms)
                 except Exception as error:
                     # The chain applied (and certified, and proved) a row the replay refuses: a mismatch, never a
                     # wedge (a reply popped and never released stalled every later one).
@@ -833,6 +1053,7 @@ class ChainLink:
                     self.replay_fault(term, q, str(error))
                     continue
                 q.reply['outcome'] = outcome
+                self.worm_replay_check(term, q, position, outcome)
                 if outcome['kind'] in ('vm-register', 'vm-control'):
                     guard_of(self).after_worm_row(self, term)     # a blob arena near full asks for the next term
                 term.applied_range = q.reply['range']
@@ -840,11 +1061,16 @@ class ChainLink:
                 done[position] = (q.identity, outcome)
                 if len(done) > APPLIED_KEEP:
                     done.pop(next(iter(done)))
-                if getattr(self.hub,'shared',None) and outcome['kind'] in ('open','root-change'):
-                    term.__dict__.pop('shared_authorities',None)
-                elif outcome['kind'] == 'open':
+                if outcome['kind'] in ('open', 'root-change'):
                     account = struct.unpack_from('<I', q.request, 72)[0]
-                    self.hub.bind(account, term.market.authority.opened[account])
+                    if getattr(self.hub,'shared',None):
+                        # Shared USDC never binds a slot number across markets (Hub.bind: one key per number, one
+                        # number per owner, which each market's own free slots break): the slot's first key is kept
+                        # per market instead, the stake id's (first_key).
+                        term.__dict__.pop('shared_authorities',None)
+                        self.remember_first_key(account)
+                    elif outcome['kind'] == 'open':
+                        self.hub.bind(account, term.market.authority.opened[account])
                 elif (outcome['kind'] == 'bridge-in' and BV.deposit_key_hash(q.request) is not None) or (
                         outcome['kind'] == 'bridge-in-amba' and BV.fund_key_hash(q.request) is not None):
                     # An opening deposit (bridge_chain.cuh; a spot market's AMBA one too, service_spot.py): the slot is
@@ -856,7 +1082,16 @@ class ChainLink:
                 chain = q.reply['chain']
                 control = outcome['kind'] in ('grant', 'revoke', 'key', 'open', 'backup', 'slh-part', 'root-change')
                 v2 = outcome['kind'].startswith('vm-')
-                if v2:
+                section_only = False
+                if v2 and 'section_position' in outcome:
+                    # A unified chain's applied v2 row (the engine's worm, stage 3: tc/unified_worm.cuh worm_close): the
+                    # engine's status (0), its code in rested as below, its section position in control (contract
+                    # 14.1's form: core_b_external_api.cuh capture_fields).
+                    outcome['code'] = chain['rested']
+                    differs = (chain['status'] != 0 or chain['kind'] != outcome['wire_kind'] or
+                               chain['control'] != outcome['section_position'] & 0xFFFFFFFF)
+                    section_only = differs and chain['status'] == 0 and chain['kind'] == outcome['wire_kind']
+                elif v2:
                     # An applied v2 row (worm_vm_auth.cuh worm_vm_leaf): control 0, the head's status 2, filled = its
                     # kind, its code in rested (a part staged 0 or already 1, REGISTER's parts, the orders a PAUSE or a
                     # whole withdrawal cancelled, the orders a TICK placed): the chain's, kept.
@@ -866,6 +1101,19 @@ class ChainLink:
                 else:
                     differs = (chain['control'] != outcome['control'] if control else
                                any(chain[f] != outcome[f] for f in OUTCOME_FIELDS))
+                    if not control and not differs and chain['kind'] in RP.UNIFIED_SECTION_KINDS and \
+                            'section_position' in outcome:
+                        # A unified chain (contract 14.1, 20.5): a TRADE, CASH, IMPORT or deposit (kinds 12, 23) row's
+                        # control is its outcome's section position's low 32 bits (the compact row carries no pad).
+                        differs = chain['control'] != outcome['section_position'] & 0xFFFFFFFF
+                        section_only = differs
+                if section_only and getattr(term.market, 'resync_section', None) is not None:
+                    # Rows of other clients skipped (skip_to) took this section's positions: caught up, not a mismatch.
+                    before = outcome['section_position']
+                    if term.market.resync_section(outcome, chain['control']):
+                        differs = False
+                        self.log('section-resync', position=position, section=outcome.get('section'),
+                                 replay=before, chain=outcome['section_position'])
                 vm = term.market.worm_vm
                 if differs and not v2 and vm is not None and vm.book_from is not None and position > vm.book_from:
                     # After the first applied TICK the replay's book lacks the worms' orders and the ticks'
@@ -875,6 +1123,15 @@ class ChainLink:
                         term.vm_first_mismatch = f'position {position}: chain {chain} replay {outcome}'
                         self.log('outcome-mismatch-after-worm-vm', position=position, chain=chain, replay=outcome,
                                  book_from=vm.book_from)
+                    # The client is answered with what the chain did (certified, its row proven), not the replay's
+                    # guess (spot worm card run 3, 16 December: a buy the chain filled against the worm's ask was
+                    # answered "rested", the replay's book holding no worm order). `outcome` itself (the replay's)
+                    # still goes to the hooks below.
+                    answer = dict(outcome, **{f: chain[f] for f in OUTCOME_FIELDS}, replay='differs')
+                    if 'section_position' in outcome and chain['kind'] in RP.UNIFIED_SECTION_KINDS:
+                        answer['section_position'] = chain['control']    # its low 32 bits (contract 14.1)
+                    q.reply['outcome'] = answer
+                    done[position] = (q.identity, answer)
                 elif differs:
                     term.mismatches += 1
                     term.error = term.error or f'position {position}: chain {chain} replay {outcome}'
@@ -887,11 +1144,15 @@ class ChainLink:
                         term.error = str(error)
                         self.log('transfer-fact-mismatch', position=position, reason=str(error))
                 term.ledger.write(json.dumps(dict(position=position, range=q.reply['range'],
-                                                  ms=q.reply['ms'], request=q.request.hex(), what=q.what)) + '\n')
+                                                  ms=ms, request=q.request.hex(), what=q.what)) + '\n')
                 if q.what in LEADER_ROW_WHAT.values():
                     q.done.set()                 # a leader row: nothing of the oracle's, the pool's or an account's
                     del self.pending[q.identity]
                     continue
+                if getattr(self, 'weekly', False) and outcome['kind'] == 'settle' and outcome['status'] == 0:
+                    import oracle_gateway as OG
+                    path = self.root / f"week-{term.manifest['relist']['week_number']}-settled.json"
+                    OG.durable_replace(path, json.dumps(OG.log_time(self.oracle.d)).encode(), 0o644)
                 if self.oracle is not None:
                     self.oracle.committed(position, q.request, outcome)
                 if self.hub.credit is not None:
@@ -901,6 +1162,8 @@ class ChainLink:
             # Barriers whose row was applied, released or passed go (closed clients never ask own_floor, and the heap
             # grew without bound: review of 1 December, finding 5).
             self.own_floor(term)
+            if getattr(self, 'sections', None) is not None:
+                self.sections.committed(term.market)      # a unified chain's in-term ROLLs (service_unified.SectionFeed)
             for pend in pends:
                 if pend.reply['admission'] == APPLIED:
                     continue
@@ -1001,6 +1264,32 @@ class ChainLink:
         if not getattr(self.hub,'shared',None):
             self.hub.bind(account, public)
 
+    def commit_state(self):
+        """Read only, for the status route: the replay's position, the replies queued behind it (count, the first
+        position, its age), the oldest request of ours still with no reply (its what, account, age, attempts), the
+        lowest position a row of ours holds past the replay (own_floor's heap top, unchecked), and whether rows were
+        adopted. Hub lock held (the status route's)."""
+        now = time.monotonic()
+        term = self.term
+        queued = [(e[0], e[2]) for e in self.ready_by_position if not e[2].done.is_set()]
+        first = min(queued, key=lambda e: e[0]) if queued else None
+        waiting = [q for q in self.pending.values() if q.reply is None and q.sent]
+        oldest = min(waiting, key=lambda q: q.first_sent or q.sent) if waiting else None
+        return dict(replay=term.market.position if term else None, queued=len(queued),
+                    firstQueued=first[0] if first else None,
+                    firstQueuedWhat=first[1].what if first else None,
+                    firstQueuedAgeS=round(now - first[1].reply['at'], 1) if first and first[1].reply else None,
+                    noReply=len(waiting),
+                    oldestNoReply=(dict(what=oldest.what, account=oldest.account,
+                                        ageS=round(now - (oldest.first_sent or oldest.sent), 1),
+                                        attempts=oldest.attempts) if oldest else None),
+                    barrier=self.barriers[0][0] if self.barriers else None,
+                    adopted=len(self.adopted), openClients=self.open_clients,
+                    archived=bool(getattr(self.hub, 'shared', None) and term is not None and
+                                  getattr(term.market, 'transfer', None)),
+                    healFrom=getattr(term.market, 'heal_from', None) if term else None,
+                    healed=getattr(term.market, 'healed', 0) if term else 0)
+
     def others_before(self):
         """Open clients: whether the positions before the first queued reply (in position order) are all other
         clients'. They are when every request of ours still unanswered was first sent after a reply at one of the
@@ -1023,10 +1312,87 @@ class ChainLink:
                       and self.pending.get(q.identity) is q)
         return oldest is None or oldest[0] > earliest[0]
 
+    def heal_check(self, term, now):
+        """Hub lock held (the repairer): a heal (heal_term) for a unified replay that skipped rows, one at a time, at
+        most every HEAL_RETRY_S."""
+        if not getattr(term.market, 'heal_from', 0) or not hasattr(term.market, 'heal_with'):
+            return
+        if self.__dict__.get('heal_busy') or now < self.__dict__.get('heal_next', 0.0):
+            return
+        self.heal_busy, self.heal_next = True, now + HEAL_RETRY_S
+
+        def run():
+            try:
+                self.heal_term(term)
+            except Exception:       # noqa: BLE001
+                self.log('replay-heal-error', trace=traceback.format_exc(limit=4))
+            finally:
+                self.heal_busy = False
+        threading.Thread(target=run, daemon=True, name=f'heal-{getattr(self, "symbol", "")}').start()
+
+    def heal_term(self, term):
+        """A unified replay that skipped rows (open clients on a chain no archive covers: production's AMBA) rebuilt from
+        the newest certified checkpoint at or past the last skip: its state as it stands (unified_state.next_opening, the
+        opening --recover-checkpoint takes), then this term's ledger rows after it, then swapped in under the hub lock
+        (UnifiedMarket.heal_with). A skipped row may have been this gateway's own whose reply was lost: the book then
+        drifted from the chain's (17 December: an AMBA house import at 50659; the maker's next orders took ids one off,
+        its cancel of one was NOT_FOUND on the chain and its stale quotes stayed in the gateway's book)."""
+        import service_state as SS
+        import unified_state as US
+        from service_market import Market, carried_roots
+        from service_wire import config_weights
+        manifest, directory = term.manifest, term.directory
+        roots = manifest.get('accounts') or len(manifest['collateral'])
+        weights = config_weights((directory / 'genesis' / 'authority.bin').read_bytes(), roots)
+        v = self.checkpoint_state(directory, manifest, term.run_dir, weights)
+        if not v or v.get('status') != 'recovered':
+            return
+        header, raw = SS.load_raw_checkpoint(term.run_dir / SS.CHECKPOINTS / v['checkpoint'], v['validators'][0],
+                                             bytes.fromhex(manifest['genesis']))
+        parsed = SS.parse(raw, header['accounts'], roots, market=manifest['market'])
+        at = int(parsed['executed'])
+        with self.hub.lock:
+            if self.term is not term:
+                return
+            want, upto = term.market.heal_from, term.market.position
+            symbols, mark = dict(term.market.symbols), term.market.previous_mark
+        if at < want or at > upto:
+            return                  # no certified checkpoint past the skip yet, or one the replay has not reached
+        fields = US.next_opening(parsed, symbols)
+        fresh = Market.of(dict(manifest, **fields, **carried_roots(manifest, parsed)), mark)
+        if fresh.position != at:
+            raise ValueError(f'a checkpoint at {at} opened at {fresh.position}')
+        ledger = directory / 'ledger.jsonl'
+
+        def catch_up(upto):
+            for line in ledger.read_text().splitlines():
+                row = json.loads(line)
+                p = row['position']
+                if p <= fresh.position:
+                    continue
+                if p > upto:
+                    break
+                if p > fresh.position + 1:
+                    fresh.skip_to(p - 1)
+                fresh.apply(p, bytes.fromhex(row['request']), row['ms'])
+        catch_up(upto)
+        with self.hub.lock:
+            if self.term is not term:
+                return
+            live = term.market.position
+            catch_up(live)
+            if fresh.position < live:
+                fresh.skip_to(live)
+            before = {(r['side'], r['price'], r['position'], r['account']) for r in term.market.resting()}
+            after = {(r['side'], r['price'], r['position'], r['account']) for r in fresh.resting()}
+            term.market.heal_with(fresh)
+        self.log('replay-healed', checkpoint=v['checkpoint'], at=at, position=live, skippedTo=want,
+                 ordersGone=len(before - after), ordersNew=len(after - before), stillSkipped=fresh.__dict__.get('heal_from', 0))
+
     def repairer(self):
         """Ask again for replies that did not come: by range when one of its rows is held, otherwise
         through the previous range (the leader's close-mode probe, core_b_external_api_source.cuh)."""
-        while not self.hub.stop.wait(REPAIR_AFTER_S):
+        while not self.hub.replies_stop.wait(REPAIR_AFTER_S):
             if self.ready_by_position:
                 # Replies queued behind a gap: what held them (a dropped row, an expired orphan, a section never
                 # placed) may have gone since the last reply came, which is when commit last ran.
@@ -1036,6 +1402,7 @@ class ChainLink:
                 if term is None or term.leader is None:
                     continue
                 now = time.monotonic()
+                self.heal_check(term, now)
                 # q.sent is 0 until its first send: a request just queued (the bootstrap queues each grant before
                 # it sends it) is not unanswered. Dropping one stalled every later position's commit.
                 for q in [q for q in self.pending.values() if q.reply is None and q.sent and now - q.sent > 30]:
@@ -1055,9 +1422,7 @@ class ChainLink:
                     if o['position'] is not None and o['position'] > term.market.position:
                         # A row of ours (its position holds the replay meanwhile) whose request never came.
                         self.log('orphan-expired', position=o['position'], range=o['range'])
-                resend = [q for q in self.pending.values() if q.reply is None and q.what not in (
-                              'grant', 'worm-place', 'worm-vote', *LEADER_ROW_WHAT.values())
-                          and now - q.sent > RESEND_AFTER_S and q.attempts <= RESENDS]
+                resend = due_resends(self.pending, now)
                 waiting = [q for q in self.pending.values() if q.reply is None and now - q.sent > REPAIR_AFTER_S]
                 if not waiting:
                     continue

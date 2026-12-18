@@ -69,7 +69,13 @@ TC_FN void worm_vm_head_record(uint64_t, const uint8_t*) {}
 // The kinds whose applied rows (control 0) carry a v2 leaf: WORM_UPLOAD_PART 19, WORM_REGISTER 20, WORM_CONTROL 21,
 // WORM_TICK 22 (the leader's row) and WORM_FUND 23 (a bridged AMBA deposit). A paired root's REGISTER or CONTROL that
 // only opened its backup context has control AWAITING_BACKUP and a plain control leaf, proven as any other row.
+#if TC_UNIFIED_WORM_VM
+// A unified chain (docs/worm.md 6.8, stage 3): 19-22 only. Its kind 23 is BRIDGE_IN of AMBA
+// into the row (no WORM_FUND), an engine row whose leaf is the engine's (no manifest head is kept for it).
+TC_FN bool worm_vm_leaf_kind(uint32_t kind) { return kind >= 19u && kind <= 22u; }
+#else
 TC_FN bool worm_vm_leaf_kind(uint32_t kind) { return kind >= 19u && kind <= 23u; }
+#endif
 
 // The TICK's two leader fields (core_b_external_api_receive.cuh worm_vm_row_write): its number (the header's nonce,
 // bytes 80..88) and its leader-stamped time (the body's first 8 bytes, 104..112). A proof of the TICK carries them, so

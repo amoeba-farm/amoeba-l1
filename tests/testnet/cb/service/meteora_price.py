@@ -13,7 +13,7 @@ the pool accepts those lines only with the genesis flag `price_feed=meteora`, do
   (USDC atoms per whole AMBA times PRICE_SCALE 10^6).
 
 The pool's own rules are unchanged: the 1 h average, freshness and the first hour (credit.rs §3.3). One sample every
-FEED_S seconds (60 to 300). What differs from Solana: the program took a sample inside a transaction that held nothing
+FEED_S seconds (60 to 300; from FEED_S_MIN, 10, with a spot house: its target follows each sample, spot_house.py). What differs from Solana: the program took a sample inside a transaction that held nothing
 else; here the gateway reads finalized accounts over RPC (one getMultipleAccounts call a sample), so a sample is what
 mainnet finalized at that slot.
 
@@ -141,14 +141,17 @@ def sample(rpc, now=None):
                            int(result['context']['slot']))
 
 
+FEED_S_MIN = 10   # a spot house's cadence (spot_house.SAMPLE_S): one getMultipleAccounts call a sample
+
+
 class Feeder:
     """The gateway's feeder: one sample every `every_s` seconds into the pool log (credit_gateway.PoolLog), a refused
     or failed read logged and skipped (the pool's freshness rule stops lending if the feed stays away)."""
 
     def __init__(self, pool, rpc_spec, every_s=120.0):
         import bridge_solana as BS
-        if not 60 <= every_s <= 300:
-            raise SystemExit('the price feed samples every 60 to 300 s')
+        if not FEED_S_MIN <= every_s <= 300:
+            raise SystemExit(f'the price feed samples every {FEED_S_MIN} to 300 s')
         self.pool, self.hub, self.every_s = pool, pool.hub, every_s
         self.rpc = BS.Rpc(rpc_spec)
         self.last, self.errors, self.samples = None, [], 0

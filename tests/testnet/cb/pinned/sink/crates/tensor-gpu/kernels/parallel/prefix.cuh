@@ -50,6 +50,8 @@ TC_FN void copy_authority(const auth::State<R,S,H>& from,auth::State<R,S,H>& to,
   auth::copy_pending(from,to,group);
   if(!group.rank()){to.session_count=from.session_count;to.receipt_count=from.receipt_count;to.transcript=from.transcript;}
 }
+#if !TC_UNIFIED
+// (TC_UNIFIED: the tentative prefixes over MarketState copies; not ported.)
 // One authority pass and one matching pass for the entire ready window. Full
 // intermediate states are still needed by the unchanged receipt/commitment
 // format, but requests are never replayed independently for each prefix.
@@ -922,4 +924,5 @@ __device__ __noinline__ void execute_prefixes(const auth::State<R,S,H>& parent,
   grid.sync();
 #endif
 }
+#endif  // !TC_UNIFIED
 } // namespace tc::parallel

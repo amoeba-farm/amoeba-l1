@@ -111,10 +111,10 @@ static __device__ __noinline__ bool worm_carry_ok(const MarketState& m, const wo
     if (side[i] == BID) bids += take * price[i];
     else asks += take * (CO_TOP - (__int128)price[i]);
   }
-  const __int128 drop_bids = (__int128)CO_K * (bids + other_bid_cost);
-  const __int128 drop_asks = (__int128)CO_K * (asks + CO_TOP * other_ask_lots - other_ask_cost);
+  const __int128 drop_bids = (__int128)market_k(m) * (bids + other_bid_cost);
+  const __int128 drop_asks = (__int128)market_k(m) * (asks + CO_TOP * other_ask_lots - other_ask_cost);
   const __int128 drop = drop_bids > drop_asks ? drop_bids : drop_asks;
-  return (__int128)b.collateral - (__int128)m.credit_limit + (__int128)CO_K * CO_TOP * longs - drop >= 0;
+  return (__int128)b.collateral - (__int128)m.credit_limit + (__int128)market_k(m) * CO_TOP * longs - drop >= 0;
 }
 #endif
 
@@ -196,7 +196,15 @@ static __device__ __noinline__ Admission apply_worm(State<R,S,H>& s, const Genes
 #if TC_COLLATERAL
       CoAgg g = s.market.agg[rec.owner];
       co_agg_add(g, q.side, q.size, q.price);
-      const bool funded = co_free(s.market.accounts[rec.owner].net_lots, s.market.accounts[rec.owner].collateral, g) >= 0;
+#if TC_RANGES
+      const auto& m = s.market;
+      const auto& row = m.accounts[rec.owner];
+      const __int128 reserve = m.prem[rec.owner] +
+          (rec.owner == m.rterms.pool ? (__int128)market_k(m) * rg_pool_max_e(&m) : 0);
+      const bool funded = co_free_at(market_k(m), row.net_lots, row.collateral, g) >= reserve;
+#else
+      const bool funded = co_free_at(market_k(s.market), s.market.accounts[rec.owner].net_lots, s.market.accounts[rec.owner].collateral, g) >= 0;
+#endif
 #else
       const bool funded = true;
 #endif

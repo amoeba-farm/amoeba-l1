@@ -69,7 +69,7 @@ __device__ uint64_t transfer_scanned; // the last committed position whose TRANS
 __device__ unsigned long long fact_counts[3];   // facts written, positions no longer in the ring (gaps), scans
 namespace bf = tc::bridge_facts;
 __device__ bf::Queue fact_queue;                   // withdraws scanned, their facts not written yet (core_b_bridge_facts.cuh)
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
 __device__ uint32_t tally_stamp[2 * runtime::ROOTS], tally_pass;   // the scan's running totals, one an account's asset
 __device__ uint64_t tally_run[2 * runtime::ROOTS];
 #else
@@ -136,7 +136,7 @@ __device__ inline bool is_applied_withdraw(const auth::Receipt& r) {
   // (a backup_open receipt has CONTROL_STATUS != STATUS_ACCEPTED and notional 0, so it never matches). The op is the
   // receipt's session word (auth.cuh root_receipt_word): oracle cash (OP_ORACLE_IN) has a withdraw's outcome but
   // does not raise `sent` (security review finding 3).
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   // A spot market's word carries the asset above the op (auth.cuh root_receipt_word): the op is its low byte.
   return (r.root == 1u || r.root == 2u) && r.result.kind == auth::CASH && (r.session & 0xffu) == OP_WITHDRAW &&
 #else
@@ -192,7 +192,9 @@ __device__ uint32_t observe(bb::Job& j, const St& st, const G& genesis) {
               : !::bridge_recipient_of(st, genesis, config, j.account, who)) return bb::WRONG_RECIPIENT;
   if (!bc::same(j.data + 34, who, 32)) return bb::WRONG_RECIPIENT;
   const uint64_t deposited = bc::rd64(j.data + 66);
-#if TC_SPOT
+#if TC_UNIFIED
+  if (deposited <= st.market.rows[j.account].usdc_received) return bb::NOTHING_NEW;   // the row's USDC (contract 14.8)
+#elif TC_SPOT
   if (deposited <= st.market.accounts[j.account].quote_received) return bb::NOTHING_NEW;   // USDC: the quote's
 #else
   if (deposited <= st.market.accounts[j.account].received) return bb::NOTHING_NEW;
@@ -231,7 +233,7 @@ __device__ uint32_t observe_transfer(bb::Job& j,const St& st,const G& genesis) {
   return bb::OK;
 }
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
 // The spot market (docs/markets.md): a withdraw names its asset in its side,
 // and each asset has its own outbound total (quote_sent, base_sent), receipt word (auth.cuh root_receipt_word: the
 // asset above the op), withdraw facts (core_b_bridge_facts.cuh lanes) and mint (the collateral mint config[64..96] for
@@ -248,7 +250,7 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
   if (st.market.test_faucet) return bb::FAUCET_BUILD;  // a faucet deposit's receipt reads as a withdraw's
   if (!auth::parse(j.data, j.length, p) || p.kind != auth::CASH || p.trade.op != OP_WITHDRAW ||
       p.account != j.account || p.market != MARKET) return bb::NOT_A_WITHDRAW;
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   if (p.trade.side > 1) return bb::NOT_A_WITHDRAW;
   const uint32_t asset = p.trade.side;   // 0 USDC (the quote), 1 AMBA (the base)
   if (asset == 1 && !amba_configured()) return bb::NOT_CONFIGURED;
@@ -288,7 +290,7 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
   uint8_t req_id[32];
   if (!r || r->account != j.account || !is_applied_withdraw(*r) || !withdraw_receipt_id(*r, req_id) ||
       !bc::same(req_id, id, 32) || r->result.trade.notional != amount || !amount) return bb::NOT_COMMITTED;
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   if (receipt_asset(*r) != asset) return bb::NOT_COMMITTED;
 #endif
   uint64_t later = 0;
@@ -296,13 +298,15 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
     ++q;
     const auto* x = auth::receipt_at(st, q);
     if (!x) return bb::TOO_OLD;
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
     if (x->account == j.account && is_applied_withdraw(*x) && receipt_asset(*x) == asset) later += x->result.trade.notional;
 #else
     if (x->account == j.account && is_applied_withdraw(*x)) later += x->result.trade.notional;
 #endif
   }
-#if TC_SPOT
+#if TC_UNIFIED
+  const uint64_t sent = asset ? st.market.rows[j.account].amba_sent : st.market.rows[j.account].usdc_sent;
+#elif TC_SPOT
   const uint64_t sent = asset ? st.market.accounts[j.account].base_sent : st.market.accounts[j.account].quote_sent;
 #else
   const uint64_t sent = st.market.accounts[j.account].sent;
@@ -334,7 +338,7 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
   uint8_t* m = j.message; uint32_t at = 0;
   for (uint32_t i = 0; i + 1 < sizeof(domain); ++i) m[at++] = domain[i];
   for (uint32_t i = 0; i < 32; ++i) m[at++] = config[32 + i];   // program
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   for (uint32_t i = 0; i < 32; ++i) m[at++] = config[(asset ? 96 : 64) + i];   // the asset's mint
 #else
   for (uint32_t i = 0; i < 32; ++i) m[at++] = config[64 + i];   // mint
@@ -346,7 +350,7 @@ __device__ uint32_t release(bb::Job& j, const St& st, const G& genesis, auth::Pa
   j.message_length = at; j.total = after; j.amount = paid; j.purpose = bb::BRIDGE_RELEASE;
   return bb::OK;
 }
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
 // OBSERVE_AMBA on a spot market: an AMBA Ledger (98 bytes) whose figure, deposited - staked, is above the account's
 // base_received, signed as "amoeba/bridge/deposit-amba/v1" (80 bytes; kind 23 credits the base). With a key hash after
 // the ledger (130 bytes) an AMBA opening deposit of a keyless slot whose pending KEY pair holds that key, as OBSERVE's
@@ -369,7 +373,11 @@ __device__ uint32_t observe_amba(bb::Job& j, const St& st, const G& genesis) {
               : !::bridge_recipient_of(st, genesis, config, j.account, who)) return bb::WRONG_RECIPIENT;
   if (!bc::same(j.data + 34, who, 32)) return bb::WRONG_RECIPIENT;
   const uint64_t figure = deposited - staked;
+#if TC_UNIFIED
+  if (figure <= st.market.rows[j.account].amba_received) return bb::NOTHING_NEW;   // the row's AMBA (contract 14.8)
+#else
   if (figure <= st.market.accounts[j.account].base_received) return bb::NOTHING_NEW;
+#endif
   if (opening) bc::open_amba_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, figure, named);
   else bc::deposit_amba_message(j.message, auth::signing_chain(genesis.id), MARKET, j.account, figure);
   j.message_length = opening ? bc::KEY_MESSAGE_BYTES : bc::MESSAGE_BYTES;
@@ -377,7 +385,8 @@ __device__ uint32_t observe_amba(bb::Job& j, const St& st, const G& genesis) {
   return bb::OK;
 }
 #endif
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
+// (A unified chain's kind 23 is BRIDGE_IN of AMBA into the row, its stake the row's: the spot form above serves it.)
 // The AMBA mint (config[96..128]); all zero when the service named none.
 __device__ inline bool amba_configured() {
   uint8_t any = 0;
@@ -486,7 +495,17 @@ template<typename St> struct ScanView {
   __device__ bool id(const auth::Receipt& r, uint8_t out[32]) const { return withdraw_receipt_id(r, out); }
   __device__ uint32_t account(const auth::Receipt& r) const { return r.account; }
   __device__ uint64_t amount(const auth::Receipt& r) const { return r.result.trade.notional; }
-#if TC_SPOT
+#if TC_UNIFIED
+  // The unified rows (contract 14.8): one running total an account's asset, as the spot market's: lane = account * 2
+  // + asset, over usdc_sent and amba_sent.
+  __device__ uint64_t sent(uint32_t a) const { return st.market.rows[a].usdc_sent; }
+  __device__ uint32_t lane(const auth::Receipt& r) const { return r.account * 2u + receipt_asset(r); }
+  __device__ uint64_t sent_lane(uint32_t k) const {
+    const auto& row = st.market.rows[k / 2];
+    return k % 2 ? row.amba_sent : row.usdc_sent;
+  }
+  __device__ uint32_t lanes() const { return 2 * runtime::ROOTS; }
+#elif TC_SPOT
   // One running total an account's asset (core_b_bridge_facts.cuh lanes): lane = account * 2 + asset.
   __device__ uint64_t sent(uint32_t a) const { return st.market.accounts[a].quote_sent; }
   __device__ uint32_t lane(const auth::Receipt& r) const { return r.account * 2u + receipt_asset(r); }
@@ -637,10 +656,10 @@ extern "C" __global__ void tc_live_sink_bridge_turn(uint64_t* out, uint32_t at_e
 #if TC_MARKET_TRANSFER
       else if (work.kind==bb::OBSERVE_TRANSFER) status=observe_transfer(work,st,genesis);
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
       else if (work.kind == bb::OBSERVE_AMBA) status = observe_amba(work, st, genesis);   // the base side's deposits
 #endif
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
       else if (work.kind == bb::OBSERVE_AMBA) status = observe_amba(work, st, genesis);
       else if (work.kind == bb::RELEASE_AMBA) status = release_amba(work, st, genesis);
 #endif

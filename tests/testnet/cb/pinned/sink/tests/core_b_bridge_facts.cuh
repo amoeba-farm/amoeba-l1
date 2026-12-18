@@ -70,7 +70,7 @@ TC_FACTS_FN void scan(const V& v, uint64_t executed, uint64_t& scanned, Queue& q
   }
   // Backward over the whole window: each withdraw's total after it.
   if (++pass == 0) {
-#if defined(TC_SPOT) && TC_SPOT
+#if (defined(TC_SPOT) && TC_SPOT) || (defined(TC_UNIFIED) && TC_UNIFIED)
     for (uint32_t a = 0; a < v.lanes(); ++a) stamp[a] = 0;
 #else
     for (uint32_t a = 0; a < v.accounts(); ++a) stamp[a] = 0;
@@ -82,7 +82,7 @@ TC_FACTS_FN void scan(const V& v, uint64_t executed, uint64_t& scanned, Queue& q
     const auto* r = v.at(p);
     if (!r) return;
     if (!v.withdraw(*r)) continue;
-#if defined(TC_SPOT) && TC_SPOT
+#if (defined(TC_SPOT) && TC_SPOT) || (defined(TC_UNIFIED) && TC_UNIFIED)
     const uint32_t a = v.lane(*r);
     const uint64_t amount = v.amount(*r);
     if (a >= v.lanes() || v.account(*r) >= v.accounts()) { ++counts.held; return; }

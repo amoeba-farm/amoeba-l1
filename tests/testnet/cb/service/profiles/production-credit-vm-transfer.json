@@ -579,7 +579,10 @@
   "why": "Per-role block counts a smaller card may lower (each role between `min` and the pinned count, the same number of roles). The live execution drain is a cooperative launch: every block must be resident at once, one a compute unit, so a card with fewer units than the pinned count refuses to start (the Quebec hosts, 2 December: RTX 5070 48, RTX 5060 Ti 36; the 4090's 128 and the 4080's 76 hold 64). Execution's results do not depend on the block count: the pinned value already differs by role (48 the leader, 64 the followers) and every validator must reach the same state root. `min` keeps the bundle's small default grids (12,20,20,20) out.",
   "TC_TERM_LIVE_EXEC_BLOCKS_BY_ROLE": {
    "min": 32,
-   "why": "the live execution drain's blocks, by validator role"
+   "min_by_arch": {
+    "sm_86": 28
+   },
+   "why": "the live execution drain's blocks, by validator role. The 4080S build (sm_89) is the base and keeps min 32; a bundle built for sm_86 (the RTX 3060: 28 compute units, one block each) may go down to 28 (production on a 4x 3060 box from 17 December, for funds)"
   }
  },
  "multihost": {

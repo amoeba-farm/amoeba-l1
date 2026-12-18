@@ -96,8 +96,9 @@ __device__ inline bool names_key(const uint8_t* body) {
 __device__ inline bool is_deposit(const uint8_t* bytes, uint32_t length) {
   return length >= 104 && rd32(bytes + 64) == DEPOSIT_KIND;
 }
-#if TC_WORM_VM || TC_SPOT
-// (A spot market (TC_SPOT) takes the same form as its base side's deposit: apply_bridge_deposit below.)
+#if TC_WORM_VM || TC_SPOT || TC_UNIFIED
+// (A spot market (TC_SPOT) takes the same form as its base side's deposit: apply_bridge_deposit below; the unified
+// engine (TC_UNIFIED) its rows' amba.)
 // Bridged AMBA into an owner's worm-stake funds (docs/worm.md): kind 12's form under kind 23,
 // its signers' figure an AMBA ledger's deposited - staked, signed under its own domain (the AMBA mint is the config's
 // fourth 32 bytes: bridge board CONFIG_BYTES). Applied by worm/worm_vm_fund.cuh.
@@ -113,7 +114,7 @@ __device__ inline bool is_fund(const uint8_t* bytes, uint32_t length) {
   return length >= 104 && rd32(bytes + 64) == FUND_KIND;
 }
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
 // A spot market's AMBA opening deposit (docs/markets.md): kind 23 naming a key,
 // each signer's figure over "amoeba/bridge/open-amba/v1" (zero-padded to 32) || genesis field (32) || market (u32 LE)
 // || account (u32 LE) || figure (u64 LE) || key hash (32): 112 bytes, as kind 12's opening observation
@@ -153,9 +154,10 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
   const uint8_t domain[32] = "amoeba/tensor/auth/v1";
   constexpr uint32_t SIGNED = HEADER_BYTES + 64;
   if (form) *form = 1;
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   // The spot market: kind 12 (USDC observed) credits the quote, kind 23 (AMBA observed, worm/worm_vm_fund.cuh's form:
-  // its figure signed under "amoeba/bridge/deposit-amba/v1", no key named) the base.
+  // its figure signed under "amoeba/bridge/deposit-amba/v1", no key named) the base. The unified engine: the row's
+  // usdc and amba (contract 14.8).
   const bool amba = length >= 68 && bc::rd32(bytes + 64) == bc::FUND_KIND;
   if (length < SIGNED + 2 || !bc::same(bytes, domain, 32) || (bc::rd32(bytes + 64) != bc::DEPOSIT_KIND && !amba) ||
 #else
@@ -172,7 +174,11 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
   if (form) *form = 0;
   if (!equal(bytes + 32, signing_chain(genesis.id), 32)) return WRONG_GENESIS;  // the chain id (decision 1)
   const uint32_t market = bc::rd32(bytes + 68), account = bc::rd32(bytes + 72);
+#if TC_UNIFIED
+  if (market != s.chain) return WRONG_MARKET;   // the chain's MARKET (contract 14.1), not a section
+#else
   if (market != s.market.market) return WRONG_MARKET;
+#endif
   if (account >= R) return UNKNOWN_ACCOUNT;
   if (!consistent(s)) return CORRUPT_STATE;
   const uint64_t total = bc::rd64(body);
@@ -188,7 +194,7 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
     if (int(signer) <= last || signer >= bc::hot_count || !(bc::hot_purposes[signer] & 1u /* HOT_RECEIPTS */) ||
         observed < total) return BAD_SIGNATURE;
     last = int(signer);
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
     // Kind 23: the AMBA observation, or with a key named an AMBA opening deposit (open-amba/v1, 112 bytes).
     if (amba && opening) bc::open_amba_message(message, bytes + 32, market, account, observed, body + 8); else
     if (amba) bc::deposit_amba_message(message, bytes + 32, market, account, observed); else
@@ -205,7 +211,11 @@ static __device__ __noinline__ Admission deposit_refusal(const State<R,S,H>& s, 
   if (opening && (root_keyed(s, account) ||
                   (s.roots[account].revoked && s.roots[account].revoked != funding_tag(body + 8))))
     return ACCOUNT_TAKEN;
-#if TC_SPOT
+#if TC_UNIFIED
+  // The unified row: each asset's own received total (contract 3.3, BRIDGE_IN).
+  if (total <= (amba ? s.market.rows[account].amba_received : s.market.rows[account].usdc_received))
+    return ALREADY_EXECUTED;
+#elif TC_SPOT
   // The spot market: each asset's own received total (tc.cuh do_cash, the asset in side).
   if (total <= (amba ? s.market.accounts[account].base_received : s.market.accounts[account].quote_received))
     return ALREADY_EXECUTED;
@@ -244,6 +254,19 @@ static __device__ __noinline__ Admission apply_bridge_deposit(State<R,S,H>& s, c
   }
   TxVector tx = {};
   tx.version = VERSION; tx.op = OP_BRIDGE_IN; tx.market = market; tx.account = account; tx.reserved[0] = total;
+#if TC_UNIFIED
+  // The unified engine (contract 14.8): BRIDGE_IN is a row op; the first live section in directory order takes its
+  // position (none: the engine refuses it BAD_MARKET and credits nothing; the same total sent again later credits it).
+  const bool amba = bc::rd32(bytes + 64) == bc::FUND_KIND;   // kind 23: amba; kind 12: usdc
+  tx.side = amba ? uni::ASSET_AMBA : uni::ASSET_USDC;
+  tx.market = 0;
+  for (uint32_t i = 0; i < s.market.directory_count && !tx.market; ++i)
+    if (s.market.directory[i].state == uni::DIR_LIVE) tx.market = s.market.directory[i].market;
+  uni::apply_request(&s.market, &tx, &result.trade, id, unified_marks(s));
+  if (bc::names_key(body) && (amba ? s.market.rows[account].amba_received : s.market.rows[account].usdc_received))
+    s.roots[account].revoked = funding_tag(body + 8);
+  result.kind = amba ? bc::FUND_KIND : bc::DEPOSIT_KIND;
+#else
 #if TC_SPOT
   const bool amba = bc::rd32(bytes + 64) == bc::FUND_KIND;   // kind 23: the base (AMBA); kind 12: the quote (USDC)
   tx.side = amba ? ASSET_BASE : ASSET_QUOTE;
@@ -270,6 +293,7 @@ static __device__ __noinline__ Admission apply_bridge_deposit(State<R,S,H>& s, c
 #else
   result.kind = bc::DEPOSIT_KIND;
 #endif
+#endif  // TC_UNIFIED
   result.position = s.market.executed;
   auto& saved = s.receipts[(result.position - 1) % H];
   saved = {}; saved.account = account; saved.root = 2; saved.session = 0; saved.nonce = total;

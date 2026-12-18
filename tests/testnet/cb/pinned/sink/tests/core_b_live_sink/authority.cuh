@@ -40,7 +40,7 @@ TC_FN bool bridge_recipient_of(const St& s, const Gen& g, const uint8_t chain[32
   return false;
 }
 template<typename St> TC_FN void settle_words(const St& s, uint64_t* out) {
-#if TC_SETTLEMENT
+#if TC_SETTLEMENT && !TC_UNIFIED
   const auto& r = s.settle.record;
   out[0] = r.phase; out[1] = r.source; out[2] = r.n; out[3] = r.value; out[4] = r.k; out[5] = r.s;
 #else
@@ -82,6 +82,13 @@ template<typename St> TC_FN void oracle_words(const St& s, uint64_t* out) {
 template<typename St> TC_FN bool oracle_held(const St& s) { return s.market.oracle_out <= s.market.oracle_in; }
 #endif
 
+#if TC_RANGES
+// Dense opening/readback: pool, sigma, spread, signed base and exact max,
+// followed by each root's eight packed claims and one pad per FIFO order.
+constexpr uint64_t RANGE_HEAD_WORDS = 5, NO_POOL = UINT64_MAX;
+TC_FN uint64_t pool_word(const RangeTerms& t) { return t.pool < ACCOUNTS ? t.pool : NO_POOL; }
+#endif
+
 #if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING
 constexpr uint64_t BRIDGE_RECIPIENTS_MARK = 0x3150434552445242ull;   // "BRDRECP1": never a settlement phase (0..2)
 // The carried part of a service term's opening (docs/runtime.md,
@@ -97,6 +104,7 @@ constexpr uint64_t BRIDGE_RECIPIENTS_MARK = 0x3150434552445242ull;   // "BRDRECP
 //   validator's auth::falcon_keys at the session's slot and way), then, only for a market
 //   that is Closed or Final, its settlement record (SETTLE_WORDS: [phase, source, n, value, k, s]); none: Open.
 //   An Ed25519 session's words (mark 0) are what they were before the Falcon sessions.
+//   A ranges opening ends with the dense range block described above.
 // The term continues the chain's positions: an order keeps its position (its id and its priority), and a
 // session its grant position, so the opening is the last term's committed state itself. The results ring
 // holds none of the earlier results (they are not consensus state: a retry of an earlier term's request is
@@ -114,6 +122,32 @@ __device__ uint8_t opening_chain_field[32];
 __device__ uint8_t config_network[32];
 __device__ uint32_t opening_checked;
 constexpr uint32_t OPENING_UNCHECKED = 150, OPENING_REFUSED = 151;
+#if TC_RANGES
+template<typename M> static __device__ __noinline__ bool open_ranges(M& m, const uint64_t* w) {
+  constexpr uint64_t R = runtime::ROOTS;
+  if ((w[0] != NO_POOL && w[0] >= R) || w[1] > UINT32_MAX || w[2] > UINT32_MAX) return false;
+  m.rterms = {uint32_t(w[1]), uint32_t(w[2]), w[0] == NO_POOL ? NIL : uint32_t(w[0]), 0};
+  const uint64_t* slots = w + RANGE_HEAD_WORDS;
+  for (uint32_t a = 0; a < R; ++a)
+    for (uint32_t j = 0; j < RG_MAX_CLAIMS; ++j) {
+      const uint64_t word = slots[a * RG_MAX_CLAIMS + j];
+      const uint32_t r = uint32_t(word);
+      const int32_t lots = int32_t(word >> 32);
+      if (word && (!r || !lots || !rg_has_pool(m.rterms) || a == m.rterms.pool ||
+                   rg_gap(r) > RG_T || rg_lo(r) >= rg_hi(r))) return false;
+      m.claims[a][j] = {r, lots};
+    }
+  const uint64_t* orders = slots + R * RG_MAX_CLAIMS;
+  for (uint32_t i = 0; i < m.live; ++i) {
+    const uint32_t r = uint32_t(orders[i]);
+    if (orders[i] > UINT32_MAX || (r && (m.orders[i].account == m.rterms.pool ||
+                                        rg_gap(r) > RG_T || rg_lo(r) >= rg_hi(r)))) return false;
+    m.order_range[i] = r;
+  }
+  return rg_rebuild_exposure(&m) && (rg_has_pool(m.rterms) || !m.pool_wg_net) &&
+         uint64_t(m.pool_pay_at_0) == w[3] && rg_pool_max_e(&m) == w[4];
+}
+#endif
 template<typename St, typename Gen>
 static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const uint64_t* t) {
   constexpr uint64_t R = runtime::ROOTS, S = Validator::SESSIONS_;
@@ -139,10 +173,20 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
   }
   const uint64_t carried = head + session_words;   // the words before the optional settlement record and bridge recipients
   if (words < carried) return 4;
+#if TC_RANGES
+  const uint64_t RANGE_WORDS = RANGE_HEAD_WORDS + R * RG_MAX_CLAIMS + live;
+  if (words - carried < RANGE_WORDS) return 4;
+#endif
 #if !TC_FORMAT_B
   // Without format B the transcript covers every position from 1: only a chain's first term opens here.
   if (executed) return 5;
 #endif
+#if TC_UNIFIED
+  // The unified engine (contract 14.2): the orders are the sections' (tc_live_sink_init loaded them), none here; the
+  // engine's count is the position the term continues from.
+  if (live) return 6;
+  s.market.executed = executed;
+#else
   auto& m = s.market;
   // The book: each order appended at its level's tail in the given order, which must be the book's.
   uint64_t before = 0;
@@ -170,7 +214,13 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
     if (m.levels[BID][p].head != NIL) m.best_bid = p;
     if (m.levels[1 - BID][TICKS - 1 - p].head != NIL) m.best_ask = TICKS - 1 - p;
   }
-#if TC_COLLATERAL
+#if TC_RANGES
+  // The ranges and the pool's terms and exposure, before co_rebuild (the reserved premium is a function of them).
+  if (!open_ranges(m, t + 1 + words - RANGE_WORDS)) return 12;
+#endif
+#if TC_RANGES
+  if (!co_rebuild(&m) || !co_invariants(&m)) return 6;
+#elif TC_COLLATERAL
   co_rebuild(&m);
 #endif
 #if TC_SPOT
@@ -179,6 +229,7 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
   if (!co_invariants(&m)) return 6;
 #endif
   m.executed = executed;
+#endif  // TC_UNIFIED
   const uint32_t kept = executed < H ? uint32_t(executed) : H;
   for (uint32_t i = 0; i < kept; ++i) { s.receipts[i] = {}; s.receipts[i].root = 2; }
   s.receipt_count = kept;
@@ -220,6 +271,9 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
   s.session_count = uint32_t(count);
   const uint64_t* tail = sessions + session_words;
   uint64_t rem = words - carried;
+#if TC_RANGES
+  rem -= RANGE_WORDS;
+#endif
 #if TC_WORM_VM
   // Worm VM v2's bank (Slice 3, recovery): a market whose bank was opened carries it, right after the sessions, as its
   // v2 section (worm_vm/coreb/carry.cuh: magic "WVMBANK1", its length in bytes at word 2), installed below once the
@@ -234,6 +288,13 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
     rem -= vm_bytes / 8;
   }
 #endif
+#if TC_RELIST
+  // Read at the boundary after the sessions/VM, never by guessing from trailing data.
+  if (rem && tail[0] == relist::MARK) {
+    if (rem < 6 || !relist::install(s, tail)) return 18;
+    rem -= 6; tail += 6;
+  } else if (s.settle.terms.k != uint64_t(CO_K)) return 18;
+#endif
   if (rem && tail[0] != BRIDGE_RECIPIENTS_MARK) {
     if (rem < SETTLE_WORDS) return 4;
     // A Closed or Final market opens Closed or Final with its record (auth::init left it Open): a second close or
@@ -241,7 +302,7 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
     // state holds: Closed (close_pass) sets n alone; Final (settle_scalar) sets every field, k the terms', and every
     // position is paid out (net 0); either has an empty book. The closed and final roots bind the event root of the
     // node built on this state (auth.cuh settle_phase_root): no event yet, so the node starts at the opening position.
-#if TC_SETTLEMENT && TC_FORMAT_B && !TC_SPOT
+#if TC_SETTLEMENT && TC_FORMAT_B && !TC_SPOT && !TC_UNIFIED
     const uint64_t* w = tail;
     const uint64_t phase = w[0], source = w[1];
     bool held = live == 0 && source <= settle::SOURCE_COUNCIL &&
@@ -250,6 +311,11 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
     if (phase == settle::PHASE_FINAL) {
       held = held && w[4] == s.settle.terms.k;
       for (uint64_t a = 0; a < R && held; ++a) held = m.accounts[a].net_lots == 0;
+#if TC_RANGES
+      for (uint64_t a = 0; a < R && held; ++a)
+        for (uint32_t j = 0; j < RG_MAX_CLAIMS; ++j) held &= !m.claims[a][j].range;
+      held = held && !m.pool_pay_at_0 && !rg_pool_max_e(&m);
+#endif
     }
     if (!held) return 11;
     auto& r = s.settle.record;
@@ -258,7 +324,8 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
     s.settle.base = executed;
     tail += SETTLE_WORDS; rem -= SETTLE_WORDS;
 #else
-    return 11;  // no settlement in this build, or no format B (opening position 0): nothing could have closed
+    return 11;  // no settlement in this build, or no format B (opening position 0): nothing could have closed; a
+                // unified engine's records are its sections' (contract 14.2)
 #endif
   }
   if (rem) {
@@ -284,7 +351,20 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
 #if TC_ORACLE_CASH
   if (!oracle_held(s)) return 16;  // the oracle words (tc_live_sink_init) pay out more than ever came in
 #endif
-#if TC_WORM_VM
+#if TC_UNIFIED_WORM_VM
+  if (vm_section) {
+    // The engine's bank (stage 2b): worm/worm_vm_unified.cuh worm_uni_install (carry.cuh install_section into the
+    // engine's bank for the spot section the section names, and the unified bank's own checks), then it is open; the
+    // opening digest binds its head (term_end.cuh). Refused: 100 + the reason, and nothing opens.
+    bool named = false;
+    for (uint32_t i = 0; i < 32; ++i) named = named || chain[i];
+    tc_worm::coreb::Blobs blobs = auth::worm_vm_blobs();
+    const uint32_t why = auth::worm_uni_install(s.market, blobs, reinterpret_cast<const uint8_t*>(vm_section), vm_bytes,
+                                                named ? chain : g.id, auth::worm_vm_carry_scratch);
+    if (why) return 100 + why;
+    auth::worm_vm_blobs_keep(blobs);
+  }
+#elif TC_WORM_VM
   if (vm_section) {
     // Every check of carry.cuh install_section (the declared manifest head over the manifest, each field one a bank
     // holds, each blob verified by hash and code statically, appended to this module's arena once, every entry's code
@@ -300,6 +380,17 @@ static __device__ __noinline__ uint32_t open_carried(St& s, const Gen& g, const 
                                                          vm_bytes, m.market, executed, named ? chain : g.id, vm, head,
                                                          auth::worm_vm_carry_scratch);
     if (why) return 100 + why;
+#if TC_RANGES
+    // As at a fresh VM opening and registration, sub-accounts are in the market and bound worms quote whole-grid.
+    for (uint32_t i = 0; i < s.worm_vm.n_allocs; ++i)
+      if (s.worm_vm.allocs[i].sub >= ACCOUNTS) return 17;
+    for (uint32_t i = 0; i < s.worm_vm.n_worms; ++i) {
+      const uint32_t sub = s.worm_vm.worms[i].sub_account;
+      if (sub >= ACCOUNTS) return 17;
+      // Registration preserves pre-existing claims. The VM itself posts only whole-grid orders.
+      for (uint32_t j = 0; j < m.live; ++j) if (m.orders[j].account == sub && m.order_range[j]) return 17;
+    }
+#endif
     auth::worm_vm_blobs_keep(blobs);
     s.worm_vm_units = vm.units; s.worm_vm_mark_n = vm.mark_n; s.worm_vm_margin_bps = vm.margin_bps;
     s.worm_vm_open = 1;
@@ -419,7 +510,11 @@ template<typename St> TC_FN void authority_readback(const St& s, uint64_t* out, 
   }
   out[0] = R; out[1] = C; out[2] = K; out[3] = F + I; out[4] = P; out[5] = s.deprecated;
   const uint64_t authority = 3 + 3 * R + 9 * C + FALCON_KEY_WORDS * (F + I) + OPENED_WORDS * K + 4 * P + 4 +
+#if TC_RELIST
+                             (s.deprecated ? 2 : 0) + (s.settle.relist_week ? 6 : 0);
+#else
                              (s.deprecated ? 2 : 0);
+#endif
 #if TC_MARKET_TRANSFER
   const auto* x=xfer::section(s.market);
   if (!xfer::valid_hash(s.market)) { out[0]=out[2]=UINT64_MAX; return; }
@@ -429,6 +524,13 @@ template<typename St> TC_FN void authority_readback(const St& s, uint64_t* out, 
   __builtin_memcpy(out+start,x,xfer::size(x));
 #endif
   if (capacity < authority) return;
+#if TC_RELIST
+  if (s.settle.relist_week) {
+    auto contract = relist::current(s);
+    out[authority - 6] = relist::MARK;
+    __builtin_memcpy(out + authority - 5, &contract, sizeof(contract));
+  }
+#endif
   if (capacity >= authority + SETTLE_WORDS) settle_words(s, out + authority);
 #if TC_CREDIT
   // The credit line after the record (credit_words: the export's format v5), when `capacity` also holds it.

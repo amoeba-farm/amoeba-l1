@@ -55,6 +55,12 @@ enum Reason : uint8_t {
 #if TC_COLLATERAL
   // 13 is the slots layer's SLOT_QUOTE, 14 the settlement layer's MARKET_CLOSED.
   COLLATERAL_SHORT = 15,    // the taker's free collateral would go negative: refused whole
+#if TC_RANGES
+  // 20-22, not 16-18: TC_CREDIT uses 16, and the two must compose.
+  BAD_RANGE = 20,           // an OP_LIMIT's pad: a field above T, lo >= hi, or a range on the pool's own order
+  RANGE_BUSY = 21,          // the distinct claim or resting reservation cannot fit the eight slots
+  POOL_SHORT = 22,          // the pool cannot cover its peak liability, or the fill has no pool
+#endif
 #endif
 #if TC_CREDIT
   // The credit owner's limit order while its market lends it (credit_limit > 0): it quotes through the worm only
@@ -141,11 +147,14 @@ using Balance = SpotBalance;
 constexpr uint8_t ASSET_QUOTE = 0, ASSET_BASE = 1;
 #else
 // The committed account row (spec section 2): collateral replaces cash_ticks.
+#if !TC_UNIFIED
+// (TC_UNIFIED: the row is tc/unified.cuh's uni::Row, and no Balance exists, so every path not yet ported refuses.)
 struct Balance {
   int64_t net_lots, collateral;
   uint64_t sent, received;
 };
 static_assert(sizeof(Balance) == 32, "the collateral row is 32 bytes");
+#endif
 #endif
 // Per account, NOT committed: the sums of its resting orders (bid lots, sum of
 // price times lots over bids, the same over asks). A function of the book:
@@ -157,6 +166,9 @@ struct CoAgg {
 constexpr int64_t CO_K = 2000;
 constexpr int64_t CO_TOP = TICKS - 1;
 constexpr uint64_t CO_TOTAL_MAX = uint64_t(1) << 62;  // a market's total collateral (spec C5)
+#if TC_RANGES
+#include "../ranges.cuh"
+#endif
 #else
 struct Balance {
   int64_t net_lots, cash_ticks;
@@ -168,12 +180,23 @@ struct Balance {
 // success and rejection; they do not depend on a wrapping generation counter.
 // Under TC_COLLATERAL=1 overflow preflight is co_admits, so BalancePreflight is unused.
 #define TC_HAS_BALANCE_PREFLIGHT (!TC_COLLATERAL || !TC_CB_100K_SCALE)
+#if !TC_UNIFIED
+// (TC_UNIFIED: the market is a section of tc/unified.cuh's uni::Engine; no MarketState exists.)
 struct BalancePreflight {
   Balance projected[ACCOUNTS];
   uint32_t touched[ACCOUNTS], marked[ACCOUNTS];
 };
 
 // A market's whole hot state, resident in GPU memory.
+#ifndef TC_RELIST
+#define TC_RELIST 0
+#endif
+#ifndef TC_COMPACT_STACK
+#define TC_COMPACT_STACK 0
+#endif
+#if TC_RELIST && (TC_SPOT || !TC_COLLATERAL || !TC_SETTLEMENT)
+#error "TC_RELIST requires collateralized futures with settlement"
+#endif
 struct MarketState {
   uint8_t digest[32];
   uint64_t executed;  // E_m
@@ -196,6 +219,10 @@ struct MarketState {
   // zeroes them. The term's end rolls the grid on their volume-weighted tick (spot_roll_tick).
   uint64_t roll_lots[2], roll_ticks[2];
 #else
+#if TC_RELIST
+  int64_t k;
+  uint64_t k_pad;  // Keep enclosing scan workspaces aligned modulo 16 (parallel/scan.cuh).
+#endif
   uint64_t total_collateral;  // committed in the market header
 #endif
   uint32_t test_faucet;       // genesis flag (bound by the genesis state's rows, not hashed itself)
@@ -220,9 +247,31 @@ struct MarketState {
   // paid back; the oracle holds oracle_in - oracle_out. Committed in the market header after the credit line.
   uint64_t oracle_in, oracle_out;
 #endif
+#if TC_RANGES
+  RangeTerms rterms;
+  RangeClaim claims[ACCOUNTS][RG_MAX_CLAIMS];
+  uint32_t order_range[ORDERS];
+  int64_t prem[ACCOUNTS];
+  int64_t pool_slope[TICKS], pool_pay_at_0, pool_wg_net;
+  uint64_t pool_e_bound;
+  uint32_t ranged, ranged_resting;
+#endif
 };
+#if TC_RANGES
+static_assert(sizeof(MarketState) % 16 == 0, "range state preserves aligned market copies");
+#endif
 #if TC_CREDIT
 constexpr uint32_t CREDIT_NONE = 0xFFFFFFFFu;
+#endif
+#endif
+
+#if TC_RELIST
+constexpr uint64_t CO_K_MAX = 2000000;
+static_assert(uint64_t(UINT32_MAX) * CO_TOP * CO_K_MAX <= INT64_MAX);
+TC_FN int64_t market_k(const MarketState& m) { return m.k; }
+#else
+// Preserve the legacy translation unit, including constant divisions in the margin proofs.
+#define market_k(m) CO_K
 #endif
 
 // Which balances and which price levels an event wrote, for whoever keeps a
@@ -232,6 +281,9 @@ constexpr uint32_t CREDIT_NONE = 0xFFFFFFFFu;
 struct Touched {
   uint64_t accounts[ACCOUNTS / 64];
   uint64_t levels[2][TICKS / 64];
+#if TC_RANGES
+  uint64_t ranges[ACCOUNTS / 64];  // accounts whose claim slots changed
+#endif
 };
 static_assert(ACCOUNTS % 64 == 0 && TICKS % 64 == 0, "one bit each, in whole words");
 

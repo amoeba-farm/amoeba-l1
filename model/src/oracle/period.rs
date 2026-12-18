@@ -4,6 +4,42 @@
 //! its Solana account layout and address bump.
 use crate::{Error, Res};
 
+/// Weekly and quarter boundaries are disjoint. The validated expiry therefore
+/// identifies the kind without adding a byte to existing periods or logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeriodKind {
+    Quarter,
+    Weekly,
+}
+
+impl PeriodKind {
+    pub fn of_expiry(expiry: u64) -> Self {
+        if crate::time::is_weekly_expiry(expiry) {
+            Self::Weekly
+        } else {
+            Self::Quarter
+        }
+    }
+
+    pub(crate) fn window_start(self, end: u64) -> u64 {
+        match self {
+            Self::Quarter => crate::time::settlement_window_start(end),
+            Self::Weekly => end.saturating_sub(crate::time::DAY),
+        }
+    }
+
+    /// The date bound into this contract's listing mix commitment.
+    pub(crate) fn start(self, expiry: u64) -> u64 {
+        match self {
+            Self::Quarter => {
+                let (year, quarter) = ameba_oracle_heads::time::contract_quarter(expiry);
+                ameba_oracle_heads::time::quarter_start(year, quarter)
+            }
+            Self::Weekly => expiry.saturating_sub(crate::time::WEEK),
+        }
+    }
+}
+
 /// The largest number of value decimals a period may carry (the interface's
 /// `MAX_VALUE_DECIMALS`).
 pub const MAX_VALUE_DECIMALS: u8 = 18;
@@ -39,6 +75,10 @@ pub struct Period {
 }
 
 impl Period {
+    pub fn kind(&self) -> PeriodKind {
+        PeriodKind::of_expiry(self.expiry_ts)
+    }
+
     pub fn new_forming(
         product_id: [u8; 32],
         planned_listing_ts: u64,

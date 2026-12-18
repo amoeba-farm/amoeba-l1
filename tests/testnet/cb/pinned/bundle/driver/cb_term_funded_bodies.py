@@ -323,6 +323,8 @@ class Bodies:
         if self.status[0]:
             raise RuntimeError('funded descriptor rejected')
         self.disk = ThreadPoolExecutor(self.workers) if self.workers and not self.nodisk else None
+        if gpu.endpoint_cleanup is not None and self.disk:
+            gpu.endpoint_cleanup.callback(self.disk.shutdown)
         if self.disk or self.nodisk:
             gpu.run('tc_term_funded_archive_mode', U32(1))
         if self.nodisk_drafts:
@@ -343,11 +345,16 @@ class Bodies:
             # draft path acknowledges a body by its write: there the first failure stops the archive, as before.
             self.nodisk_archive = BackgroundArchive(self.nodisk_write, max(1, self.workers), self.nodisk_bound,
                                                     fatal=bool(self.nodisk_drafts))
+            if gpu.endpoint_cleanup is not None:
+                gpu.endpoint_cleanup.callback(self.nodisk_archive.drain)
         # Catch-up from the leader's archive (docs/runtime.md): the leader, fixed layout, source ring.
         self.archive_server = None
         if (self.role == 0 and self.nodisk_archive is not None and api_source_ring is not None
                 and os.environ.get('TC_TERM_ARCHIVE_SERVE', '1') == '1' and gpu.has_function('tc_term_archive_serve')):
             self.archive_server = ArchiveServer(gpu, self, api_source_ring[1])
+            if gpu.endpoint_cleanup is not None:
+                gpu.endpoint_cleanup.callback(self.archive_server.thread.join)
+                gpu.endpoint_cleanup.callback(self.archive_server.halt)
             self.nodisk_archive.tap = self.archive_server.keep
         elif self.role == 0:
             print(json.dumps(dict(archive_serve='off', nodisk=self.nodisk_archive is not None,

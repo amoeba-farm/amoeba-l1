@@ -47,6 +47,7 @@ OUTPUT_FILES = re.compile(r'^(result|state|end|opening-refused|disk|progress|sta
 SIDE_FILES = {
     'TC_BRIDGE_CONFIG': dict(place='input', file=True),
     'TC_TERM_TRANSFER_ACTIVATION': dict(place='input', file=True),
+    'TC_TERM_RELIST_JSON': dict(place='run', file=True, down=True),  # may be published at settlement
     'TC_TRANSFER_PUBLIC_ROWS': dict(place='run', up=['*.json']),
     'TC_BRIDGE_DIR': dict(place='run', up=['v{role}/keys.json', 'v{role}/signed-*.json', 'v{role}/observer.json'],
                           down=['watch.json', 'v{role}/release-*.json','v{role}/xfer-*.json']),

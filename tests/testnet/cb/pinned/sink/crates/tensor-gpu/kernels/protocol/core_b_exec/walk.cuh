@@ -101,9 +101,16 @@ TC_FN bool record_one(auth::State<R,S,H>& s, auth::Result& result) {
 #endif
 #if TC_WORM_VM
   // A v2 event's leaf was formed where it ran (auth::record / worm_vm_auth.cuh), binding the manifest head after it.
+#if TC_UNIFIED_WORM_VM
+  // (A unified chain: the outcome's position is the bank section's, the result's the chain's: contract 14.1.)
+  if (auth::worm_vm_kind(result.kind)) {
+    if (!result.trade.position) return false;
+  } else
+#else
   if (auth::worm_vm_kind(result.kind) || result.kind == auth::WORM_FUND) {
     if (result.trade.position != result.position) return false;
   } else
+#endif
 #endif
 #if TC_COLLATERAL
   // The ordered walk computes CASH leaves with the actual cash outcome, like trades.
@@ -112,7 +119,7 @@ TC_FN bool record_one(auth::State<R,S,H>& s, auth::Result& result) {
 #if TC_MARKET_TRANSFER
       result.kind == 13u ||
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
       result.kind == 23u /* a spot market's observed AMBA, as kind 12 */ ||
 #endif
       result.kind == 12u /* bridge_chain::DEPOSIT_KIND */) {
@@ -121,7 +128,10 @@ TC_FN bool record_one(auth::State<R,S,H>& s, auth::Result& result) {
 #else
   if (result.kind == auth::TRADE) {
 #endif
+#if !TC_UNIFIED
+    // (The unified engine: the outcome's position is its section's, the result's the chain's: contract 14.1.)
     if (result.trade.position != result.position) return false;
+#endif
   } else if (!auth::control_leaf(result, kept.request)) return false;
   for (unsigned i = 0; i < 32; ++i) result.history[i] = result.trade.digest[i];
   kept.result = result;
@@ -386,7 +396,13 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
           c.market, w->trades, w->requests, w->positions, trades, w->walk, g, list_end, owner, idle, true);
 #else
       constexpr bool inert = false;
+#if TC_UNIFIED
+      // The unified engine's walk (parallel/walk.cuh): its writes marked into the candidate's run of marks.
+      const bool ok = parallel::walk_window<ExecTypes<A>::H>(c.market, w->trades, w->requests, w->positions, trades, w->walk, g,
+                                                             auth::unified_marks(c));
+#else
       const bool ok = parallel::walk_window<ExecTypes<A>::H>(c.market, w->trades, w->requests, w->positions, trades, w->walk, g);
+#endif
 #endif
 #if TC_ENGINE && TC_CO_SERIAL_MARGIN_BOUND && TC_MARKET_ACCOUNTS > 1024
       const auto& engine = w->walk.engine;
@@ -424,9 +440,16 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
     // only a broken or hostile order meets this. Otherwise its VM phase runs on the whole grid before rank 0 applies its
     // row (worm/worm_vm_auth.cuh worm_vm_grid_tick).
     const bool vm_tick = auth::worm_vm_row_kind(ev[at].bytes, ev[at].length) == auth::WORM_TICK;
+#if TC_UNIFIED_WORM_VM
+    // (A unified chain: the units are the engine bank's opening's.)
+    const bool vm_tick_fits = !vm_tick ||
+        c.market.executed - x.parent_executed + (n - at) +
+                tc_worm::coreb::placement_bound(c.market.worm_units, tc_worm::coreb::WORMS) <= uint64_t(ExecTypes<A>::H);
+#else
     const bool vm_tick_fits = !vm_tick ||
         c.market.executed - x.parent_executed + (n - at) +
                 tc_worm::coreb::placement_bound(c.worm_vm_units, tc_worm::coreb::WORMS) <= uint64_t(ExecTypes<A>::H);
+#endif
     if (vm_tick && vm_tick_fits) auth::worm_vm_grid_tick(c, genesis, ev[at].bytes, ev[at].length, g);
 #endif
     if (!rank) {
@@ -452,7 +475,11 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
         sr.begin = at + 1;
 #endif
       } else {
+#if TC_UNIFIED
+        parallel::FactVerification fact{w->facts[at]}; auth::ScalarExecution execution; execution.marks = auth::unified_marks(c);
+#else
         parallel::FactVerification fact{w->facts[at]}; auth::ScalarExecution execution; execution.kept = &c.kept;
+#endif
         w->admissions[at] = auth::apply_with(c, genesis, ev[at].bytes, ev[at].length, w->results[at], w->scratch[0], fact, execution);
         if (w->admissions[at] == auth::CORRUPT_STATE) { sr.adm = auth::CORRUPT_STATE; sr.stop = 1; }
         else if (w->admissions[at] == auth::APPLIED && settle::is_import(ev[at].bytes, ev[at].length)) sr.imports = 1;
@@ -578,9 +605,16 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
 #if TC_CB_MIXED_SPARSE_NONCE
   if (sr.stop) return auth::CORRUPT_STATE;
 #endif
+#if TC_UNIFIED
+  // The unified engine: every write of the node (the walk, the barriers, the imports) went into the candidate's run
+  // of marks (auth::unified_marks), which the state root marks into its kept trees: nothing to derive here.
+  (void)kept_untouched; (void)active_accounts; (void)active_count;
+  if (false) {
+#else
   if (*reinterpret_cast<volatile uint32_t*>(&sr.imports)) {
     if (!rank) merkle::kept_reset(c.kept);
   } else {
+#endif
     // The proof covered every market action. Grants and refusals leave book
     // and collateral leaves unchanged. Rebind the parent's verified forest
     // to the new execution position using the ordinary cache validity check.
@@ -620,8 +654,10 @@ __device__ __noinline__ auth::Admission exec_walk(A& a, const auth::Request* ev,
       }
     }
 #endif
+#if !TC_UNIFIED
     merkle::kept_derive(D.market, D.kept, c.market, c.kept, g, same_leaves, ends, owners,
                         kept_untouched, active_accounts, active_count);
+#endif
   }
   g.sync(); CBX_T(S_KEPT);
   return *reinterpret_cast<volatile auth::Admission*>(&sr.adm);

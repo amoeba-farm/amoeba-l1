@@ -81,7 +81,12 @@ static_assert(MAX_SIGNED_BYTES + 2 <= MAX_REQUEST_BYTES && HEADER_BYTES + 64 + 2
 //   market, whose surviving fresh orders rest inside the TICK's own event (worm/worm_vm_auth.cuh).
 // WORM_FUND (23; docs/worm.md): bridged AMBA into an owner's worm-stake funds, in kind 12's
 //   form (bridge_chain.cuh) and taken before any parse as kind 12 is (worm/worm_vm_fund.cuh); never parsed here.
+#ifdef TC_ORDERING_WIRE
+constexpr uint32_t WORM_UPLOAD_PART = 19, WORM_REGISTER = 20, WORM_CONTROL = 21, WORM_TICK = 22;
+constexpr uint32_t WORM_FUND = 23;
+#else
 constexpr uint32_t WORM_UPLOAD_PART = 19, WORM_REGISTER = 20, WORM_CONTROL = 21, WORM_TICK = 22, WORM_FUND = 23;
+#endif
 constexpr uint32_t WORM_PART_BODY = 32 + 736;
 static_assert(HEADER_BYTES + WORM_PART_BODY == MAX_SIGNED_BYTES && HEADER_BYTES + WORM_PART_BODY + 2 <= MAX_REQUEST_BYTES,
               "an upload part fits a request");
@@ -324,7 +329,36 @@ TC_FN bool parse(const uint8_t* bytes, uint32_t length, Parsed& p) {
     // Every other body has them zero.
     const bool cash = p.kind == CASH;
     const bool destination = cash && p.trade.op == OP_WITHDRAW;
+#if TC_UNIFIED
+    // The unified engine's cash ops (contract 3): 8 DEPOSIT, 9 WITHDRAW, 11 ORACLE_IN and 14 MOVE, the asset in `side`;
+    // a MOVE's reserved[1] is its open tag (its reserved[2] and the rest of its form are the engine's, contract 3.1).
+    const bool move = cash && p.trade.op == uni::OP_MOVE;
+#if TC_UNIFIED_WORM_VM
+    // With the engine's worm (docs/worm.md 6.8): 15 STAKE and 16 UNSTAKE too, a cash request's
+    // form (the engine's do_stake checks the rest: AMBA only, the amount in reserved[0]).
+    const bool stake = cash && (p.trade.op == uni::OP_WORM_STAKE || p.trade.op == uni::OP_WORM_UNSTAKE);
     if (p.trade.version != VERSION || p.trade.flags || p.trade.pad ||
+        (!cash && p.trade.reserved[0]) || (!destination && !move && (p.trade.reserved[1] || p.trade.reserved[2])) ||
+        (!cash && p.trade.op != OP_LIMIT && p.trade.op != OP_CANCEL) ||
+        (cash && p.trade.op != OP_DEPOSIT && p.trade.op != OP_WITHDRAW && p.trade.op != uni::OP_ORACLE_IN && !move &&
+         !stake) ||
+        p.trade.market != p.market || p.trade.account != p.account || p.trade.nonce != p.nonce) return false;
+#else
+    if (p.trade.version != VERSION || p.trade.flags || p.trade.pad ||
+        (!cash && p.trade.reserved[0]) || (!destination && !move && (p.trade.reserved[1] || p.trade.reserved[2])) ||
+        (!cash && p.trade.op != OP_LIMIT && p.trade.op != OP_CANCEL) ||
+        (cash && p.trade.op != OP_DEPOSIT && p.trade.op != OP_WITHDRAW && p.trade.op != uni::OP_ORACLE_IN && !move) ||
+        p.trade.market != p.market || p.trade.account != p.account || p.trade.nonce != p.nonce) return false;
+#endif
+#else
+#if TC_RANGES
+    // Capped ranges (docs/markets.md, "Capped ranges"): a limit carries its range in pad
+    // (lo | (T - hi) << 16, zero: [0, T]). Parse takes any value there, so a bad range becomes an ordered
+    // BAD_RANGE outcome (tc::validate) instead of a MALFORMED drop; a cancel and a cash request keep pad zero.
+    if (p.trade.version != VERSION || p.trade.flags || (p.trade.pad && (cash || p.trade.op != OP_LIMIT)) ||
+#else
+    if (p.trade.version != VERSION || p.trade.flags || p.trade.pad ||
+#endif
         (!cash && p.trade.reserved[0]) || (!destination && (p.trade.reserved[1] || p.trade.reserved[2])) ||
         (!cash && p.trade.op != OP_LIMIT && p.trade.op != OP_CANCEL) ||
         (cash && p.trade.op != OP_DEPOSIT && p.trade.op != OP_WITHDRAW
@@ -333,8 +367,15 @@ TC_FN bool parse(const uint8_t* bytes, uint32_t length, Parsed& p) {
 #endif
         ) ||
         p.trade.market != p.market || p.trade.account != p.account || p.trade.nonce != p.nonce) return false;
+#endif
+#else
+#if TC_RANGES
+    // The ordering cubin builds without collateral but must order a ranged limit like the sink parses it (any pad
+    // on OP_LIMIT, zero on a cancel), or it would drop it as MALFORMED before the sink could refuse or execute it.
+    if (p.trade.version != VERSION || p.trade.flags || (p.trade.pad && p.trade.op != OP_LIMIT) ||
 #else
     if (p.trade.version != VERSION || p.trade.flags || p.trade.pad ||
+#endif
         p.trade.reserved[0] || p.trade.reserved[1] || p.trade.reserved[2] ||
         (p.trade.op != OP_LIMIT && p.trade.op != OP_CANCEL) ||
         p.trade.market != p.market || p.trade.account != p.account || p.trade.nonce != p.nonce) return false;

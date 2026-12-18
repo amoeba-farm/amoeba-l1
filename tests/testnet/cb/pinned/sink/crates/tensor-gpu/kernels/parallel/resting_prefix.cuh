@@ -2,6 +2,7 @@
 #include "market.cuh"
 
 namespace tc::parallel {
+#if !TC_UNIFIED
 // A conservative span with no possible fill. Earlier cancellations never relax
 // these bounds: that can shorten a span, but cannot move a later fill ahead of
 // them. Both initial liquidity and every earlier addition participate in the
@@ -165,4 +166,5 @@ __device__ __noinline__ bool resting_prefixes(Work& w,Output* outputs,GridGroup 
 #endif
   grid.sync();return true;
 }
+#endif  // !TC_UNIFIED
 } // namespace tc::parallel

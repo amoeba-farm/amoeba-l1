@@ -16,7 +16,12 @@ name=${3:-production}
 [[ $name =~ ^[a-z0-9-]+$ ]] || { echo "PROFILE is a profile's file name under profiles/ (e.g. production-credit)" >&2; exit 2; }
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 cb=$(cd -- "$here/.." && pwd)
+# The six-market layout uses ordinary spot. The explicit spot-compact benchmark
+# variant adds compact signing frames and records them under its own marker.
 profile=$here/profiles/$name.json
+if [[ $name == production-credit-vm-spot-compact ]]; then
+  profile=$here/profiles/production-credit-vm-spot.json
+fi
 [[ -f $profile ]] || { echo "no profile $profile" >&2; exit 2; }
 split=${PINNED_SPLIT_COMPILE:-}
 arch=${TC_CUDA_ARCH:-}  # the cards' SASS target (pinned/build.sh TC_CUDA_ARCH): which cards, not which code
@@ -32,18 +37,22 @@ for k, v in json.load(open(sys.argv[1]))['build'].items():
     print(f'export {k}={shlex.quote(v)}')
 PY
 )"
+[[ $name != production-credit-vm-spot-compact ]] || export TC_COMPACT_STACK=1
 [[ -n $split ]] && export PINNED_SPLIT_COMPILE=$split
 [[ -n $arch ]] && export TC_CUDA_ARCH=$arch
 # No NVIDIA DOCA: pinned/build.sh compiles both cubins with -DTC_GPUNETIO=0 (PINNED_GPUNETIO, dropped above, is never set).
 export TENSOR_CUDA_HOME=${TENSOR_CUDA_HOME:-/workspace/cuda-12.9}
 bash "$cb/harden/build-sparse-arrival.sh" "$out"
-python3 -I - "$profile" "$out" "$label" "${arch:-sm_86}" <<'PY'
-import hashlib, json, sys, time
+python3 -I - "$profile" "$out" "$label" "${arch:-sm_86}" "$name" <<'PY'
+import hashlib, json, os, sys, time
 from pathlib import Path
 profile, out, label, arch = json.load(open(sys.argv[1])), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-marker = dict(profile=profile['profile'], build=profile['build'], source=label, cuda_arch=arch,
+name = sys.argv[5]
+if 'TC_COMPACT_STACK' in os.environ:
+    profile['build']['TC_COMPACT_STACK'] = os.environ['TC_COMPACT_STACK']
+marker = dict(profile=name, build=profile['build'], source=label, cuda_arch=arch,
               built=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
               sha256sums=hashlib.sha256((out / 'SHA256SUMS').read_bytes()).hexdigest())
-(out / f'{profile["profile"]}.json').write_text(json.dumps(marker, indent=1) + '\n')
+(out / f'{name}.json').write_text(json.dumps(marker, indent=1) + '\n')
 print(json.dumps(marker))
 PY

@@ -6,7 +6,13 @@
 #include "../crypto/slh_dsa.cuh"
 #include "../crypto/ed25519.cuh"
 #include "../crypto/ed25519_fast.cuh"
+#if TC_UNIFIED
+// The unified engine's commitments (the unified contract sections 13 and 14.8): the engine
+// root in the market root's place.
+#include "../commitment/unified.cuh"
+#else
 #include "../commitment/market.cuh"
+#endif
 #if TC_MAKER_SLOTS
 // The slot layer (crates/tensor-gpu/slots, the guard layer checked against
 // tests/slots_model/reference.py). Kept in its own directory: the guard fixture
@@ -67,7 +73,10 @@ namespace tc::auth {
 #if TC_WORM_VM
 } // namespace tc::auth
 #include "../../worm/worm_vm_auth.cuh"
+#if !TC_UNIFIED_WORM_VM
+// (A unified chain's kind 23 is BRIDGE_IN of AMBA into the row: bridge_chain.cuh; the stake is the row's, STAKE 15.)
 #include "../../worm/worm_vm_fund.cuh"
+#endif
 namespace tc::auth {
 #endif
 #include "auth/backup.cuh"

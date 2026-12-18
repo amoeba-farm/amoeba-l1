@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Launch four isolated CUDA validator processes and an independent client.
+"""Launch four CUDA validators and an independent client.
 
-Each validator on its own host's card with --roster (docs/runtime.md). The client runs in its own context
-on the leader's physical card so their GPU globaltimer timestamps are comparable.
+Each validator on its own host's card with --roster (docs/runtime.md). Local endpoints use separate processes by default.
+TC_CARD_HOST_DIR selects one daemon per local card. In that mode use absolute paths for
+per-market files in the environment.
 Only a public roster, readiness and diagnostic data cross the filesystem.
 """
 import argparse
@@ -44,7 +45,9 @@ def wait_endpoints(endpoints, deadline):
 
 
 def wait_files(directory, pattern, n, deadline, endpoints=()):
+    from cb_term_stream_host import SERVICE_STOP
     while len(list(directory.glob(pattern))) != n:
+        SERVICE_STOP.check_setup()
         codes = [endpoint.poll() for endpoint in endpoints]
         if any(code is not None for code in codes):
             raise RuntimeError(f'endpoint exited before {pattern}: {codes}')
@@ -63,7 +66,10 @@ def uuid_of(gpu):
     return bytes(result).hex()
 
 
-def endpoint(args):
+def endpoint(args, shared_context=None, stop_event=None):
+    from cb_term_stream_host import SERVICE_STOP
+    SERVICE_STOP.phase, SERVICE_STOP.asked, SERVICE_STOP.event = 'setup', False, stop_event
+    SERVICE_STOP.check_setup()
     v, directory = args.role, args.directory
     # Validators on separate hosts (multihost.py): with a roster, every socket has its container port and binds the
     # host's bind address, peers are where the roster says each viewer reaches them, and the run directory's signals
@@ -188,7 +194,16 @@ def endpoint(args):
         if os.getenv('TC_TERM_BRIDGE_RELAY') == '1' and v in (0, 1, 2, 3):
             for k, val in roster.relay_env(v).items():
                 os.environ.setdefault(k, val)
-    with Gpu(args.cubin) as gpu, Bridge(args.bridge, gpu.context, ports, bind=bridge_bind, cpu=rx_cpu,
+    extra_modules = []
+    live_sink = os.getenv('TC_TERM_LIVE_SINK')
+    if live_sink:
+        from cb_live_term_openings import listener_roles
+        if v in listener_roles(os.getenv('TC_TERM_LIVE_ROLE', '1')):
+            extra_modules.append(live_sink)
+    receipt_client = os.getenv('TC_TERM_LIVE_RECEIPT_CLIENT')
+    if receipt_client and v == 4:
+        extra_modules.append(receipt_client)
+    with Gpu(args.cubin, extra_modules=extra_modules, shared_context=shared_context) as gpu, Bridge(args.bridge, gpu.context, ports, bind=bridge_bind, cpu=rx_cpu,
                                         out_mode=out_mode, out_capacity=capacity, in_capacity=inbound) as service:
         # Host idle (host_idle.py): the driver's polling threads share this bridge library's activity clock.
         import host_idle
@@ -291,6 +306,7 @@ def endpoint(args):
         durable = 0
         finished = False
         while True:
+            SERVICE_STOP.check_setup()
             gpu.launch_async(rx, 'tc_term_bridge_pump', blocks=5)
             gpu.launch_async(verifier, 'tc_term_bridge_check', blocks=5, threads=128)
             gpu.stream_sync(rx)
@@ -435,6 +451,13 @@ def public_endpoint_environment(environment):
 
 
 def run(args):
+    if os.getenv('TC_CARD_HOST_DIR') and not args.roster:
+        # The daemon has its own cwd. Resolve file arguments in the launcher's
+        # directory just as Popen would when starting its child here.
+        for name in ('cubin', 'bridge', 'workdir', 'output_dir', 'funded_corpus', 'funded_keys'):
+            path = getattr(args, name)
+            if path is not None:
+                setattr(args, name, path.resolve())
     devices = args.devices.split(',')
     if len(devices) != 4:
         raise ValueError('--devices is a comma-separated list for four validators')
@@ -564,7 +587,11 @@ def run(args):
                 elif args.service_port:
                     # Service mode (tests/testnet/cb/service): the gateway's own socket is the registered client.
                     cmd += ['--api-port', str(args.service_port)]
-                procs.append(subprocess.Popen(cmd, env=env))
+                if host_dir := os.getenv('TC_CARD_HOST_DIR'):
+                    from card_host import CardHostClient
+                    procs.append(CardHostClient(Path(host_dir) / f'card-{device}.sock', cmd[3:], env))
+                else:
+                    procs.append(subprocess.Popen(cmd, env=env))
             deadline = time.monotonic() + args.timeout + 10
             if hosts is not None:
                 deadline += 120     # the agents stage the public genesis first
@@ -644,7 +671,7 @@ def run(args):
                 hosts.close()
 
 
-if __name__ == '__main__':
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cubin', type=Path)
     parser.add_argument('bridge', type=Path)
@@ -677,7 +704,7 @@ if __name__ == '__main__':
     parser.add_argument('--api-port', type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument('--role', type=int, choices=range(5), help=argparse.SUPPRESS)
     parser.add_argument('--directory', type=Path, help=argparse.SUPPRESS)
-    parsed = parser.parse_args()
+    parsed = parser.parse_args(argv)
     if not math.isfinite(parsed.range_interval_ms) or not 0 <= parsed.range_interval_ms <= ((1 << 64) - 1) // max(128, parsed.stream_ranges) / 1e6:
         parser.error('range offer period exceeds the device clock representation')
     parsed.range_interval_ns = round(parsed.range_interval_ms * 1e6)
@@ -703,4 +730,9 @@ if __name__ == '__main__':
     if parsed.api_client and (not 0 <= parsed.api_retry_ms < parsed.timeout * 1000 or parsed.api_retries < 0
                               or bool(parsed.api_retry_ms) != bool(parsed.api_retries)):
         parser.error('an API retry delay shorter than the timeout requires a positive retry count')
+    return parsed
+
+
+if __name__ == '__main__':
+    parsed = parse_args()
     (run if parsed.role is None else endpoint)(parsed)

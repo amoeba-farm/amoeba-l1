@@ -1,0 +1,62 @@
+{
+  "schema": "amoeba.l1.board.v1",
+  "product": "AMBA",
+  "schedule": "weekly",
+  "base": 50,
+  "locked": true,
+  "params": {
+    "slashRateBps": 1000,
+    "maxStrikes": 2,
+    "proposerSlashBps": 10000,
+    "prizeCutBps": 2000,
+    "baseFillPrize": 5000000,
+    "fillPrizeSlopePpb": 0,
+    "baseUpdatePrize": 1000000,
+    "updatePrizeSlopePpb": 0,
+    "claimBond": 0,
+    "challengeBond": 5000000,
+    "challengeWindowSecs": 60,
+    "challengeExtensionSecs": 21600,
+    "headTtlSecs": 1209600,
+    "cooldownSecs": 1209600,
+    "minDelegators": 1,
+    "minLiveSources": 1,
+    "minSettleWeight": 1,
+    "alphaBps": 0,
+    "floorPost": 100,
+    "betaBps": 5000,
+    "floorActivate": 100
+  },
+  "items": [
+    {
+      "key": "AMBA",
+      "bucketId": "414d424100000000000000000000000000000000000000000000000000000000",
+      "weightBps": 10000,
+      "mixBps": [
+        10000,
+        0,
+        0
+      ],
+      "basis": "matched",
+      "sentences": {
+        "spot": "USDC per 10,000 AMBA on L1 spot market 5.",
+        "contract": "No contract allocation.",
+        "lta": "No LTA allocation."
+      }
+    }
+  ],
+  "sources": [
+    {
+      "key": "SPOT",
+      "item": "AMBA",
+      "channel": "spot",
+      "name": "AMBA/USDC",
+      "spec": "Committed distinct-root AMBA/USDC lot-weighted spot fills on market 5, in USDC atoms per 10,000 AMBA.",
+      "fetch": {
+        "kind": "l1-spot",
+        "market": 5,
+        "window_s": 17280
+      }
+    }
+  ]
+}

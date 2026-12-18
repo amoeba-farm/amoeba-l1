@@ -145,17 +145,26 @@ def align8(n):
 
 
 def profile_build(c):
-    """The build switches of the profile this market runs under (service.py --profile; a spot market its -spot one)."""
+    """The build switches of the profile this market runs under (service.py --profile; a spot market its -spot one, a
+    unified chain its -unified one)."""
     name = getattr(c.hub, 'profile', None)
-    for candidate in ([f'{name}-spot'] if name and getattr(c, 'spot', False) else []) + ([name] if name else []):
+    kind = '-unified' if getattr(c, 'unified', False) else '-spot' if getattr(c, 'spot', False) else None
+    for candidate in ([f'{name}{kind}'] if name and kind else []) + ([name] if name else []):
         path = HERE / 'profiles' / f'{candidate}.json'
         if path.exists():
             return json.loads(path.read_text()).get('build') or {}
     return {}
 
 
+def chain_of(c):
+    """The chain whose budgets a market takes: a unified chain's LISTed section (service_unified.SectionChain) takes
+    its chain's (the key pools are the chain's), any other market its own."""
+    return c.__dict__['chain'] if getattr(c, 'unified', False) and 'chain' in c.__dict__ else c
+
+
 def guard_of(c):
-    """The market's guard, made on first use. Hub lock held."""
+    """The market's guard (its chain's: chain_of), made on first use. Hub lock held."""
+    c = chain_of(c)
     g = c.__dict__.get('guard')
     if g is None:
         g = c.__dict__['guard'] = Guard(pools(profile_build(c)))
@@ -384,7 +393,9 @@ class Guard:
         return False
 
     def view(self, c):
-        """GET /v1/l1/status markets[] `gatewayLimits`: each budget's use and cap (market-wide numbers only)."""
+        """GET /v1/l1/status markets[] `gatewayLimits`: each budget's use and cap (market-wide numbers only; a unified
+        chain's section shows its chain's)."""
+        c = chain_of(c)
         with c.hub.lock:
             term = c.term
             return self.view_locked(term) if term is not None else None

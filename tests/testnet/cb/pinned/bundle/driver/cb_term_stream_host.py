@@ -5,7 +5,8 @@ background writers (HostFiles), the ingress graph's credit, the opaque launch wo
 close wait, and the optional fragment trace (TC_TERM_FRAG_TRACE, a diagnostic).
 """
 from collections import deque
-from threading import Event, Thread
+from pathlib import Path
+from threading import Event, Thread, local
 import ctypes
 import os
 import json
@@ -26,9 +27,14 @@ class ServiceStop(BaseException):
     """The ordering loop of a service validator stopped (SIGTERM): export the committed state, then exit."""
 
 
-class _StopState:
+class _StopState(local):
     phase = 'setup'        # setup, loop or export
     asked = False
+    event = None
+
+    def check_setup(self):
+        if self.event is not None and self.event.is_set():
+            raise ServiceStop('signal')
 
 
 SERVICE_STOP = _StopState()
@@ -164,6 +170,14 @@ def service_stop_export(args, gpu, error):
             return
         print(json.dumps(dict(service_stop_export=args.role, reason=reason, ranges=header.get('ranges'),
                               position=header.get('position'), sha256=header.get('sha256'))), flush=True)
+        if live is not None and os.environ.get('TC_TERM_LIVE_EXEC_DIAG') == '1':
+            # The sink's stage counters (result-{role}.json carries them after a clean end; a term stopped any other
+            # way writes no result): exec-diag-{role}.json, read by the card bench (test_unified_cards.sh BENCH_DIAG).
+            try:
+                (Path(args.directory) / f'exec-diag-{args.role}.json').write_text(
+                    json.dumps(dict(stop=reason, **live.execution_diagnostics())))
+            except Exception as failure:
+                print(json.dumps(dict(exec_diag=args.role, failed=str(failure)[:300])), flush=True)
     except Exception as failure:
         print(json.dumps(dict(service_stop_export=args.role, reason=reason, failed=str(failure)[:300])), flush=True)
 

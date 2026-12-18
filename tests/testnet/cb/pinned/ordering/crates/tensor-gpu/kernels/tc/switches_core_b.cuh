@@ -428,6 +428,67 @@ struct CheckSite {
 #if TC_SPOT && TC_CB_100K_SCALE
 #error "TC_SPOT: the compressed markets carry futures rows; not ported to the spot rows"
 #endif
+// The unified engine (the unified contract, slice U1): one engine of account rows (usdc,
+// amba and their bridge counters, 48 bytes) and market sections (futures and spot, listed, settled and retired by
+// imports), every section's requirement summed against the one row. tc/unified.cuh takes the place of tc/market.cuh
+// and tc/events.cuh, and MarketState and Balance are not defined, so every path not yet ported fails to compile
+// instead of running the old ledger. OFF by default: with 0 every kernel preprocesses to exactly the source it had
+// before. The scalar path only (the engine's lanes, the commitments, the term machinery: later slices).
+#ifndef TC_UNIFIED
+#define TC_UNIFIED 0
+#endif
+#if TC_UNIFIED && !(TC_COLLATERAL && TC_FORMAT_B)
+#error "TC_UNIFIED needs TC_COLLATERAL and TC_FORMAT_B (the funded ledger's cash ops, CASH requests and resting sums; format B's leaves)"
+#endif
+#if TC_UNIFIED && (TC_SPOT || TC_MARKET_TRANSFER || TC_MAKER_SLOTS)
+#error "TC_UNIFIED: spot is a section kind of the one engine, and shared USDC and maker slots are not ported (one row an account)"
+#endif
+// The single-market credit line, oracle cash and worm layers: in the unified engine credit and oracle cash are each
+// section's own (contract 4, its imports), and the worm bank is the engine's (TC_UNIFIED_WORM_VM below).
+#if TC_UNIFIED && (TC_CREDIT || TC_ORACLE_CASH || TC_WORM_GUARD || TC_WORM_VIEW)
+#error "TC_UNIFIED: credit and oracle cash are the sections' (contract 4); the guard and view worm layers are not ported"
+#endif
+// The unified chain's ingress and imports (contract 14.1 and 14.7): a request names a section, not the chain, so
+// ingress takes any nonzero market, and the leader places the unified imports from the ring rows of 14.7. The sink
+// (TC_UNIFIED) implies it; the ordering module, which holds no engine, takes it alone (-DTC_UNIFIED_INGRESS=1).
+#ifndef TC_UNIFIED_INGRESS
+#define TC_UNIFIED_INGRESS TC_UNIFIED
+#endif
+#if TC_UNIFIED && !TC_UNIFIED_INGRESS
+#error "TC_UNIFIED implies TC_UNIFIED_INGRESS"
+#endif
+// The spot house (the unified contract section 21): the market maker of a spot section with
+// an AMBA-backed USDC line (import HOUSE_LINE 40) and a quoting target that follows the Meteora samples (HOUSE_TARGET
+// 41); it only makes, inside bounds the target and the last sample set. Off (0, the default): ops 40 and 41 are unknown
+// imports and every rule is sections 1-20's. The sink takes it with TC_UNIFIED, the ordering module with
+// TC_UNIFIED_INGRESS (its parse_import then knows 40 and 41).
+#ifndef TC_UNIFIED_SPOT_HOUSE
+#define TC_UNIFIED_SPOT_HOUSE 0
+#endif
+#if TC_UNIFIED_SPOT_HOUSE && !TC_UNIFIED_INGRESS
+#error "TC_UNIFIED_SPOT_HOUSE is a unified chain's (TC_UNIFIED, or TC_UNIFIED_INGRESS in the ordering module)"
+#endif
+// The Worm VM v2 on a unified spot section (docs/worm.md 6.8, stage 2): one Core B bank
+// in the engine, bound to one spot section by its opening, the worm stake held in the owners' rows (requests 15 STAKE
+// and 16 UNSTAKE), the mark from the section's committed Meteora sample, the house's bounds on its worm's quotes. The
+// engine's worm (tc/unified.cuh, tc/unified_worm.cuh); with TC_WORM_VM too (stage 2b, the guard below) the auth wiring of
+// kinds 19-22 onto a unified state, the transcript's leaves, the engine root's binding of the bank and its carry. OFF
+// (0, the default): nothing of it is compiled and every build preprocesses as before.
+#ifndef TC_UNIFIED_WORM_VM
+#define TC_UNIFIED_WORM_VM 0
+#endif
+#if TC_UNIFIED_WORM_VM && !(TC_UNIFIED_INGRESS && TC_UNIFIED_SPOT_HOUSE)
+#error "TC_UNIFIED_WORM_VM is a unified chain's with the spot house (TC_UNIFIED or TC_UNIFIED_INGRESS, TC_UNIFIED_SPOT_HOUSE)"
+#endif
+// Worm VM v2 on a unified chain (stage 2b): exactly with the engine's worm on a
+// spot house section, TC_UNIFIED && TC_UNIFIED_SPOT_HOUSE && TC_UNIFIED_WORM_VM && TC_WORM_VM; kinds 19-22 then reach the
+// engine's bank (worm/worm_vm_unified.cuh). Any other unified build with TC_WORM_VM is refused, as before.
+#if TC_UNIFIED && TC_WORM_VM && !(TC_UNIFIED_SPOT_HOUSE && defined(TC_UNIFIED_WORM_VM) && TC_UNIFIED_WORM_VM)
+#error "TC_UNIFIED with TC_WORM_VM: only the engine's worm (TC_UNIFIED_SPOT_HOUSE and TC_UNIFIED_WORM_VM)"
+#endif
+#if TC_UNIFIED_WORM_VM && TC_UNIFIED
+#error "TC_UNIFIED_WORM_VM: the ordering tree carries no Core B embedding (crates/tensor-gpu/worm_vm); build the engine from the sink's"
+#endif
 // TC_COLLATERAL with TC_S5A_WALK: parallel/walk.cuh moves collateral as do_limit does
 // (the #error that stood here is removed).
 // Chunked levels (market-state/b2) and collateral (market-state/c1) together: market-state/c2,

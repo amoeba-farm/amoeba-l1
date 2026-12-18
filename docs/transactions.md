@@ -111,7 +111,9 @@ request keeps them zero. The details belong to [keys-and-identity.md](keys-and-i
 Kinds 19 to 23 exist in builds with `TC_WORM_VM=1` (the VM-on profiles), and kind 23 also in the spot market's build,
 where it is an AMBA deposit ([bridge.md](bridge.md)): it executes as `OP_BRIDGE_IN` with `side` 1 and credits the
 account's AMBA, and an opening one names a key in body bytes 8..40, as kind 12 does. Other builds refuse them
-`MALFORMED`.
+`MALFORMED`. On the AMBA spot section's worm builds ([worm.md](worm.md#68-on-the-amba-spot-market)) kinds 19 to
+22 name the section as their market and kind 23 stays the AMBA deposit: there is no `WORM_FUND`, and the stake moves
+by `CASH` ops 15 and 16.
 
 Every kind except `TRADE`, and a `WORM_CONTROL` signed by a session, is a root kind for nonce purposes
 (`auth.cuh: apply_with`). Kinds 7, 12, 13, 14 and 23 are dispatched before the common parser (`auth.cuh: apply_with`).
@@ -146,7 +148,7 @@ Operations by request kind:
 | Kind | `op` values |
 |---|---|
 | `TRADE` (3) | 1 `OP_LIMIT`, 2 `OP_CANCEL` |
-| `CASH` (9) | 8 `OP_DEPOSIT`, 9 `OP_WITHDRAW`, 11 `OP_ORACLE_IN` (only in builds with oracle cash), 12 `OP_TRANSFER_OUT` (transfer builds; its own body layout, below) |
+| `CASH` (9) | 8 `OP_DEPOSIT`, 9 `OP_WITHDRAW`, 11 `OP_ORACLE_IN` (only in builds with oracle cash), 12 `OP_TRANSFER_OUT` (transfer builds; its own body layout, below), 15 `OP_WORM_STAKE` and 16 `OP_WORM_UNSTAKE` (the AMBA spot section's worm builds: `side` 1, the amount in `reserved[0]`; [worm.md](worm.md#68-on-the-amba-spot-market)) |
 | import (7) | 3 `OP_CLOSE`, 4 `OP_SETTLE`, 5 `OP_ORACLE_PRICE`, 7 `OP_CREDIT` (credit builds), 8 `OP_ORACLE_OUT` (oracle-cash builds), 9 `OP_HOUSE_REVENUE` (credit and oracle-cash builds) |
 | bridge deposit (12) | Executed internally as 10 `OP_BRIDGE_IN`; never accepted in a request body. On the spot market `side` is 0 (USDC) |
 | transfer credit (13, transfer builds) | Executed internally as 13 `OP_TRANSFER_IN` |
@@ -430,7 +432,7 @@ Order flow routes:
 
 | Route | Request | Response |
 |---|---|---|
-| `POST /v1/l1/submit` | `{market, request: hex}`: a complete signed request (or a `KEY` part) | 200 `{status: "committed", account, market, admission, range, position, certificate, proof, outcome, identity}`; 409 `{status: "refused", ...}`; 202 `{status: "unanswered", ...}` |
+| `POST /v1/l1/submit` | `{market, request: hex}`: a complete signed request (or a `KEY` part). Worm VM v2 requests (kinds 19 to 21) go this way; on the AMBA spot section's worm build also `CASH` 15 `STAKE` and 16 `UNSTAKE` of AMBA, which every other chain refuses 400 `no-worm-vm`, as it refuses a stake of USDC and a `FUNDS_OUT` there 400 `malformed` ([worm.md](worm.md#68-on-the-amba-spot-market)) | 200 `{status: "committed", account, market, admission, range, position, certificate, proof, outcome, identity}`; 409 `{status: "refused", ...}`; 202 `{status: "unanswered", ...}` |
 | `GET /v1/l1/free-account?market=&root=` | `root`: hex `H(Falcon public key)` | `{market, account, index, opened}`: a hint for an `OPEN`; the chain decides. With `root`: the slot already funded for that key, else the one its `KEY` parts wait in, else a free one |
 | `GET /v1/l1/account-nonces?market=&account=` | | `{market, account, opened, root, slh, position, rootNext, sessions: [{session, public, revoked, next}]}` |
 | `GET /v1/config` | | Includes `l1.markets[]` with `id`, `marketId`, `symbol`, `product`, `quarter`, `label`, `chainId`, `expiryTs`, `oracle` (the spot market adds `kind: "spot"`, `base`, `quote`), `l1.relay`, and with shared USDC active `l1.bridge.sharedUsdc` `{version, group, groupId, homeMarket}` |
@@ -452,7 +454,7 @@ Read routes use the shapes of the earlier Solana site so the same front end read
 | Route | Response, in short |
 |---|---|
 | `GET /v1/markets` | `{markets: [market view]}` |
-| `GET /v1/markets/{m}` | Market view: symbol, `product`, `productId` (one id for every quarter of a product), `quarter`, `label` (for example `RAMX Q1 27`), expiry, phase, `tradable` and `tradingOpensAt` (set while a quarter's market waits for its quarter), grid 1023, `k`, step value, index, settlement value and source, trade counts and volumes; on a VM-on market `wormVm`, the Worm VM v2 bank as the gateway's own replies show it. The spot market's view has `kind: "spot"`, `base` AMBA and `quote` USDC, its grid, prices in USDC per AMBA and amounts in AMBA, the 24-hour change, the book's liquidity, both assets' totals, and `droppedAtRoll` |
+| `GET /v1/markets/{m}` | Market view: symbol, `product`, `productId` (one id for every quarter of a product), `quarter`, `label` (for example `RAMX Q1 27`), expiry, phase, `tradable` and `tradingOpensAt` (set while a quarter's market waits for its quarter), grid 1023, `k`, step value, index, settlement value and source, trade counts and volumes; on a VM-on market `wormVm`, the Worm VM v2 bank as the gateway's own replies show it (on the AMBA spot section's worm build also its `section` and `heldAmba`, each owner's AMBA its row holds for the bank). The spot market's view has `kind: "spot"`, `base` AMBA and `quote` USDC, its grid, prices in USDC per AMBA and amounts in AMBA, the 24-hour change, the book's liquidity, both assets' totals, and `droppedAtRoll` |
 | `GET /v1/markets/{m}/book` | Resting orders with position, owner, side, lots, price |
 | `GET /v1/markets/{m}/depth?lo=&hi=` | Aggregated bid and ask levels with cumulative lots |
 | `GET /v1/markets/{m}/trades?limit=&before=` | Fills, newest first: taker, maker, lots, price, positions |

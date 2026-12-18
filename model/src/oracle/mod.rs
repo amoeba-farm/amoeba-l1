@@ -62,7 +62,7 @@ pub use crate::{Error, Res};
 pub use calls::Call;
 pub use contracts::{live_value, period_address, settlement_digest};
 pub use keys::Key;
-pub use period::{Period, PeriodStatus};
+pub use period::{Period, PeriodKind, PeriodStatus};
 
 /// Who sends a call, and when.
 #[derive(Clone, Debug)]
@@ -320,6 +320,14 @@ impl OracleList {
     /// The period of `product` expiring at `expiry`.
     pub fn period(&self, product: &[u8; 32], expiry: u64) -> Option<Period> {
         self.period_at(&period_address(product, expiry))
+    }
+
+    /// The newest period opened on this board, including one still forming.
+    pub(crate) fn latest_period(&self, product: &[u8; 32]) -> Option<&Period> {
+        self.periods
+            .values()
+            .filter(|p| p.product_id == *product)
+            .max_by_key(|p| p.expiry_ts)
     }
 
     pub fn operator(&self) -> Id {

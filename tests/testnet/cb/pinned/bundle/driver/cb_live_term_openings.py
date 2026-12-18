@@ -109,17 +109,53 @@ def spot_economics(m, service_opening):
     return econ
 
 
+def unified_economics(m, service_opening):
+    """A TC_UNIFIED sink's opening economics (the unified contract 14.2): the engine part
+    (unified_state.engine_economics: the head, R rows, the directory, each live section with a futures section's R
+    positions and its orders), then the carried part (carried_opening: T, chain id, E, L = 0, cursors, sessions, the
+    engine's worm bank (`worm_vm`: its v2 section, right after the sessions as a futures market's; open_carried's
+    worm_uni_install; stage 3) when it carries one, the bridge recipients' block when any; no record: the sections hold
+    the records). The manifest's state
+    is unified_state.state_of_opening's (its `unified` entry and its USDC columns): a chain's first term from its
+    genesis (one spot section at step A, or none: unified_state.first_state), every later term the last export's state
+    as it stands (unified_state.next_opening: 14.5, no roll). Checked on the host first (unified_state.check, 14.2's
+    rules with the card's reasons)."""
+    import unified_state as US
+    if not service_opening:
+        raise ValueError('a unified sink takes the service opening (TC_SERVICE_OPENING=1)')
+    for name in ('spot', 'resting', 'settlement', 'marketTransfer', 'credit_owner', 'oracle_in'):
+        if m.get(name):
+            raise ValueError(f'a unified opening carries no {name} of its own (its sections hold its markets)')
+    if any(m.get('net') or ()):
+        raise ValueError('a unified opening holds its positions in its sections')
+    roots = len(m['collateral'])
+    state = US.check(US.state_of_opening(m), roots, int(os.environ.get('TC_TERM_UNIFIED_SECTIONS') or
+                                                         US.SECTIONS_DEFAULT),
+                     int(os.environ.get('TC_TERM_UNIFIED_DIRECTORY') or US.DIRECTORY_DEFAULT),
+                     future_slots=int(os.environ['TC_TERM_UNIFIED_FUTURE_SLOTS'])
+                     if os.environ.get('TC_TERM_UNIFIED_FUTURE_SLOTS') else None)
+    if m.get('worm_vm'):
+        US.worm_section_check(bytes.fromhex(m['worm_vm']), state)   # the sink refuses it otherwise (100 + reason)
+    words = US.engine_economics(state, roots)
+    return struct.pack(f'<{len(words)}Q', *words) + carried_opening(dict(m, resting=[], settlement=None))
+
+
 def opening_economics(m, service_opening, section=b''):
+    if m.get('unified'):
+        if section:
+            raise ValueError('a unified chain has no transfer section')
+        return unified_economics(m, service_opening)
     if m.get('spot'):
         if section:
             raise ValueError('a spot market has no transfer section')
         return spot_economics(m, service_opening)
-    econ = struct.pack(f"<{3 + len(m['collateral'])}Q", *m['terms'], *m['collateral'])
+    cash_type = 'q' if 'capped' in m else 'Q'
+    econ = struct.pack(f"<3Q{len(m['collateral'])}{cash_type}", *m['terms'], *m['collateral'])
     if service_opening:
         # Service mode: the sink built with TC_SERVICE_OPENING also takes each root's opening position.
         net = m.get('net') or [0] * len(m['collateral'])
-        if len(net) != len(m['collateral']) or sum(net):
-            raise ValueError('opening positions: one a root, summing to zero')
+        if len(net) != len(m['collateral']) or ('capped' not in m and sum(net)):
+            raise ValueError('invalid opening positions')
         econ += struct.pack(f"<{len(net)}q", *net)
         # Then each root's received and sent totals and the test faucet flag (the dev chain's deposits).
         zeros = [0] * len(net)
@@ -164,6 +200,11 @@ def carried_opening(m):
     if m.get('worm_vm'):   # Slice 3: the carried v2 bank right after the sessions (open_carried installs it)
         section = bytes.fromhex(m['worm_vm'])
         words += struct.unpack(f'<{len(section) // 8}Q', section)
+    if m.get('relist'):
+        from service_state import RELIST_MARK, relist_words
+        if m.get('terms') != m['relist']['terms'] or m.get('spot'):
+            raise ValueError('weekly contract differs from term economics')
+        words += [RELIST_MARK, *relist_words(m['relist'])]
     settlement = m.get('settlement')
     if settlement and settlement.get('phase'):
         words += settlement_words(settlement)
@@ -173,6 +214,13 @@ def carried_opening(m):
         words += [BRIDGE_RECIPIENTS_MARK, len(items)]
         for a, who in items:
             words += [a, *struct.unpack('<4Q', who)]
+    capped = m.get('capped')
+    if capped is None and not m.get('spot') and os.environ.get('TC_TERM_RANGES') == '1':
+        # A benchmark corpus without range terms opens the compiled bank empty.
+        capped = dict(sigma=0, spread_bps=0)
+    if capped is not None:
+        from service_state import range_block_words
+        words += range_block_words(capped, roots, resting)
     return struct.pack(f'<{len(words) + 1}Q', len(words), *words)
 
 

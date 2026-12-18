@@ -16,7 +16,7 @@ namespace tc::auth {
 // yet: no position, nothing changed, the node is not voted for (not refused).
 constexpr Admission IMPORT_WAITING = Admission(32);
 
-#if TC_LIST_STREAM
+#if TC_LIST_STREAM && !TC_UNIFIED
 // A list row (docs/oracle.md),
 // on the LIST_STREAM market only. Refused (MALFORMED: the node is not voted for):
 // a bad form, a sequence other than the state's + 1, a prev other than the state's
@@ -111,6 +111,61 @@ static __device__ __noinline__ Admission apply_list(State<R,S,H>& s, const Genes
   return APPLIED;
 }
 #endif
+#if TC_UNIFIED
+// The unified engine's imports (the unified contract sections 4 and 14.7): every op
+// (CLOSE, SETTLE, ORACLE_PRICE, CREDIT, ORACLE_OUT, HOUSE_REVENUE, LIST, RETIRE, ROLL) is tc::uni::apply_import's, on the
+// section its market names (LIST: the new id). Admitted as today's: the form, the chain, then this validator's ring
+// holding exactly the row (ring_check_unified: every field of the body, keyed (market, op, n)); HOUSE_REVENUE is
+// ringless (its amount is the card's own). A replay (RING_RECORDED) applies the recorded row. A unified chain is never
+// the list stream.
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t* bytes,
+                                                      uint32_t length, Result& result, Scratch& scratch) {
+  (void)scratch;
+  result = {};
+#if TC_LIST_STREAM
+  if (settle::is_list(bytes, length)) return WRONG_MARKET;
+#endif
+  TxVector tx; uint32_t market = 0;
+  if (!settle::parse_import(bytes, length, tx, market)) return MALFORMED;
+  if (!equal(bytes + 32, signing_chain(genesis.id), 32)) return WRONG_GENESIS;
+  // An import that would write a row at or past the roots (a LIST's credit owner, an ORACLE_OUT's payee, a spot house's
+  // HOUSE_LINE): refused, no position, as MOVE's destination (contract 14.8): no opening carries such a row or owner
+  // (contract 19).
+  // (TC_BREAK_UNIFIED_IMPORT_ROOTS: left out; pinned/sink/tests/unified_import_test.cc must catch it.)
+#ifndef TC_BREAK_UNIFIED_IMPORT_ROOTS
+  if (((tx.op == uni::IMP_LIST && tx.account != uni::CREDIT_NONE) || tx.op == uni::IMP_ORACLE_OUT) && tx.account >= R)
+    return MALFORMED;
+#if TC_UNIFIED_SPOT_HOUSE
+  // The spot house a HOUSE_LINE binds (contract 21.3): a row like a LIST's credit owner, so below the roots too.
+  if (tx.op == uni::IMP_HOUSE_LINE && tx.account >= R) return MALFORMED;
+#endif
+#endif
+  if (!consistent(s)) return CORRUPT_STATE;
+  if (s.ring_mode != settle::RING_RECORDED && tx.op != settle::OP_HOUSE_REVENUE) {
+    const auto check = settle::ring_check_unified(s.ring, tx);
+    if (check == settle::RING_ABSENT) return IMPORT_WAITING;
+    if (check != settle::RING_MATCH) return MALFORMED;  // another row than this validator's: refused
+  }
+  if (s.market.executed == UINT64_MAX) return POSITION_EXHAUSTED;
+  uint8_t id[32];
+  {
+    Sha256 h; sha_init(&h);
+    slots::domain_hash(h, "amoeba/tensor/request/v1");
+    slots::sha_bytes(&h, bytes, 104 + 64);
+    slots::sha_done(&h, id);
+  }
+  uni::apply_import(&s.market, &tx, &result.trade, id, unified_marks(s));
+  result.kind = settle::IMPORT_KIND;
+  result.position = s.market.executed;
+  auto& saved = s.receipts[(result.position - 1) % H];
+  saved = {}; saved.account = 0; saved.root = 2; saved.session = 0; saved.nonce = tx.target;
+  for (unsigned i = 0; i < 32; ++i) saved.request[i] = id[i];
+  if (s.receipt_count < H) ++s.receipt_count;
+  if (!record(s, genesis, result)) return CORRUPT_STATE;
+  return APPLIED;
+}
+#else
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t* bytes,
                                                       uint32_t length, Result& result, Scratch& scratch) {
@@ -273,4 +328,5 @@ static __device__ __noinline__ Admission apply_import(State<R,S,H>& s, const Gen
   if (!record(s, genesis, result)) return CORRUPT_STATE;
   return APPLIED;
 }
+#endif  // TC_UNIFIED
 }  // namespace tc::auth

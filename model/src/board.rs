@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::oracle::calls::Call;
 use crate::oracle::records::{Currency, Item, Params, CHANNELS, MAX_ITEMS, NAME_MAX};
+use crate::oracle::PeriodKind;
 use crate::{Error, Res};
 
 pub const SCHEMA: &str = "amoeba.l1.board.v1";
@@ -74,7 +75,9 @@ pub struct BoardDef {
     pub product: String,
     /// The calendar quarter whose contract this board is for, (year, 1-4): a quarter starts fresh, on its own
     /// board, its own heads and its own reserve; its contract expires at the quarter's end ([`BoardDef::expiry`]).
+    /// Weekly boards have no named quarter; (0, 0) when omitted.
     pub quarter: (u32, u8),
+    pub schedule: PeriodKind,
     /// A locked board: the house's bootstrap (2026-Q4 on CFM, as Solana's CFM launch month): its sources are posted
     /// by the definition, its claims are the house reporter's and carry no bond (`claimBond` 0), and users' calls on it
     /// are refused (`user::CallNotes::locked`). Only a locked board may name sources; an open board starts with none and
@@ -171,8 +174,19 @@ impl BoardDef {
         {
             return Err(bad("board: product is 1-32 capitals or digits"));
         }
-        let quarter = quarter_of(v["quarter"].as_str().unwrap_or(""))
-            .ok_or(bad("board: quarter is YYYY-Q1 to YYYY-Q4"))?;
+        let schedule = match v.get("schedule") {
+            None => PeriodKind::Quarter,
+            Some(s) if s == "quarter" => PeriodKind::Quarter,
+            Some(s) if s == "weekly" => PeriodKind::Weekly,
+            _ => return Err(bad("board: schedule is quarter or weekly")),
+        };
+        let quarter = match v.get("quarter") {
+            None if schedule == PeriodKind::Weekly => (0, 0),
+            q => q
+                .and_then(Value::as_str)
+                .and_then(quarter_of)
+                .ok_or(bad("board: quarter is YYYY-Q1 to YYYY-Q4"))?,
+        };
         let locked = match &v["locked"] {
             Value::Null => false,
             Value::Bool(b) => *b,
@@ -289,6 +303,7 @@ impl BoardDef {
         Ok(Self {
             product,
             quarter,
+            schedule,
             locked,
             currency,
             params,
@@ -302,8 +317,21 @@ impl BoardDef {
         Self::parse(&std::fs::read(path).map_err(|_| bad("board: can't read the file"))?)
     }
 
+    /// Initial expiry at genesis. A weekly board takes its date from the listing.
+    pub fn first_expiry(&self, listing: u64) -> u64 {
+        match self.schedule {
+            PeriodKind::Quarter => self.expiry(),
+            PeriodKind::Weekly => crate::time::first_weekly_expiry(listing),
+        }
+    }
+
     /// The quarter's contract expiry: the start of the next quarter.
     pub fn expiry(&self) -> u64 {
+        assert_eq!(
+            self.schedule,
+            PeriodKind::Quarter,
+            "weekly expiry needs the listing time"
+        );
         let (y, q) = self.quarter;
         if q == 4 {
             ameba_oracle_heads::time::quarter_start(i64::from(y) + 1, 1)

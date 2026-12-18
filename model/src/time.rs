@@ -19,6 +19,10 @@ pub fn stamp(parent: u64, local: u64) -> u64 {
     parent.max(local)
 }
 
+pub use ameba_oracle_heads::time::{
+    first_weekly_expiry, is_weekly_expiry, next_weekly_expiry, WEEK,
+};
+
 /// One day of node time.
 pub const DAY: u64 = 86_400;
 

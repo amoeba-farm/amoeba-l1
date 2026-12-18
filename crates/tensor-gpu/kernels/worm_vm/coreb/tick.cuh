@@ -10,6 +10,8 @@
 //                               tick_settle (nothing written) then tick_commit (the bank, then the market).
 // Neither the bank nor the market changes before tick_finish commits, and nothing changes
 // on refusal. The caller must not change the bank or the market between the phases.
+// The market is futures (Core B's grid) or a spot section: M::kind() (FuturesKind, SpotKind below;
+// docs/worm.md 6.8).
 #include "bank.cuh"
 
 namespace tc_worm::coreb {
@@ -77,12 +79,18 @@ struct IntentOutcome {
     uint8_t disposition;
 };
 struct FillRec {
+#if TC_RANGES
+    uint32_t order[2]; // indices of the executable bid and ask, before slot recycling
+#endif
     uint32_t buyer, seller; // account indices
     int64_t size;
     uint8_t side; // the younger order's side
 };
 
 struct Work {
+#if TC_RELIST
+    int64_t k;
+#endif
     uint8_t ready;
     uint8_t release_only; // no active worm: the tick only releases withdrawn stake
     TickInput in;
@@ -151,6 +159,8 @@ struct Work {
     uint32_t n_chg, n_tch;
     uint32_t chg[BOOK];
     uint32_t tch[ACCOUNTS];
+    // A spot section's terms for this tick (SpotKind::stash; unread on futures).
+    SpotTerms spot;
 };
 
 struct RecFill {
@@ -235,7 +245,12 @@ WORM_FN bool agg_fits_i64(const Agg &g) {
     return fits_i64(g.bid_lots) && fits_i64(g.bid_cost) && fits_i64(g.ask_lots) &&
            fits_i64(g.ask_cost);
 }
+#if TC_RELIST
+WORM_FN i128 worm_free_at(int64_t k, int64_t net_lots, int64_t collateral, const Agg &g) {
+#else
+#define worm_free_at(k, ...) co_free(__VA_ARGS__)
 WORM_FN i128 co_free(int64_t net_lots, int64_t collateral, const Agg &g) {
+#endif
     const i128 n = net_lots;
     const i128 short_ = n < 0 ? -n : 0, long_ = n > 0 ? n : 0;
     const i128 b = min128(g.bid_lots, short_);
@@ -243,8 +258,113 @@ WORM_FN i128 co_free(int64_t net_lots, int64_t collateral, const Agg &g) {
     const i128 over = g.ask_lots - long_;
     const i128 ask_gain = g.ask_cost - i128(CO_TOP) * max128(over, 0);
     const i128 reserve = max128(max128(0, -bid_gain), -ask_gain);
-    return i128(collateral) - i128(CO_K) * (i128(CO_TOP) * short_ + reserve);
+    return i128(collateral) - i128(WORM_TICK_K(k)) * (i128(CO_TOP) * short_ + reserve);
 }
+
+// ---- the market kind (registry.rs Kind; docs/worm.md 6.8) ----
+// What a tick's prices, funded views, funding test and fills mean is the market's kind: M::kind() returns a
+// FuturesKind (Core B's grid, today's expressions exactly) or a SpotKind (a spot section's grid and house); the tick
+// stashes it in Work (stash) and reads it through the kind's static functions, so a futures build inlines the very
+// expressions it always had. Nothing here is persisted or committed.
+struct FuturesKind {
+    static constexpr bool SPOT = false;
+    WORM_FN void stash(Work &) const {}
+    // Quote atoms a lot at `tick` (any integer type: the call keeps the caller's own conversion).
+    template <class T> static WORM_FN int64_t price(const Work &w, T tick) {
+        (void)w;
+        return int64_t(tick) * WORM_TICK_K(w.k);
+    }
+    // Whether a VM price is on the grid, and its tick (on the grid; the domain is the caller's).
+    static WORM_FN bool on_grid(const Work &w, int64_t price) {
+        (void)w;
+        return price % WORM_TICK_K(w.k) == 0;
+    }
+    static WORM_FN int64_t tick_at(const Work &w, int64_t price) {
+        (void)w;
+        return price / WORM_TICK_K(w.k);
+    }
+    // The record's clearing tick (0: no clearing price).
+    static WORM_FN uint16_t clearing_tick(const Work &w, int64_t clearing) {
+        (void)w;
+        return uint16_t(clearing / WORM_TICK_K(w.k));
+    }
+    // The VM's position_lots (and the auction's position).
+    static WORM_FN int64_t position_lots(const Work &, const Funded &row) { return row.net_lots; }
+    // The row's equity at the mark (w.mark_atoms); false: unrepresentable.
+    static WORM_FN bool equity(const Work &w, const Funded &row, int64_t &out) {
+        const i128 e = i128(row.collateral) + i128(row.net_lots) * i128(w.mark_atoms);
+        if (!fits_i64(e))
+            return false;
+        out = int64_t(e);
+        return true;
+    }
+    // The VM's collateral, given the row's equity.
+    static WORM_FN int64_t view_collateral(const Work &, const Funded &row, int64_t) { return row.collateral; }
+    // Whether the row funds the resting sums g (Core B's capped claim).
+    static WORM_FN bool funds(const Work &w, const Funded &row, const Agg &g) {
+        (void)w;
+        return worm_free_at(w.k, row.net_lots, row.collateral, g) >= 0;
+    }
+    // A fill of `lots` (positive: bought) for `cash` quote atoms (positive: received); false: unrepresentable.
+    static WORM_FN bool fill(const Work &, Funded &row, int64_t lots, i128 cash) {
+        const i128 n = i128(row.net_lots) + lots;
+        const i128 c = i128(row.collateral) + cash;
+        if (!fits_i64(n) || !fits_i64(c))
+            return false;
+        row.net_lots = int64_t(n);
+        row.collateral = int64_t(c);
+        return true;
+    }
+    // Whether staging refuses a candidate for its account's bounds (a spot house's; futures has none).
+    template <class O> static WORM_FN bool house_refuses(const Work &, const O &) { return false; }
+};
+// A spot section (registry.rs Kind::Spot, market.rs House): tick t costs lo + t x step quote atoms a lot of `lot`
+// base units; a row's net_lots are base units (never negative: no short) and its collateral quote atoms. The VM sees
+// whole lots held as its position and the row's value at the mark as both collateral and equity, so the spec's margin
+// rule at 10,000 bps (the only margin a spot tick takes) allows no leverage; funding is fully paid (unified req_with).
+struct SpotKind {
+    static constexpr bool SPOT = true;
+    SpotTerms terms;
+    WORM_FN void stash(Work &w) const { w.spot = terms; }
+    template <class T> static WORM_FN int64_t price(const Work &w, T tick) {
+        return w.spot.lo + int64_t(tick) * w.spot.step;
+    }
+    static WORM_FN bool on_grid(const Work &w, int64_t price) {
+        return price >= w.spot.lo && (price - w.spot.lo) % w.spot.step == 0;
+    }
+    static WORM_FN int64_t tick_at(const Work &w, int64_t price) { return (price - w.spot.lo) / w.spot.step; }
+    static WORM_FN uint16_t clearing_tick(const Work &w, int64_t clearing) {
+        return clearing ? uint16_t(tick_at(w, clearing)) : uint16_t(0);
+    }
+    static WORM_FN int64_t position_lots(const Work &w, const Funded &row) {
+        return low_i64(floor_div128(row.net_lots, w.spot.lot));
+    }
+    static WORM_FN bool equity(const Work &w, const Funded &row, int64_t &out) {
+        return spot_equity(w.spot, row, w.mark_atoms, out);
+    }
+    static WORM_FN int64_t view_collateral(const Work &, const Funded &, int64_t equity) { return equity; }
+    // Fully paid: quote atoms for every bid at its cost, base units for every ask's lots.
+    static WORM_FN bool funds(const Work &w, const Funded &row, const Agg &g) {
+        const i128 quote = i128(w.spot.lo) * g.bid_lots + i128(w.spot.step) * g.bid_cost;
+        const i128 base = i128(w.spot.lot) * g.ask_lots;
+        return i128(row.collateral) >= quote && i128(row.net_lots) >= base;
+    }
+    static WORM_FN bool fill(const Work &w, Funded &row, int64_t lots, i128 cash) {
+        const i128 n = i128(row.net_lots) + i128(lots) * i128(w.spot.lot);
+        const i128 c = i128(row.collateral) + cash;
+        if (!fits_i64(n) || !fits_i64(c))
+            return false;
+        row.net_lots = int64_t(n);
+        row.collateral = int64_t(c);
+        return true;
+    }
+    // The house only makes, inside its committed bounds (contract 21.4): post-only, bids at most bid_max, asks at
+    // least ask_min.
+    template <class O> static WORM_FN bool house_refuses(const Work &w, const O &c) {
+        return w.spot.has_house && w.accts[c.acct].slot == w.spot.house &&
+               (!(c.flags & POST_ONLY) || (c.side == BID ? c.price > w.spot.bid_max : c.price < w.spot.ask_min));
+    }
+};
 
 // Average-cost basis after a fill of `lots` (positive: bought) at `price` atoms
 // (market.rs basis_fill; wrapping where the reference's debug build would panic).
@@ -301,7 +421,7 @@ WORM_FN void trade_bytes(const TradeEntry &t, uint8_t *o) {
 
 // MarketInput::snapshot over the opening book (every price on the grid), then
 // MarketSnapshot::book_metrics, serialized into Work::snapshot.
-COREB_FN void build_snapshot(Work &w, const Bank &bank) {
+template <class K> COREB_FN void build_snapshot(Work &w, const Bank &bank) {
     for (unsigned s = 0; s < 2; ++s)
         for (unsigned t = 0; t < 1024; ++t) {
             w.lvl_size[s][t] = 0;
@@ -323,7 +443,7 @@ COREB_FN void build_snapshot(Work &w, const Bank &bank) {
     i128 bsum = 0, asum = 0;
     for (int t = 1023; t >= 0 && nb < 16; --t)
         if (w.lvl_count[BID][t]) {
-            const int64_t price = int64_t(t) * CO_K;
+            const int64_t price = K::price(w, t);
             if (!nb)
                 bid0 = price;
             level_bytes(price, w.lvl_size[BID][t], w.lvl_count[BID][t], s + 112 + 24 * nb++);
@@ -331,7 +451,7 @@ COREB_FN void build_snapshot(Work &w, const Bank &bank) {
         }
     for (int t = 0; t < 1024 && na < 16; ++t)
         if (w.lvl_count[ASK][t]) {
-            const int64_t price = int64_t(t) * CO_K;
+            const int64_t price = K::price(w, t);
             if (!na)
                 ask0 = price;
             level_bytes(price, w.lvl_size[ASK][t], w.lvl_count[ASK][t], s + 496 + 24 * na++);
@@ -393,6 +513,11 @@ WORM_FN uint32_t worm_index(const Work &w, uint64_t id) {
 template <class M>
 COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, const TickInput &in,
                              Work &w) {
+    using K = decltype(m.kind());
+#if TC_RELIST
+    w.k = m.tick_k();
+#endif
+    m.kind().stash(w);
     w.ready = 0;
     w.lanes_ok = 0;
     w.admitted = 0;
@@ -424,7 +549,9 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
         if (w.n_mkt < BOOK)
             w.mkt[w.n_mkt++] = o;
     });
-    if (!in_domain(bank.mark) || bad || in.margin_bps < 1 || in.margin_bps > 10000)
+    // A spot tick takes full margin only (no leverage: market.rs apply_tick).
+    if (!in_domain(bank.mark) || bad || in.margin_bps < 1 || in.margin_bps > 10000 ||
+        (K::SPOT && in.margin_bps != 10000))
         return refused(T_INVALID_INPUT);
     // Core B's continuous book is never crossed; a crossed opening is no valid input (market.rs).
     {
@@ -444,7 +571,7 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
     merge_sort(w.mkt, w.mkt_tmp, w.n_mkt,
                [](const CbOrder &a, const CbOrder &b) { return a.position < b.position; });
     w.position = m.executed() + 1;
-    w.mark_atoms = int64_t(bank.mark) * CO_K;
+    w.mark_atoms = K::price(w, bank.mark);
     w.params = bank.params;
     w.order_capacity = m.capacity();
     w.n_worms = bank.n_worms;
@@ -469,7 +596,7 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
             o.remaining = now;
             if (filled > 0) {
                 w.cf_lots[nf] = o.side == BID ? int64_t(filled) : -int64_t(filled);
-                w.cf_price[nf] = int64_t(o.tick) * CO_K;
+                w.cf_price[nf] = K::price(w, o.tick);
                 ++nf;
             }
             if (now != 0)
@@ -478,10 +605,10 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
         r.n_orders = kept;
         for (uint32_t k = 0; k < nf; ++k)
             basis_fill(r, w.cf_lots[k], w.cf_price[k]);
-        const Funded row = m.row(r.sub_account);
-        if (r.basis_lots != row.net_lots) {
-            r.basis_lots = row.net_lots;
-            r.basis_cost = i128(row.net_lots) * i128(w.mark_atoms);
+        const int64_t held = K::position_lots(w, m.row(r.sub_account));
+        if (r.basis_lots != held) {
+            r.basis_lots = held;
+            r.basis_cost = i128(held) * i128(w.mark_atoms);
         }
     }
 
@@ -503,7 +630,7 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
         TOrder &o = w.ord[i];
         const CbOrder &c = w.mkt[i];
         o.side = c.side;
-        o.price = int64_t(c.tick) * CO_K;
+        o.price = K::price(w, c.tick);
         o.size = c.remaining;
         o.fresh = 0;
         o.live = 1;
@@ -557,16 +684,17 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
     // The funded views; an unrepresentable equity refuses the tick.
     for (uint32_t k = 0; k < w.n_accts; ++k) {
         Acct &a = w.accts[k];
-        const i128 equity = i128(a.row.collateral) + i128(a.row.net_lots) * i128(w.mark_atoms);
-        if (!fits_i64(equity))
+        int64_t equity;
+        if (!K::equity(w, a.row, equity))
             return refused(T_OVERFLOW);
-        a.view.collateral = a.row.collateral;
-        a.view.position_lots = a.row.net_lots;
-        a.view.entry_price = a.worm && a.row.net_lots != 0 ? entry_price(w.worms[a.wi]) : 0;
-        a.view.equity = int64_t(equity);
+        const int64_t lots = K::position_lots(w, a.row);
+        a.view.collateral = K::view_collateral(w, a.row, equity);
+        a.view.position_lots = lots;
+        a.view.entry_price = a.worm && lots != 0 ? entry_price(w.worms[a.wi]) : 0;
+        a.view.equity = equity;
         a.view.open_orders = a.count;
         a.view._pad = 0;
-        a.position = a.row.net_lots;
+        a.position = lots;
     }
     // transition_with's input validation (MarketInput::snapshot, validate_book): what the
     // adapter does not already guarantee by construction.
@@ -584,7 +712,7 @@ COREB_FN Outcome tick_prepare(const Bank &bank, const Blobs &blobs, const M &m, 
         else if (missing || t.price <= 0 || t.size <= 0 || t.side > 1 || !bytes_zero(t._pad, 7))
             return refused(T_INVALID_INPUT);
     }
-    build_snapshot(w, bank);
+    build_snapshot<K>(w, bank);
 
     // Breakers (tick.rs): a tripped worm stops and its orders leave; the rest raise peaks.
     w.n_tripped = 0;
@@ -728,11 +856,14 @@ struct StageAll {
         return true;
     }
 };
-template <class S> COREB_FN bool admit(Work &w, S &st, uint32_t replaced, const TOrder &c) {
-    if (c.price % CO_K != 0)
+template <class K, class S> COREB_FN bool admit(Work &w, S &st, uint32_t replaced, const TOrder &c) {
+    if (!K::on_grid(w, c.price))
         return false;
-    const int64_t tick = c.price / CO_K;
+    const int64_t tick = K::tick_at(w, c.price);
     if (tick < TICK_MIN || tick > TICK_MAX || c.size > int64_t(UINT32_MAX))
+        return false;
+    // (Before the capacity check, as the reference's: StageOwn's records what it took.)
+    if (K::house_refuses(w, c))
         return false;
     if (!st.capacity(replaced))
         return false;
@@ -755,20 +886,20 @@ template <class S> COREB_FN bool admit(Work &w, S &st, uint32_t replaced, const 
             if (q == n_prices)
                 prices[n_prices++] = o.price;
         }
-        agg_add(g, o.side, o.size, o.price / CO_K);
+        agg_add(g, o.side, o.size, K::tick_at(w, o.price));
     });
     if (own > WORM_ORDERS || n_prices > w.levels[c.acct])
         return false;
     agg_add(g, c.side, c.size, tick);
     const Funded row = w.accts[c.acct].row;
-    return agg_fits_i64(g) && co_free(row.net_lots, row.collateral, g) >= 0;
+    return agg_fits_i64(g) && K::funds(w, row, g);
 }
-COREB_FN bool admit(Work &w, uint32_t replaced, const TOrder &c) {
+template <class K> COREB_FN bool admit(Work &w, uint32_t replaced, const TOrder &c) {
     StageAll st{w};
-    return admit(w, st, replaced, c);
+    return admit<K>(w, st, replaced, c);
 }
 // One intent of worm `wi` (index `idx`): whether it passed validation.
-template <class S>
+template <class K, class S>
 COREB_FN bool stage_intent(Work &w, S &st, uint32_t wi, uint32_t idx, const OrderIntent &intent) {
     const uint8_t *b = reinterpret_cast<const uint8_t *>(&intent);
     const uint8_t action = b[0], side = b[1], flags = b[2];
@@ -849,7 +980,7 @@ COREB_FN bool stage_intent(Work &w, S &st, uint32_t wi, uint32_t idx, const Orde
     f.opening = 0;
     f.wid = h.worm_id;
     tie_key(w.in.block_hash, h.worm_id, idx, f.key);
-    if (!admit(w, st, replace, f))
+    if (!admit<K>(w, st, replace, f))
         return false;
     if (replace != NONE) {
         st.modify(replace, f);
@@ -857,14 +988,14 @@ COREB_FN bool stage_intent(Work &w, S &st, uint32_t wi, uint32_t idx, const Orde
     }
     return st.place(f);
 }
-COREB_FN bool stage_intent(Work &w, uint32_t wi, uint32_t idx, const OrderIntent &intent) {
+template <class K> COREB_FN bool stage_intent(Work &w, uint32_t wi, uint32_t idx, const OrderIntent &intent) {
     StageAll st{w};
-    return stage_intent(w, st, wi, idx, intent);
+    return stage_intent<K>(w, st, wi, idx, intent);
 }
 // Intent staging over the opening book less tripped worms' orders, in ascending worm id
 // then intent order (the reference's executions map), on one thread. w.overflow: the
 // working book ran out (the tick is refused).
-COREB_FN void stage_all(Work &w) {
+template <class K> COREB_FN void stage_all(Work &w) {
     w.n_ord = w.n_mkt;
     w.n_live = 0;
     w.overflow = 0;
@@ -880,7 +1011,7 @@ COREB_FN void stage_all(Work &w) {
         const Result &r = w.res[k];
         const uint32_t n = r.status == Status::OK ? r.intent_count : 0;
         for (uint32_t idx = 0; idx < n; ++idx) {
-            const bool accepted = stage_intent(w, wi, idx, r.intents[idx]);
+            const bool accepted = stage_intent<K>(w, wi, idx, r.intents[idx]);
             IntentOutcome &o = w.outcomes[w.n_out++];
             o.worm_id = w.worms[wi].header.worm_id;
             o.idx = idx;
@@ -941,6 +1072,9 @@ COREB_FN u128 trial(Work &w, int64_t p, bool record) {
             if (record) {
                 FillRec &f = w.fills[w.n_fills++];
                 f.buyer = buyer;
+#if TC_RANGES
+                f.order[0] = bi; f.order[1] = ai;
+#endif
                 f.seller = seller;
                 f.size = size;
                 f.side = bid_younger ? BID : ASK;
@@ -1147,7 +1281,7 @@ WORM_FN bool own_placed(WormRec &r, const Placement *placements, uint32_t n, Agg
 
 // The record's words every settled tick fills the same way (tick_settle, tick_settle_lanes):
 // position, admitted, tripped, outcomes, clearing tick, active after.
-WORM_FN void settle_record(const Work &w, TickRecord &rec) {
+template <class K> WORM_FN void settle_record(const Work &w, TickRecord &rec) {
     rec.position = w.position;
     rec.n_admitted = w.admitted;
     for (uint32_t k = 0; k < w.admitted; ++k)
@@ -1163,7 +1297,7 @@ WORM_FN void settle_record(const Work &w, TickRecord &rec) {
     rec.n_outcomes = w.n_out;
     for (uint32_t k = 0; k < w.n_out; ++k)
         rec.outcomes[k] = w.outcomes[k];
-    rec.clearing_tick = uint16_t(w.clearing / CO_K);
+    rec.clearing_tick = K::clearing_tick(w, w.clearing);
     rec.active_after = active_after;
 }
 
@@ -1173,6 +1307,7 @@ WORM_FN void settle_record(const Work &w, TickRecord &rec) {
 template <class M>
 COREB_FN Outcome tick_settle(const Bank &bank, const M &m, Work &w, TickRecord &rec) {
     (void)m;
+    using K = decltype(m.kind()); // (the kind's terms: stashed in Work by the prepare)
     w.settled = 0;
     if (!w.ready)
         return refused(T_INVALID_INPUT);
@@ -1197,7 +1332,7 @@ COREB_FN Outcome tick_settle(const Bank &bank, const M &m, Work &w, TickRecord &
             w.accts[w.adm_wi[k]].tripped = 1;
         }
     }
-    stage_all(w);
+    stage_all<K>(w);
     if (w.overflow)
         return refused(T_OVERFLOW); // node provisioning (working book)
     clear(w);
@@ -1222,12 +1357,8 @@ COREB_FN Outcome tick_settle(const Bank &bank, const M &m, Work &w, TickRecord &
         for (unsigned leg = 0; leg < 2; ++leg) {
             Acct &a = w.accts[leg ? x.seller : x.buyer];
             const int64_t dl = leg ? -x.size : x.size;
-            const i128 n = i128(a.row.net_lots) + dl;
-            const i128 c = i128(a.row.collateral) + (leg ? cash : -cash);
-            if (!fits_i64(n) || !fits_i64(c))
+            if (!K::fill(w, a.row, dl, leg ? cash : -cash))
                 return refused(T_OVERFLOW);
-            a.row.net_lots = int64_t(n);
-            a.row.collateral = int64_t(c);
             a.touched = 1;
             if (a.worm)
                 basis_fill(w.worms[a.wi], dl, w.clearing);
@@ -1244,7 +1375,7 @@ COREB_FN Outcome tick_settle(const Bank &bank, const M &m, Work &w, TickRecord &
         if (!o.fresh || w.dropped[q])
             continue;
         const uint32_t k = rec.n_placements++;
-        rec.placements[k] = Placement{o.wid, o.client_id, o.side, o.flags, uint16_t(o.price / CO_K),
+        rec.placements[k] = Placement{o.wid, o.client_id, o.side, o.flags, uint16_t(K::tick_at(w, o.price)),
                                       uint32_t(o.size), w.position + 1 + k};
     }
     // Opening orders keep their place (remaining may shrink); the rest left. Ownership
@@ -1274,7 +1405,7 @@ COREB_FN Outcome tick_settle(const Bank &bank, const M &m, Work &w, TickRecord &
             return refused(T_OVERFLOW); // unreachable: admission bounds a worm's orders
         // (The reference checks rows present in the market; an absent row is zero and
         // such a sub-account can never have admitted an order, so the outcome agrees.)
-        if (co_free(w.accts[wi].row.net_lots, w.accts[wi].row.collateral, g) < 0)
+        if (!K::funds(w, w.accts[wi].row, g))
             return refused(T_OVERFLOW);
     }
     // What the commit writes to the market, ascending: the opening orders that left or
@@ -1287,7 +1418,7 @@ COREB_FN Outcome tick_settle(const Bank &bank, const M &m, Work &w, TickRecord &
     for (uint32_t k = 0; k < w.n_accts; ++k)
         if (w.accts[k].touched)
             w.tch[w.n_tch++] = k;
-    settle_record(w, rec);
+    settle_record<K>(w, rec);
     w.settled = 1;
     return applied();
 }

@@ -17,6 +17,13 @@ free, unpledged); this module brings the staked part into the credit pool:
 - the views: GET /v1/carryover?owner=<solana> (the entry, claimed or not, the recipient, its ledger and pool position)
   and the carryover summary (entries, claims, Solana's staked total against the pool's carried total).
 
+- the deposits (the validators' bridge mode, where the gateway keeps no bridge AMBA cash): AMBA an owner deposits on
+  Solana to its pool recipient (its pool id: bridge.recipient of its first root key, the ledger its claims go to), and
+  the free part of its claims (the rewards), reach the pool as a `deposit_amba id total=<deposited - staked of
+  Ledger[AMBA][id]> slot=` line whenever that figure passed what the log carried. The ids read: every id the log
+  names, and the ones asked for (POST /v1/stake/deposit: the site after a deposit). The validators count what leaves
+  by an exit against their own reading of the same ledger (driver/pool_exits.py: its `deposited`).
+
 Not here: a reader of the program on a cluster (its ACRYCLM1 logs), the validators importing the Solana totals, the
 production attester set.
 """
@@ -67,6 +74,7 @@ class Carryover:
         self.path = pool.dir / 'carryover.json'
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.state.setdefault('payouts', [])
+        self.state.setdefault('watch', [])
         self.lock = threading.Lock()
         self.paying = threading.Lock()
         self.errors = []
@@ -89,6 +97,39 @@ class Carryover:
                                     unbond_ts=claim['unbond_ts'], slot=claim['slot'], owner=claim['owner'])
                     self.hub.log('carryover-in', pool_position=at, id=who.hex(), total=claim['staked_total'],
                                  unbond_ts=claim['unbond_ts'], owner=claim['owner'])
+
+    # -- in: AMBA deposited on Solana to an owner's pool id (the validators' bridge mode) --
+    def deposits_on(self):
+        """Only where the gateway keeps no bridge AMBA cash: with its own bridge a pool-id ledger's free part is that
+        cash, moved in by the owner's bridgeAmba, and counting it here as well would count it twice."""
+        return self.source is not None and hasattr(self.source, 'ledger_free') and not self.pool.gateway_bridge()
+
+    def watch(self, who):
+        """Read `who`'s (hex) ledger on every poll from now on."""
+        with self.lock:
+            if who not in self.state['watch']:
+                self.state['watch'].append(who)
+                self.save()
+
+    def poll_deposits(self, ids=None):
+        """A `deposit_amba` line for each id whose ledger's free part passed what the log carried: `ids` (hex), or every
+        id the log names and every watched one. Returns {id: (free, credited total)} for the ids read."""
+        if not self.deposits_on():
+            return {}
+        log = self.pool.log
+        if ids is None:
+            ids = set(self.state['watch']) | set(log.signed) | set(log.carried) | set(log.deposited)
+        ids = sorted(ids)
+        out = {}
+        with self.lock:
+            read = self.source.ledger_free('AMBA', [bytes.fromhex(w) for w in ids]) if ids else {}
+            for who, (free, slot) in sorted(read.items()):
+                had = log.deposited.get(who.hex(), 0)
+                if free > had:
+                    at = log.append('deposit_amba', id=who.hex(), total=free, slot=slot)
+                    self.hub.log('deposit-amba-in', pool_position=at, id=who.hex(), total=free, slot=slot)
+                out[who.hex()] = (free, max(free, had))
+        return out
 
     # -- out: a withdraw_amba that names a destination --
     def owe(self, who, pos, amount, destination, account):
@@ -146,6 +187,7 @@ class Carryover:
                 if time.monotonic() >= due:       # the claims at the source's pace (a mainnet reader: once a minute)
                     due = time.monotonic() + every
                     self.poll()
+                    self.poll_deposits()
                 self.pay()
             except Exception:
                 self.errors.append(traceback.format_exc(limit=2)[-300:])

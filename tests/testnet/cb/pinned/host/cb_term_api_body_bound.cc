@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
+#include <linux/sock_diag.h>
 #include <linux/udp.h>
 #include <openssl/sha.h>
 #include <poll.h>
@@ -34,6 +35,10 @@
 #include <vector>
 
 #include "bootstrap_tcp.h"
+
+#ifndef SO_MEMINFO
+#define SO_MEMINFO 55  // asm-generic/socket.h (Linux 4.6)
+#endif
 
 namespace {
 constexpr size_t FrameHeader = 106, ApiHeader = 32, BatchHeader = 28, RecordBytes = 80;
@@ -165,6 +170,14 @@ struct Corpus {
   // its first position are learned from its replies (header word 7 and the rows' positions), and
   // there may be more ranges than the corpus's schedule (up to ArrivalMaxRanges).
   bool close = false;
+  // An open-clients service leader (TC_API_BENCH_OPEN=1; tensor/release/docs/transactions.md, open clients and the
+  // range ring): a term-long run of ranges named by their term-wide number k, so a client that joins a running term
+  // sees ranges far past ArrivalMaxRanges; each reply datagram is one client's run of rows (its own first, count and
+  // shift), so runs need not start on a frame boundary and two runs of one client can share a frame. The ranges are
+  // counted from a base learned from the first reply (its k less open_slack), open_ranges of them; the frame alignment
+  // and per-frame shift checks (and so the position chain walk) do not apply. Stage B (close) only, no reply repair.
+  bool open = false;
+  size_t open_ranges = 0, open_slack = 0;
   std::vector<std::pair<uint64_t, size_t>> by_identity;
   std::vector<DuplicateGroup> duplicate_groups;
   std::vector<size_t> duplicate_group_by_request;
@@ -499,7 +512,7 @@ struct Progress {
   };
 
   static size_t range_count(const Corpus& corpus) {
-    return corpus.close ? ArrivalMaxRanges : corpus.begins.size() - 1;
+    return corpus.open ? corpus.open_ranges : corpus.close ? ArrivalMaxRanges : corpus.begins.size() - 1;
   }
   static std::vector<size_t> word_offsets(const Corpus& corpus, bool repair, size_t reply_rows) {
     if (!repair) return {0};
@@ -521,6 +534,7 @@ struct Progress {
   // Each range's first datagram in the per-datagram shift table (as many datagrams as its widest width).
   static std::vector<size_t> frame_offsets(const Corpus& corpus, size_t reply_rows) {
     std::vector<size_t> out{0};
+    if (corpus.open) return out;  // no per-frame shift table: an open leader's runs are not whole frames
     for (size_t i = 0; i < range_count(corpus); ++i) {
       const size_t width = corpus.close ? ArrivalMaxWidth : corpus.begins[i + 1] - corpus.begins[i];
       out.push_back(out.back() + (width + reply_rows - 1) / reply_rows);
@@ -552,6 +566,8 @@ struct Progress {
   std::vector<uint64_t> frame_shift;
   std::atomic<size_t> oldest{0};
   std::atomic<size_t> highest_seen{0};  // Exclusive.
+  size_t range_base = UnknownStart;     // open leader: the term-wide k of local range 0 (only the receiver writes it)
+  size_t open_highest = 0;              // open leader: the highest local range a reply named, plus one (receiver)
   std::vector<Hash> first_identity;     // Arrival: the request the leader put first in each range.
   std::vector<std::atomic<bool>> first_known;
   // Stage B: a range's width and first position as its replies state them (0: no reply yet).
@@ -947,7 +963,16 @@ void receive_reply(Corpus& corpus, const uint8_t* bytes, size_t len, uint64_t ti
                     progress.format == ReplyFormat::Compact ? CompactResponseTag : ResponseTag;
   if (!reply_header(bytes, len, tag)) { ++stats.malformed; return; }
   const uint8_t* payload = bytes + FrameHeader;
-  const uint32_t range = get32le(payload + 16), first = get32le(payload + 20), count = get32le(payload + 24);
+  uint32_t range = get32le(payload + 16);
+  const uint32_t first = get32le(payload + 20), count = get32le(payload + 24);
+  if (corpus.open) {
+    // The term-wide k to a local range: the base is the first reply's k less the slack (replies leave in k's order,
+    // so a later reply names an earlier range only by a little).
+    if (progress.range_base == UnknownStart) progress.range_base = range > corpus.open_slack ? range - corpus.open_slack : 0;
+    if (range < progress.range_base) { ++stats.malformed; return; }
+    range -= uint32_t(progress.range_base);
+    if (range < progress.ranges.size()) progress.open_highest = std::max(progress.open_highest, size_t(range) + 1);
+  }
   const uint32_t stated = get32le(payload + 28);  // stage B: the range's width; otherwise zero
   if (range >= progress.ranges.size() || !count || (corpus.close ? !stated || stated > ArrivalMaxWidth : stated != 0) ||
       count > progress.reply_rows || len != FrameHeader + progress.header_bytes + uint64_t(count) * progress.record_bytes) { ++stats.malformed; return; }
@@ -1106,8 +1131,9 @@ void receive_reply(Corpus& corpus, const uint8_t* bytes, size_t len, uint64_t ti
       if (!range) ++stats.bootstrap_received;
     }
   }
-  if (stats.malformed == malformed_before && first % progress.reply_rows) ++stats.malformed;  // replies are aligned
-  if (stats.malformed == malformed_before) {
+  // Replies are aligned, one shift a frame (an open leader's are per-client runs: neither holds).
+  if (!corpus.open && stats.malformed == malformed_before && first % progress.reply_rows) ++stats.malformed;
+  if (!corpus.open && stats.malformed == malformed_before) {
     // The datagram's shift, for the end-of-run chain check; a copy (repair) must state the same.
     auto& kept = progress.frame_shift[progress.shift_frames[range] + first / progress.reply_rows];
     const uint64_t value = uint64_t(shift) << 32 | refused_rows;
@@ -1704,6 +1730,23 @@ size_t position_chain_breaks(const Corpus& corpus, const Progress& progress, siz
   return breaks;
 }
 
+// An open leader's ranges (TC_API_BENCH_OPEN=1), for the summary: the base, the local ranges replies named, the cap.
+struct OpenSummary {
+  bool open{};
+  size_t base{}, highest{}, ranges{};
+} open_summary;
+
+// The receive socket at the run's end, for the summary (contract 20.9): the buffer the kernel granted
+// (getsockopt SO_RCVBUF: a container host may hold it at 2 x net.core.rmem_max whatever the caller asked) and the
+// datagrams it dropped because that buffer was full (SO_MEMINFO's SK_MEMINFO_DROPS, counted since the socket was
+// made), with the most rows a reply datagram carries: a missing reply the leader sent but the socket dropped is
+// bounded by drops x rows. -1 where the kernel does not say. Read once, after the receiver stopped: nothing on the
+// measured path.
+struct SocketSummary {
+  long long buffer = -1, drops = -1;
+  size_t reply_rows{};
+} socket_summary;
+
 void summarize(const Corpus& corpus, Observations stats, Transmissions tx, Retransmissions retry, Repairs repair,
                size_t group, bool bootstrap_waited, uint64_t spin_ns, const char* samples, const char* summary,
                size_t chain_breaks) {
@@ -1781,6 +1824,9 @@ void summarize(const Corpus& corpus, Observations stats, Transmissions tx, Retra
            << ",\"offered_p50_ms\":" << quantile(offered_elapsed, 50)
            << ",\"offered_p99_ms\":" << quantile(offered_elapsed, 99) << ',';
   }
+  if (open_summary.open)
+    report << "\"open_leader\":true,\"open_range_base\":" << open_summary.base << ",\"open_ranges_seen\":"
+           << open_summary.highest << ",\"open_ranges\":" << open_summary.ranges << ',';
   report << "\"expected\":" << funded << ",\"submitted\":" << sent_count << ",\"committed_responses\":" << committed
          << ",\"missing_responses\":" << funded - committed - edge_latency.size() << ",\"duplicates\":" << stats.duplicates
          << ",\"malformed\":" << stats.malformed << ",\"skipped_datagrams\":" << stats.skipped_datagrams
@@ -1788,6 +1834,8 @@ void summarize(const Corpus& corpus, Observations stats, Transmissions tx, Retra
          << ",\"busy_unknown\":" << busy_resends.unknown.load()
          << ",\"refused_responses\":" << refused
          << ",\"position_chain_breaks\":" << chain_breaks << ",\"send_errno\":" << tx.socket_error << ",\"receive_errno\":" << stats.socket_error
+         << ",\"receive_buffer_bytes\":" << socket_summary.buffer << ",\"receive_drops\":" << socket_summary.drops
+         << ",\"reply_rows_max\":" << socket_summary.reply_rows
          << ",\"bootstrap_responses\":" << stats.bootstrap_received
          << ",\"bootstrap_waited\":" << (bootstrap_waited ? "true" : "false")
          << ",\"bootstrap_tcp_frames\":" << tx.bootstrap_tcp_frames
@@ -1867,6 +1915,26 @@ int main(int argc, char** argv) {
       if (const char* close = std::getenv("TC_TERM_ARRIVAL_CLOSE"); close && !std::strcmp(close, "1"))
         corpus.close = true;
     }
+    if (const char* open = std::getenv("TC_API_BENCH_OPEN"); open && !std::strcmp(open, "1")) {
+      // An open-clients service leader (Corpus::open). TC_API_BENCH_OPEN_RANGES (65536) local ranges from the base,
+      // TC_API_BENCH_OPEN_SLACK (256) below the first reply's k.
+      if (!corpus.arrival || !corpus.close || edge || reply_format != ReplyFormat::Compact)
+        throw std::runtime_error("an open leader needs arrival, stage B and compact replies (TC_TERM_ARRIVAL=1, "
+                                 "TC_TERM_ARRIVAL_CLOSE=1, TC_API_BENCH_COMPACT_RESULTS=1), no edge refusals");
+      const auto setting = [](const char* name, size_t fallback) {
+        const char* text = std::getenv(name);
+        if (!text) return fallback;
+        size_t used = 0;
+        const auto value = std::stoull(text, &used);
+        if (text[0] == '-' || text[used]) throw std::runtime_error(std::string("invalid ") + name);
+        return size_t(value);
+      };
+      corpus.open = true;
+      corpus.open_ranges = setting("TC_API_BENCH_OPEN_RANGES", 65536);
+      corpus.open_slack = setting("TC_API_BENCH_OPEN_SLACK", 256);
+      if (corpus.open_ranges <= corpus.open_slack || corpus.open_ranges > (size_t(1) << 24))
+        throw std::runtime_error("TC_API_BENCH_OPEN_RANGES must exceed the slack and be at most 2^24");
+    }
     const uint64_t rate = std::stoull(argv[6]), seconds = std::stoull(argv[7]);
     if (!port || port > UINT16_MAX || !rate || !seconds || seconds >= std::numeric_limits<uint64_t>::max() / Second)
       throw std::runtime_error("invalid port, offer rate or timeout");
@@ -1883,6 +1951,8 @@ int main(int argc, char** argv) {
     const uint64_t spin_ns = spin_us * 1000;
     const char* repair = std::getenv("TC_TERM_API_REPLY_REPAIR");
     const bool repair_enabled = repair && !std::strcmp(repair, "1");
+    if (corpus.open && (repair_enabled || retries || wait_bootstrap))
+      throw std::runtime_error("an open leader's client runs without reply repair, retransmission or a bootstrap wait");
     const char* repair_delay = std::getenv("TC_API_BENCH_REPAIR_MS");
     const uint64_t repair_ms = repair_enabled && repair_delay ? std::stoull(repair_delay) : 20;
     if (repair_enabled && (!repair_ms || repair_ms > 1000 || repair_ms >= seconds * 1000))
@@ -1975,11 +2045,25 @@ int main(int argc, char** argv) {
     if (replier.joinable()) replier.join();
     if (busier.joinable()) busier.join();
     // Stage B: the ranges in use are the complete ones once every request has its reply.
-    const size_t in_use = corpus.close ? progress.oldest.load(std::memory_order_relaxed) : progress.ranges.size();
+    // An open leader's ranges hold other clients' rows and keep no shift table: no position chain to walk.
+    const size_t in_use = corpus.open ? 0 : corpus.close ? progress.oldest.load(std::memory_order_relaxed) :
+                          progress.ranges.size();
     if (repair_enabled && progress.oldest.load(std::memory_order_relaxed) == in_use &&
         (!corpus.close || stats.received == corpus.requests.size()))
       finish_replies(fd, corpus, progress, deadline, in_use, repairs);
     correlate_edge_duplicates(corpus);
+    if (corpus.open) open_summary = {true, progress.range_base == UnknownStart ? 0 : progress.range_base,
+                                     progress.open_highest, corpus.open_ranges};
+    {
+      int bytes = 0;
+      socklen_t length = sizeof bytes;
+      if (!getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, &length)) socket_summary.buffer = bytes;
+      uint32_t memory[SK_MEMINFO_VARS] = {};
+      length = sizeof memory;
+      if (!getsockopt(fd, SOL_SOCKET, SO_MEMINFO, memory, &length) && length > SK_MEMINFO_DROPS * sizeof(uint32_t))
+        socket_summary.drops = memory[SK_MEMINFO_DROPS];
+      socket_summary.reply_rows = progress.reply_rows;
+    }
     summarize(corpus, stats, tx, retry, repairs, group, wait_bootstrap, spin_ns, argv[4], argv[5],
               position_chain_breaks(corpus, progress, in_use));
   } catch (const std::exception& e) {

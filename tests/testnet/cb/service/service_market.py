@@ -22,6 +22,7 @@ from service_wire import (
 )
 import fixture as F
 import genesis as G
+import range_book as RB
 from oracle import Book
 import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the validators
 import service_state as SS  # pinned/bundle/driver: the validators' state exports
@@ -41,6 +42,7 @@ class Authority:
     def __init__(self, roots, cursors=None, sessions=None, capacity=None, keyless_from=None, opened=None,
                  root_slh=None, deprecated=0):
         self.roots, self.capacity = roots, capacity
+        self.falcon_install_cap = self.FALCON_INSTALL_CAP
         self.cursors = {int(a): list(row) for a, row in (cursors or {}).items()}
         self.sessions = [dict(v) for v in sessions or []]
         # Slots with a key in this term's genesis: the recipe roots below keyless_from, and the slots opened in
@@ -342,11 +344,11 @@ class Authority:
 
     def session_caps_reached(self, account, falcon):
         """Whether a grant of `account` (a Falcon one when `falcon`) is past one of the chain's caps."""
-        if falcon and self.limits['falcon_carried'] + self.limits['falcon_installed'] >= self.FALCON_INSTALL_CAP:
+        if falcon and self.limits['falcon_carried'] + self.limits['falcon_installed'] >= self.falcon_install_cap:
             return True
-        live = [v for v in self.sessions if v['account'] == account and v['active']]
-        return len(live) >= self.SESSION_ACCOUNT_CAP or (
-            falcon and sum(v.get('scheme') == F.SCHEME_FALCON for v in live) >= self.FALCON_ACCOUNT_CAP)
+        ed25519, live_falcon = self.live.get(account, (0, 0))
+        return ed25519 + live_falcon >= self.SESSION_ACCOUNT_CAP or (
+            falcon and live_falcon >= self.FALCON_ACCOUNT_CAP)
 
     def revoke(self, account, nonce, session):
         v = self.find(account, session)
@@ -370,7 +372,7 @@ class Authority:
         halves.update(self.changed_slh)
         return {str(a): h.hex() for a, h in sorted(halves.items()) if h and any(h)}
 
-    def words(self, settlement=None, credit=None, oracle=None):
+    def words(self, settlement=None, credit=None, oracle=None, relist=None):
         # A TC_CREDIT market's line after the settlement record (service_state format v5); none: format v4 as before.
         # A TC_ORACLE_CASH market's two oracle totals after the line (format v6).
         moved = {}
@@ -385,7 +387,7 @@ class Authority:
         return SS.authority_words(self.sparse_cursors(), self.sessions, self.roots, self.opened_hex(),
                                   self.opened_root.hex() if any(self.opened_root) else None, settlement,
                                   **({} if credit is None else {'credit': credit}),
-                                  **({} if oracle is None else {'oracle': oracle}), **moved)
+                                  **({} if oracle is None else {'oracle': oracle}), relist=relist, **moved)
 
 
 def pair_step(root, change, account, named, slh):
@@ -447,6 +449,9 @@ class WormVm:
         self.carried = False
         funds, allocations, units, margin, params, mark = self.parse_opening(spec) if spec else ([], [], 0, 0, None, 0)
         self.units, self.margin_bps, self.mark = units, margin, mark
+        # The bank's mark index (settle/chain_auth.cuh worm_vm_mark_n): the oracle position of the last mark import
+        # the chain took. A fresh bank opens with 0, a carried one with its section's words (worm_vm_section mark_n).
+        self.mark_n = 0
         self.params = tuple(params) if params else (self.TEST_PARAMS if spec else None)
         self.funds = {int(o): dict(available=int(a), unstaking=0, withdrawnAt=None) for o, a in funds}
         self.allocations = {int(s): int(o) for s, o in allocations}
@@ -460,12 +465,51 @@ class WormVm:
         self.refusals = {}       # control (cls << 8 | code) -> count: this gateway's clients' refused v2 rows
         self.unmatched = 0
         self.carry_error = None  # a carried bank this gateway could not read (ChainLink.worm_vm_model)
+        self.unified_market = None   # a unified chain's: the spot section the bank is bound to (WormVm.unified)
         # Gateway admission limits (service_guard.py), this term's: an applied head part's request id -> (object, the
         # object's length: its session word's low half), what each applied REGISTER and UPDATE_WEIGHTS appended
         # (`blob_ops`: (what, owner, object length or None, state length or None)), the parts each owner staged.
         self.head_len = {}
         self.blob_ops = []
         self.owner_parts = {}
+
+    @classmethod
+    def unified(cls, spec):
+        """A unified chain's fresh bank (TC_TERM_UNIFIED_WORM_VM_OPEN, "market;units[;params]", as worm_vm_host
+        .parse_unified_opening reads it; docs/worm.md 6.8): no funds or allocations (the
+        stake is the owners' rows' AMBA, moved in by STAKE: staked), no opening mark (the section's sample), margin
+        10,000. ValueError when it is not one."""
+        fields = spec.split(';')
+        if len(fields) not in (2, 3) or not fields[0] or not fields[1]:
+            raise ValueError('worm vm: a unified chain\'s opening is market;units[;params]')
+        params = [int(x) for x in fields[2].split(',')] if len(fields) > 2 and fields[2] else None
+        if params is not None and len(params) != 7:
+            raise ValueError('worm vm: params are 7 integers')
+        vm = cls()
+        vm.opened, vm.unified_market = True, int(fields[0])
+        vm.units, vm.margin_bps = int(fields[1]), 10000
+        vm.params = tuple(params) if params else cls.TEST_PARAMS
+        return vm
+
+    def held(self):
+        """{owner: AMBA its row holds back for the bank}: its funds (available and unstaking) and every worm's stake it
+        owns (tc/unified.cuh worm_held; a unified chain's). Exact as long as only STAKE and UNSTAKE move it: REGISTER,
+        STAKE_DELTA and the epoch's release move stake inside the bank."""
+        out = {}
+        for owner, f in self.funds.items():
+            out[owner] = out.get(owner, 0) + f['available'] + f['unstaking']
+        for w in self.worms.values():
+            if w.get('stake'):
+                out[w['owner']] = out.get(w['owner'], 0) + w['stake']
+        return {o: v for o, v in out.items() if v}
+
+    def staked(self, owner, amount, out):
+        """An applied STAKE (+amount) or UNSTAKE (-amount; a unified chain's CASH requests 15 and 16): the owner's
+        available stake moves with its row's AMBA."""
+        f = self.fund(owner)
+        f['available'] = max(0, f['available'] + amount)
+        self.counts['staked' if amount > 0 else 'unstaked'] = self.counts.get(
+            'staked' if amount > 0 else 'unstaked', 0) + 1
 
     @classmethod
     def from_carried(cls, section, market):
@@ -479,6 +523,7 @@ class WormVm:
         vm = cls()
         vm.opened = vm.carried = True
         vm.units, vm.margin_bps, vm.mark = d['words']['units'], d['words']['margin_bps'], m['mark'] or 0
+        vm.mark_n = int(d['words']['mark_n'])
         vm.params = (p['min_slot_stake'], p['notional_per_amba'], p['levels_base'], p['levels_step'], p['levels_max'],
                      p['epoch_ms'], p['fault_limit'])
         vm.funds = {f['owner']: dict(available=f['available'], unstaking=f['unstaking'], withdrawnAt=None)
@@ -626,6 +671,11 @@ class WormVm:
             "unmatchedControls": self.unmatched,
             "bookReplayedBefore": self.book_from,
             "carryError": self.carry_error,
+            # A unified chain's bank (stage 3): the spot section it is bound to, and the AMBA each owner's row holds back
+            # for it (its funds and its worms' stake: STAKE moved it in, UNSTAKE out).
+            **({"section": self.unified_market,
+                "heldAmba": [{"owner": o, "amount": str(v)} for o, v in sorted(self.held().items())]}
+               if self.unified_market is not None else {}),
         }
 
 
@@ -636,15 +686,26 @@ class Market:
 
     def __init__(self, collateral, net=None, mark=None, received=None, sent=None, faucet=False, executed=0,
                  resting=None, cursors=None, sessions=None, keyless_from=None, opened=None, settlement=None,
-                 credit=None, root_slh=None, deprecated=0, oracle=None, terms=None, transfer=None, market_id=None):
+                 credit=None, root_slh=None, deprecated=0, oracle=None, terms=None, transfer=None, market_id=None, relist=None, capped=None):
         self.previous_mark = mark
         # The term's terms (its manifest's: the chain's, genesis.py opening_terms); genesis.TERMS without one.
+        self.relist = relist
         self.terms = list(terms or G.TERMS)
         lo, vpt, k = self.terms
-        self.book = Book(k, vpt, lo, accounts=len(collateral), capacity=SS.market_orders(len(collateral)))
+        capacity = SS.market_orders(len(collateral))
+        if capped is None:
+            self.book = Book(k, vpt, lo, accounts=len(collateral), capacity=capacity)
+        else:
+            self.book = RB.RangeBook(k, vpt, lo, len(collateral), capacity, pool=capped.get('pool'),
+                                     sigma=capped['sigma'], spread_bps=capped['spread_bps'])
+            for account, slots in capped.get('claims', {}).items():
+                for slot, pad, lots in slots:
+                    self.book.claims[int(account)][slot] = (pad, lots)
         zeros = [0] * len(collateral)
         for account, row in enumerate(zip(net or zeros, collateral, sent or zeros, received or zeros)):
             self.book.rows[account][:] = row          # net, collateral, sent, received (oracle.Book rows)
+        if capped is not None:
+            self.book.rebuild_exposure()
         self.book.total = sum(collateral)
         for o in sorted(resting or [], key=lambda o: o['position']):
             level = self.book.levels.get((o['side'], o['price']))
@@ -652,9 +713,16 @@ class Market:
                 level = self.book.levels[(o['side'], o['price'])] = []
                 insort(self.book.prices[o['side']], o['price'])
             level.append([o['position'], o['account'], o['remaining']])
+            if capped is not None:
+                rng = RB.range_of(capped.get('order_ranges', {}).get(str(o['position']), 0))
+                if rng != RB.FULL:
+                    reserve = self.book.rest_reserve(rng, o['price'], o['side'])
+                    self.book.orange[o['position']] = (*rng, reserve)
+                    self.book.prem[o['account']] += o['remaining'] * reserve
             self.book.orders += 1
-            self.book.agg[o['account']][2 * o['side']] += o['remaining']
-            self.book.agg[o['account']][2 * o['side'] + 1] += o['remaining'] * o['price']
+            if capped is None or rng == RB.FULL:
+                self.book.agg[o['account']][2 * o['side']] += o['remaining']
+                self.book.agg[o['account']][2 * o['side'] + 1] += o['remaining'] * o['price']
         self.authority = Authority(len(collateral), cursors, sessions, keyless_from=keyless_from, opened=opened,
                                    root_slh=root_slh, deprecated=deprecated)
         self.faucet = faucet
@@ -779,20 +847,33 @@ class Market:
 
     @classmethod
     def of(cls, manifest, mark=None):
+        if manifest.get('unified'):
+            # A unified chain (service_unified.py; contract 14): one engine, every market a section.
+            from service_unified import UnifiedMarket
+            return UnifiedMarket.of(manifest, mark)
         if manifest.get('spot'):
             # The AMBA/USDC spot market (service_spot.py; docs/markets.md): its own book.
             from service_spot import SpotMarket
-            return SpotMarket.of(manifest, mark)
-        # A manifest from before the carried state (no 'executed') lists resting orders the gateway placed again
-        # (its ledger holds them): none rests at its opening.
-        carried = 'executed' in manifest
-        return cls(manifest['collateral'], manifest.get('net'), mark, manifest.get('received'), manifest.get('sent'),
-                   bool(manifest.get('test_faucet')), manifest.get('executed') or 0,
-                   manifest.get('resting') if carried else None,
-                   manifest.get('cursors'), manifest.get('sessions'), manifest.get('keyless_from'),
-                   manifest.get('opened'), manifest.get('settlement'), credit_of(manifest),
-                   genesis_slh(manifest), manifest.get('deprecated') or 0, oracle_of(manifest), manifest.get('terms'),
-                   manifest.get('marketTransfer'), manifest.get('market'))
+            market = SpotMarket.of(manifest, mark)
+        else:
+            # A manifest from before the carried state (no 'executed') lists resting orders the gateway placed again
+            # (its ledger holds them): none rests at its opening.
+            carried = 'executed' in manifest
+            market = cls(manifest['collateral'], manifest.get('net'), mark, manifest.get('received'), manifest.get('sent'),
+                         bool(manifest.get('test_faucet')), manifest.get('executed') or 0,
+                         manifest.get('resting') if carried else None,
+                         manifest.get('cursors'), manifest.get('sessions'), manifest.get('keyless_from'),
+                         manifest.get('opened'), manifest.get('settlement'), credit_of(manifest),
+                         genesis_slh(manifest), manifest.get('deprecated') or 0, oracle_of(manifest), manifest.get('terms'),
+                         manifest.get('marketTransfer'), manifest.get('market'), manifest.get('relist'), manifest.get('capped'))
+        slots = manifest.get('image_sessions')
+        if slots is not None:
+            authority = market.authority
+            authority.capacity = slots
+            pool = manifest.get('falcon_key_pool', 16384)
+            # falcon_scratch.cuh: a pool covering both ways of every slot never exhausts its install budget.
+            authority.falcon_install_cap = (1 << 32) - 1 if pool >= 2 * slots else pool // 4 * 3
+        return market
 
     def vm(self):
         if self.worm_vm is None:
@@ -923,7 +1004,7 @@ class Market:
             v = self.authority.find(account, session)
             if v is not None:      # (always, on the chain; a ledger from before the carried state may lack grants)
                 self.authority.use(v, nonce)
-        _, op, side, _, _, account, price, qty, _, _, target, amount, r1, r2 = F.TRADE_BODY.unpack_from(
+        _, op, side, _, _, account, price, qty, pad, _, target, amount, r1, r2 = F.TRADE_BODY.unpack_from(
             request, F.HEADER_BYTES)
         if kind == F.CASH:
             if (r1 or r2) and op != OP_WITHDRAW:
@@ -946,7 +1027,8 @@ class Market:
                         reason=reason, fills=fills,
                         filled=filled, rested=rested, notional=notional)
         if op == F.OP_LIMIT:
-            out = book.apply(('limit', account, side, price, qty))
+            limit = ('limit', account, side, price, qty)
+            out = book.apply((*limit, pad) if isinstance(book, RB.RangeBook) else limit)
         elif op == F.OP_CANCEL:
             out = book.apply(('cancel', account, side, price, target))
         else:
@@ -955,7 +1037,11 @@ class Market:
             raise RuntimeError(f'reader position {book.pos} differs from the chain position {position}')
         for n, (maker_position, maker, fill_price, take) in enumerate(book.fills):
             self.fills.append(dict(n=n, taker_position=position, maker_position=maker_position, taker=account,
-                                   maker=maker, side=side, price=fill_price, qty=take, ms=ms))
+                                   maker=maker, side=side, price=fill_price, qty=take, ms=ms,
+                                   **({'k': book.k} if self.relist else {})))
+            if isinstance(book, RB.RangeBook):
+                taker_range, maker_range = book.fill_ranges[n] or (RB.range_of(pad), RB.range_of(pad))
+                self.fills[-1].update(lo=taker_range[0], hi=taker_range[1], maker_lo=maker_range[0], maker_hi=maker_range[1])
         if op == F.OP_LIMIT and out[0] == 0 and out[4]:
             self.placed[position] = ms
         status, reason, fills, filled, rested, notional = out
@@ -1010,7 +1096,10 @@ class Market:
         out = []
         for (side, price), level in self.book.levels.items():
             for position, account, remaining in level:
-                out.append(dict(position=position, account=account, side=side, price=price, remaining=remaining))
+                order = dict(position=position, account=account, side=side, price=price, remaining=remaining)
+                if isinstance(self.book, RB.RangeBook):
+                    order['lo'], order['hi'] = self.book.order_range(position)
+                out.append(order)
         out.sort(key=lambda r: r['position'])
         return out
 
@@ -1021,13 +1110,21 @@ class Market:
         """The replay's state in the validators' export layout (service_state.py), `accounts` market rows; a TC_CREDIT
         market's export carries its line (format v5, after the settlement record)."""
         words = SS.replay_words(self.book.state_words(), accounts,
-                                self.authority.words(self.settlement, self.credit_words(), self.oracle_totals))
-        if self.transfer is None:
-            return words
-        self.transfer['par'] = [dict(account=a, atoms=str(v)) for a, v in sorted(self.book.par.items())]
-        collateral = [row[1] for row in self.book.rows]
-        return words + SS.encode_transfer(self.transfer, self.market_id, len(collateral), collateral,
-                                          self.book.phase == 2 and self.book.short_d)
+                                self.authority.words(self.settlement, self.credit_words(), self.oracle_totals, self.relist))
+        if self.transfer is not None:
+            self.transfer['par'] = [dict(account=a, atoms=str(v)) for a, v in sorted(self.book.par.items())]
+            collateral = [row[1] for row in self.book.rows]
+            words += SS.encode_transfer(self.transfer, self.market_id, len(collateral), collateral,
+                                        self.book.phase == 2 and self.book.short_d)
+        book = self.book
+        if isinstance(book, RB.RangeBook):
+            claims = {str(a): [[j, pad, lots] for j, (pad, lots) in enumerate(slots) if lots]
+                      for a, slots in enumerate(book.claims) if any(lots for _, lots in slots)}
+            capped = dict(pool=book.pool, sigma=book.sigma, spread_bps=book.spread_bps, exposure=book.E,
+                          pool_pay_at_0=book.pool_pay_at_0, claims=claims,
+                          order_ranges={str(pos): RB.pad_of(lo, hi) for pos, (lo, hi, _) in book.orange.items()})
+            words += SS.range_section(capped, len(book.rows))
+        return words
 
     @property
     def oracle_totals(self):
@@ -1230,7 +1327,7 @@ class StateMismatch(Exception):
 
 class Pending:
     __slots__ = ('identity', 'request', 'sent', 'first_sent', 'done', 'reply', 'account', 'what', 'attempts', 'queued',
-                 'held_at', 'worm', 'dropped')
+                 'held_at', 'worm', 'dropped', 'tick_proof')
 
     def __init__(self, identity, request, account, what):
         self.identity, self.request, self.account, self.what = identity, request, account, what
@@ -1246,6 +1343,8 @@ class Pending:
         self.held_at = None
         # A house worm row (house_worm.OnChain): (slot, section seq, kind), its section's; None for any other.
         self.worm = None
+        # A TICK's proof fields for the bank beside the replay (Chain.release: time, manifest head, its event leaf).
+        self.tick_proof = None
         # Chain.drop_held: an applied row held for its certificate or proof that was dropped unanswered (`done` set,
         # never released): a caller that needs the row committed (the oracle's notes and imports,
         # oracle_gateway.submit_one) sends it again, whatever `reply` holds.
@@ -1273,6 +1372,7 @@ class Hub:
         # in `accounts` is root:<sha256 of that key>, so the bridge routes take it and the wallet finds it again.
         self.opened = {int(a): bytes.fromhex(v) for a, v in B.load_state(root / 'opened.json', {}).items()}
         self.stop = threading.Event()
+        self.replies_stop = threading.Event()
         self.chains = []
         self.bridge = None
         self.credit = None         # the staked-AMBA credit pool (credit_gateway.CreditPool; --credit)
@@ -1332,11 +1432,20 @@ class Hub:
             if self.accounts.setdefault(root_owner(public), account) == account:
                 self.save('accounts', self.accounts)
 
+    def markets(self):
+        """The markets the API serves: every chain, and a unified chain's LISTed spot sections beside it
+        (service_unified.served)."""
+        if not any(getattr(c, 'unified', False) for c in self.chains):
+            return list(self.chains)
+        from service_unified import served
+        return served(self.chains)
+
     def chain(self, key):
         """The market chain `key` names: its key (l1-3), symbol (RAMX-27Q1), market id, or label ("RAMX Q1 27"; "RAMX
-        L1"). A product alone (RAMX) names only the market whose symbol it is, never another quarter's."""
+        L1"). A product alone (RAMX) names only the market whose symbol it is, never another quarter's. A unified chain's
+        LISTed section is named the same way (its SectionChain)."""
         key = str(key or '').upper()
-        for c in self.chains:
+        for c in self.markets():
             labels = {f'{c.symbol} L1'}
             if getattr(c, 'oracle', None) is not None:
                 import oracle_gateway as OG  # noqa: PLC0415

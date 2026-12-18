@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::oracle::calls::{commitment, File, Reveal};
 use crate::oracle::records::{ClaimKind, HeadStatus, Item, Lta, Params};
 use crate::oracle::stakers::{next_quarter, AutoBoard, StakersParams};
-use crate::oracle::Call;
+use crate::oracle::{Call, PeriodKind};
 use crate::reference;
 use crate::service::{Entry, Genesis, Log, Market, Service};
 use crate::stake::{Event, LockMode, Target};
@@ -247,9 +247,12 @@ impl Config {
         }
     }
 
-    /// The market's expiry: the given one, else the quarter boundary after the log's start.
+    /// The market expiry supplied by the gateway, or the initial expiry under its schedule.
     pub fn expiry(&self) -> u64 {
-        self.expiry.unwrap_or_else(|| next_quarter(self.t0))
+        self.expiry.unwrap_or_else(|| match &self.board {
+            Some(b) if b.schedule == PeriodKind::Weekly => b.first_expiry(self.t0),
+            _ => next_quarter(self.t0),
+        })
     }
 }
 
@@ -427,20 +430,24 @@ pub fn genesis(cfg: &Config) -> Genesis {
             product,
             "the board definition is for the configuration's product"
         );
-        // A quarter's board is its quarter's contract: it may start ahead of the quarter (heads, sources and claims
-        // open from the listing, while trading waits for the quarter to start: source submission and calls for heads
-        // run early), and its period, the quarter's, is opened at the genesis (the calendar opens no earlier one on it).
-        assert!(
-            cfg.t0 < b.expiry() && expiry == b.expiry(),
-            "the {} board runs until its expiry {}",
-            b.quarter_name(),
-            b.expiry()
+        assert_eq!(
+            expiry,
+            b.first_expiry(cfg.t0),
+            "the market and board expiries must agree"
         );
+        assert!(cfg.t0 < expiry, "the board starts before its expiry");
         let mut calls = b.setup();
-        calls.push(Call::CreateQuarterPeriod {
-            product,
-            planned_listing_ts: cfg.t0,
-            expiry_ts: b.expiry(),
+        calls.push(match b.schedule {
+            PeriodKind::Quarter => Call::CreateQuarterPeriod {
+                product,
+                planned_listing_ts: cfg.t0,
+                expiry_ts: expiry,
+            },
+            PeriodKind::Weekly => Call::CreateWeeklyPeriod {
+                product,
+                planned_listing_ts: cfg.t0,
+                expiry_ts: expiry,
+            },
         });
         calls
     } else {

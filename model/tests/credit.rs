@@ -397,6 +397,125 @@ fn a_market_listed_ahead_of_its_quarter_lends_nothing_until_it_opens() {
 }
 
 #[test]
+fn a_line_share_lends_part_of_the_capacity() {
+    let a = hex_id(ALICE);
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR},2:{FAR}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=400000000000"),
+        // The first hour done: 400 AMBA at 1_000 USDC atoms each, 200_000 a market.
+        format!("5 {} price price=1000000000", T0 + 3_600),
+        // 95% of 400_000 is 380_000: 190_000 a market (moved 5%: new lines).
+        format!("6 {} line_share bps=9500", T0 + 3_600),
+        // Refused: nothing changes.
+        format!("7 {} line_share bps=0", T0 + 3_600),
+        format!("8 {} line_share bps=10001", T0 + 3_600),
+        // 99.5%: 398_000, 199_000 a market (moved 4.7%: new lines).
+        format!("9 {} line_share bps=9950", T0 + 3_600),
+        // 99.6%: 199_200 a market, 0.1% from the last line: no new line.
+        format!("10 {} line_share bps=9960", T0 + 3_600),
+    ];
+    for line in &log {
+        assert_eq!(parse_line(line).unwrap().text(), *line);
+    }
+    let mut replay = Replay::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+    }
+    assert_eq!(
+        rows_of(&replay),
+        vec![
+            (1, 1, 0),
+            (2, 1, 0),
+            (1, 2, 200_000),
+            (2, 2, 200_000),
+            (1, 3, 190_000),
+            (2, 3, 190_000),
+            (1, 4, 199_000),
+            (2, 4, 199_000),
+        ]
+    );
+    let refused: Vec<(u64, &str)> = replay.refused.iter().map(|r| (r.pos, r.reason)).collect();
+    assert_eq!(
+        refused,
+        vec![
+            (7, "the line share is 1 to 10000 bps"),
+            (8, "the line share is 1 to 10000 bps")
+        ]
+    );
+    let pool = replay.pool().unwrap();
+    assert_eq!(pool.line_bps(), Some(9960));
+    assert_eq!((pool.capacity(), pool.lendable()), (400_000, 398_400));
+    assert_eq!(pool.targets(), vec![(1, 199_200), (2, 199_200)]);
+    // The same log without its `line_share` lines hashes as before they existed.
+    let mut plain = Replay::new();
+    let mut with = Replay::new();
+    for line in log.iter().take(5) {
+        plain.feed(line).unwrap();
+        with.feed(line).unwrap();
+    }
+    assert_eq!(plain.fingerprint(), with.fingerprint());
+    with.feed(&log[5]).unwrap();
+    assert_ne!(plain.fingerprint(), with.fingerprint());
+    for bad in [
+        "9 9 line_share",
+        "9 9 line_share bps=1 x=1",
+        "9 9 line_share bps=x",
+    ] {
+        assert!(parse_line(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn headroom_lets_an_unstake_pay_through_a_price_dip() {
+    let e1 = FAR;
+    let all = |who| Event::StartUnstake {
+        id: id(who),
+        shares: None,
+    };
+    let unstake = |who| Event::Unstake { id: id(who) };
+    // Two pools alike but for the line share: Alice and Bob stake 1,000 AMBA
+    // each, Alice starts unstaking, the market borrows its whole line, and the
+    // price falls 3% before Alice's timer is done.
+    let run = |share: Option<u64>| {
+        let mut r = Run::new(test_params(), &[(1, e1)]);
+        r.fund_and_stake(T0, ALICE, 1_000 * AMBA);
+        r.fund_and_stake(T0, BOB, 1_000 * AMBA);
+        r.price(T0, 1_000_000_000);
+        let t1 = T0 + 3_600;
+        r.tick(t1);
+        if let Some(bps) = share {
+            r.ok(t1, Event::LineShare { bps });
+        }
+        r.ok(t1, all(ALICE));
+        // Bob's 1,000 AMBA: capacity 1_000_000, the line all of it or 95%.
+        assert_eq!(r.pool.capacity(), 1_000_000);
+        let line = r.pool.targets()[0].1;
+        r.ok(
+            t1,
+            Event::Lent {
+                market: 1,
+                lent: line,
+                position: 10,
+            },
+        );
+        let done = t1 + 604_800;
+        r.price(done - 3_600, 970_000_000);
+        r.price(done, 970_000_000);
+        // A whole window at 970: what stays backs 970_000.
+        assert_eq!(r.pool.capacity(), 970_000);
+        (line, r.at(done, unstake(ALICE)))
+    };
+    let (line, paid) = run(None);
+    assert_eq!(line, 1_000_000);
+    assert!(paid.unwrap_err().0.contains("credit lent"));
+    let (line, paid) = run(Some(9_500));
+    assert_eq!(line, 950_000);
+    paid.unwrap();
+}
+
+#[test]
 fn no_new_credit_in_the_window_before_expiry() {
     // Market 1 expires at T0 + 200_000, so its window opens at T0 + 113_600.
     let e1 = T0 + 200_000;
@@ -1806,4 +1925,592 @@ fn the_pool_feed_gives_only_applied_moves_into_its_chain() {
             )),
         "{status}"
     );
+}
+
+/// Every pool event the credit services read, the oracle services' feed reads too: on 2026-12-17 prod's oracle
+/// services (built before `line_share` existed) stopped at the pool's first `line_share` line, so no move from
+/// Earn into a board would have arrived. Roll `tensor-oracle-svc` with `tensor-credit-svc` whenever the pool log
+/// gains a kind.
+#[test]
+fn the_pool_feed_reads_past_a_line_share() {
+    let a = hex_id(ALICE);
+    let ca = hex_id(0xc1);
+    let log = format!(
+        "1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR}\n\
+         2 {T0} test_amba id={a} amount=1000\n\
+         3 {T0} line_share bps=9500\n\
+         4 {T0} oracle_in id={a} market=1 chain={ca} account=7 amount=600\n"
+    );
+    let mut feed = tensor_model::credit::PoolFeed::new();
+    assert_eq!(feed.read(log.as_bytes(), 1, &CHAIN_A), vec![(4, 7, 600)]);
+    assert_eq!(feed.stopped(), None);
+}
+
+#[test]
+fn relisting_reuses_the_market_and_holds_its_share_until_trading_opens() {
+    let (a, day) = (hex_id(ALICE), tensor_model::time::DAY);
+    let first = T0 + 7 * day;
+    let second = first + 7 * day;
+    let third = second + 7 * day;
+    let at = first + 90;
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR},6:{first}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=300000000000"),
+        format!("5 {} price price=1000000000", T0 + 3600),
+        format!("6 {} lent market=6 lent=150000 position=5", T0 + 3600),
+        format!("7 {first} settled market=6 d=0 r=0 position=8"),
+        format!("8 {first} relists market=6 at={at} expiry={second}"),
+        format!("9 {} price price=1000000000", at - 1),
+        format!("10 {at} price price=1000000000"),
+        format!("11 {} price price=1000000000", second - day - 1),
+        format!("12 {} price price=1000000000", second - day),
+        format!("13 {second} settled market=6 d=0 r=0 position=18"),
+        format!("14 {second} relists market=6 at={second} expiry={third}"),
+        format!("15 {second} price price=1000000000"),
+    ];
+    let mut replay = Replay::new();
+    for (i, line) in log.iter().enumerate() {
+        assert_eq!(parse_line(line).unwrap().text(), *line);
+        replay.feed(line).unwrap();
+        let pool = replay.pool().unwrap();
+        let m = &pool.markets()[&6];
+        match i + 1 {
+            8 => {
+                assert!(!m.settled && !m.counted && m.shortfall.is_none());
+                assert_eq!((m.expiry, m.lent, m.lent_position), (second, 0, None));
+                assert_eq!(pool.open(), [1]);
+            }
+            9 | 12 => assert_eq!(pool.targets(), [(1, 300_000), (6, 0)]),
+            10 | 11 | 15 => assert_eq!(pool.targets(), [(1, 150_000), (6, 150_000)]),
+            14 => assert_eq!(m.expiry, third),
+            _ => {}
+        }
+    }
+    assert!(replay.refused.is_empty());
+    // The daemon rebuilds the same rows and status on a restart from the text log.
+    let dir = std::env::temp_dir().join(format!("credit-relists-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, ring, status) = (dir.join("pool.log"), dir.join("ring"), dir.join("status"));
+    std::fs::write(&input, log.join("\n") + "\n").unwrap();
+    for _ in 0..2 {
+        let output = std::process::Command::new(service_binary())
+            .args(["run", "--me", "1", "--log"])
+            .arg(&input)
+            .arg("--ring")
+            .arg(&ring)
+            .arg("--status")
+            .arg(&status)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(std::fs::read(&ring).unwrap(), replay.row_bytes());
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
+        assert_eq!(
+            json["fingerprint"],
+            tensor_model::order::hex(&replay.fingerprint().unwrap())
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn refuses_invalid_relists_and_receipts_replayed_from_the_previous_week() {
+    let mut r = Run::new(test_params(), &[(6, FAR)]);
+    let relist = |market, at, expiry| Event::Relists { market, at, expiry };
+    assert!(r.at(T0, relist(7, T0, FAR + 1)).is_err());
+    assert!(r.at(T0, relist(6, T0, FAR + 1)).is_err());
+    let settled = Event::Settled {
+        market: 6,
+        d: 0,
+        r: 0,
+        position: 40,
+    };
+    r.ok(T0, settled);
+    for event in [
+        relist(6, T0 - 1, FAR + 1),
+        relist(6, FAR + 1, FAR + 1),
+        relist(6, FAR + 2, FAR + 1),
+        relist(6, T0, FAR - 1),
+        relist(6, T0, FAR),
+    ] {
+        assert!(r.at(T0, event).is_err());
+        assert!(r.pool.markets()[&6].settled);
+        assert_eq!(r.pool.markets()[&6].expiry, FAR);
+    }
+    r.ok(T0, relist(6, T0, FAR + 1));
+    assert!(r.at(T0, settled).is_err());
+    assert!(r
+        .at(
+            T0,
+            Event::Lent {
+                market: 6,
+                lent: 8,
+                position: 39
+            }
+        )
+        .is_err());
+    r.ok(
+        T0,
+        Event::Lent {
+            market: 6,
+            lent: 8,
+            position: 41,
+        },
+    );
+    for bad in [
+        "relists market=6 at=1",
+        "relists market=6 expiry=5",
+        "relists market=6 at=1 expiry=3 extra=4",
+    ] {
+        assert!(parse_line(&format!("9 9 {bad}")).is_err());
+    }
+}
+
+#[test]
+fn relisting_preserves_unpaid_and_queued_shortfalls_and_their_exit_positions() {
+    let mut r = shortfall_pool(); // market 1 settled at position 50, d=10
+    let t = T0 + 3800;
+    r.ok(
+        t,
+        Event::Relists {
+            market: 1,
+            at: t,
+            expiry: FAR + 1,
+        },
+    );
+    assert!(r.pool.markets()[&1].shortfall.is_none());
+    // Week two and week three settle while the price is stale. Both are still owed a set-aside.
+    for (i, position) in [(1, 60), (2, 70)] {
+        r.ok(
+            t,
+            Event::Settled {
+                market: 1,
+                d: 7,
+                r: 100,
+                position,
+            },
+        );
+        r.ok(
+            t,
+            Event::Exit {
+                market: 1,
+                id: id(BOB),
+                x: 7,
+                position: position + 1,
+            },
+        );
+        r.ok(
+            t,
+            Event::Relists {
+                market: 1,
+                at: t,
+                expiry: FAR + i + 1,
+            },
+        );
+    }
+    // An exit from week one delivered late still draws from week one's reserve.
+    r.ok(
+        t,
+        Event::Exit {
+            market: 1,
+            id: id(CAROL),
+            x: 10,
+            position: 51,
+        },
+    );
+    assert_eq!(r.pool.exits()[&(1, 51)].paid, Some(1_428_571_429));
+    assert_eq!(r.pool.exits()[&(1, 61)].paid, None);
+    assert_eq!(r.pool.exits()[&(1, 71)].paid, None);
+    r.price(t, 7_000_000);
+    for position in [61, 71] {
+        assert_eq!(r.pool.exits()[&(1, position)].paid, Some(AMBA));
+    }
+    assert!(r.pool.markets()[&1].shortfall.is_none());
+    assert_eq!(r.pool.total(), u128::from(r.pool.minted()));
+}
+
+// ---- the spot house (unified contract 21): its line, its samples, what it holds back ------------------------------
+
+const SPOT: u32 = 5;
+const HOUSE: u32 = 0;
+
+fn house(market: u32, account: u32) -> Event {
+    // Contract 21.8's settings: 1% a 60 s window, a 20% band.
+    Event::House {
+        market,
+        account,
+        step_bps: 100,
+        window_s: 60,
+        band_bps: 2_000,
+    }
+}
+
+/// A `house` line lists the spot section with no expiry, takes the equal
+/// share of the capacity as any market (contract 21.8: no cap), and its lines
+/// go out as HOUSE_LINE rows naming the house; every sample the pool applies
+/// is a HOUSE_TARGET row with the settings, its count and the line's time.
+#[test]
+fn the_spot_house_takes_the_equal_share_and_every_sample() {
+    use tensor_model::credit::{OP_HOUSE_LINE, OP_HOUSE_TARGET};
+    let a = hex_id(ALICE);
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=300000000000"),
+        // The house: market 5 joins with expiry u64::MAX; its line 1 (0: the first hour) names account 0.
+        format!(
+            "5 {T0} house market={SPOT} account={HOUSE} step_bps=100 window_s=60 band_bps=2000"
+        ),
+        // The first hour done: 300_000 over two open markets, 150_000 each; the sample first.
+        format!("6 {} price price=1000000000", T0 + 3_600),
+        // A sample that moves nothing else: its HOUSE_TARGET row alone.
+        format!("7 {} price price=1010000000", T0 + 3_610),
+    ];
+    let mut replay = Replay::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+    }
+    assert!(replay.refused.is_empty(), "{:?}", replay.refused);
+    let rows: Vec<_> = replay
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r.market, r.op, r.n, r.value, r.account, r.price, r.nonce, r.r1,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (1, OP_CREDIT, 1, 0, 0, 0, 0, 0),
+            (SPOT, OP_HOUSE_LINE, 1, 0, HOUSE, 0, 0, 0),
+            (
+                SPOT,
+                OP_HOUSE_TARGET,
+                1,
+                1_000_000_000,
+                100,
+                2_000,
+                T0 + 3_600,
+                60
+            ),
+            (1, OP_CREDIT, 2, 150_000, 0, 0, 0, 0),
+            (SPOT, OP_HOUSE_LINE, 2, 150_000, HOUSE, 0, 0, 0),
+            (
+                SPOT,
+                OP_HOUSE_TARGET,
+                2,
+                1_010_000_000,
+                100,
+                2_000,
+                T0 + 3_610,
+                60
+            ),
+        ]
+    );
+    let pool = replay.pool().unwrap();
+    assert_eq!(pool.markets()[&SPOT].expiry, u64::MAX);
+    assert_eq!(pool.open(), vec![1, SPOT]);
+    // The ring bytes (contract 14.7): account at reserved 0..4, price 4..8, nonce 8..16, r1 16..24.
+    let b = replay.rows[5].bytes();
+    assert_eq!(&b[0..4], &SPOT.to_le_bytes());
+    assert_eq!(b[4], OP_HOUSE_TARGET);
+    assert_eq!(&b[24..28], &100u32.to_le_bytes());
+    assert_eq!(&b[28..32], &2_000u32.to_le_bytes());
+    assert_eq!(&b[32..40], &(T0 + 3_610).to_le_bytes());
+    assert_eq!(&b[40..48], &60u64.to_le_bytes());
+    assert!(b[48..].iter().all(|&x| x == 0));
+    // A CREDIT row's bytes are as before: nothing past the account.
+    assert!(replay.rows[3].bytes()[28..].iter().all(|&x| x == 0));
+    // The status names the house.
+    let status = replay.status_json(&[]);
+    assert!(
+        status.contains(&format!(
+            "\"houses\":[{{\"market\":{SPOT},\"account\":{HOUSE},\"stepBps\":100,\"windowS\":60,\
+             \"bandBps\":2000,\"samples\":2}}]"
+        )),
+        "{status}"
+    );
+}
+
+/// What the house drew counts in what is lent, so the stakers' shares that
+/// back it cannot leave (credit.rs `Unstake`, unchanged); a spot section never
+/// nears its expiry, so it never holds an unstake by the window.
+#[test]
+fn stakers_cannot_unstake_what_the_spot_line_holds() {
+    let mut r = Run::new(test_params(), &[]);
+    r.fund_and_stake(T0, ALICE, 1_000 * AMBA);
+    r.fund_and_stake(T0, BOB, 1_000 * AMBA);
+    r.ok(T0, house(SPOT, HOUSE));
+    r.price(T0, 1_000_000_000);
+    let t1 = T0 + 3_600;
+    r.tick(t1);
+    assert_eq!(r.pool.capacity(), 2_000_000);
+    assert_eq!(
+        r.pool.targets(),
+        vec![(SPOT, 2_000_000)],
+        "the only open market: the whole capacity"
+    );
+    r.ok(
+        t1,
+        Event::StartUnstake {
+            id: id(ALICE),
+            shares: None,
+        },
+    );
+    // The chain committed HOUSE_LINE with L' 1_500_000 (the gateway's `lent` line).
+    r.ok(
+        t1,
+        Event::Lent {
+            market: SPOT,
+            lent: 1_500_000,
+            position: 7,
+        },
+    );
+    assert_eq!(r.pool.allocated(), 1_500_000);
+    r.price(t1 + 604_800, 1_000_000_000);
+    let unstake = Event::Unstake { id: id(ALICE) };
+    let e = r.at(t1 + 604_800, unstake).unwrap_err();
+    assert!(e.0.contains("credit lent"), "{e}");
+    // The house repaid; the next line takes the line down to what stays: 1_000_000.
+    r.ok(
+        t1 + 604_800,
+        Event::Lent {
+            market: SPOT,
+            lent: 1_000_000,
+            position: 9,
+        },
+    );
+    r.ok(t1 + 604_800, unstake);
+    assert_eq!(r.pool.free(&id(ALICE)), 1_000 * AMBA);
+    // A century later the spot section still holds nothing by the window.
+    assert!(!r.pool.markets()[&SPOT].holds_unstaking(86_400, T0 + 100 * 365 * 86_400));
+}
+
+/// The house line's own refusals: no account, a window of 0 or past 2^32 - 1,
+/// a market with an expiry (a futures one), another account than the bound
+/// house. A later line for the same house changes the settings and keeps the
+/// sample count.
+#[test]
+fn the_house_line_names_one_house_of_a_spot_section() {
+    let mut r = Run::new(test_params(), &[(1, FAR)]);
+    let e = r.at(T0, house(SPOT, u32::MAX)).unwrap_err();
+    assert!(e.0.contains("account"), "{e}");
+    for window_s in [0, 1 << 32] {
+        let e = r
+            .at(
+                T0,
+                Event::House {
+                    market: SPOT,
+                    account: HOUSE,
+                    step_bps: 100,
+                    window_s,
+                    band_bps: 2_000,
+                },
+            )
+            .unwrap_err();
+        assert!(e.0.contains("window"), "{e}");
+    }
+    let e = r.at(T0, house(1, HOUSE)).unwrap_err();
+    assert!(e.0.contains("spot section"), "{e}");
+    r.ok(T0, house(SPOT, HOUSE));
+    r.price(T0 + 10, 1_000_000_000);
+    let e = r.at(T0 + 10, house(SPOT, HOUSE + 1)).unwrap_err();
+    assert!(e.0.contains("another house"), "{e}");
+    r.ok(
+        T0 + 20,
+        Event::House {
+            market: SPOT,
+            account: HOUSE,
+            step_bps: 50,
+            window_s: 120,
+            band_bps: 1_000,
+        },
+    );
+    let h = r.pool.houses()[&SPOT];
+    assert_eq!(
+        (h.step_bps, h.window_s, h.band_bps, h.samples),
+        (50, 120, 1_000, 1)
+    );
+}
+
+/// The line's text form reads back; a log without a house line keeps its
+/// fingerprint and rows (no HOUSE_* row, every row a CREDIT one).
+#[test]
+fn the_house_line_reads_back_and_leaves_other_logs_alone() {
+    let line =
+        format!("9 {T0} house market={SPOT} account=7 step_bps=100 window_s=60 band_bps=2000");
+    let parsed = parse_line(&line).unwrap();
+    assert_eq!(parsed.text(), line);
+    assert!(matches!(
+        parsed.record,
+        Record::Event(Event::House {
+            market: SPOT,
+            account: 7,
+            step_bps: 100,
+            window_s: 60,
+            band_bps: 2_000
+        })
+    ));
+    assert!(parse_line(&format!(
+        "9 {T0} house market={SPOT} account=7 step_bps=100 window_s=60"
+    ))
+    .is_err());
+    let a = hex_id(ALICE);
+    let base = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets=1:{FAR}"),
+        format!("2 {T0} test_amba id={a} amount=400000000000"),
+        format!("3 {T0} price price=1000000000"),
+        format!("4 {T0} stake id={a} amount=300000000000"),
+    ];
+    let (mut plain, mut housed) = (Replay::new(), Replay::new());
+    for l in &base {
+        plain.feed(l).unwrap();
+        housed.feed(l).unwrap();
+    }
+    let fingerprint = plain.fingerprint();
+    plain
+        .feed(&format!("5 {} price price=1000000000", T0 + 3_600))
+        .unwrap();
+    assert!(plain.rows.iter().all(|r| r.op == OP_CREDIT));
+    housed
+        .feed(&format!(
+            "5 {T0} house market={SPOT} account=0 step_bps=100 window_s=60 band_bps=2000"
+        ))
+        .unwrap();
+    assert_ne!(
+        housed.fingerprint(),
+        fingerprint,
+        "the house is in the state"
+    );
+    assert_eq!(
+        {
+            let mut again = Replay::new();
+            for l in &base {
+                again.feed(l).unwrap();
+            }
+            again.fingerprint()
+        },
+        fingerprint
+    );
+}
+
+/// A restated house (a second `house` line, the gateway's once the breaker
+/// released with the line held below its target) sends the market's line
+/// again at its target, its next `n`; without it no row goes out while the
+/// target stays within 1% of the last line sent.
+#[test]
+fn a_restated_house_sends_its_line_again() {
+    use tensor_model::credit::OP_HOUSE_LINE;
+    let a = hex_id(ALICE);
+    let house =
+        format!("house market={SPOT} account={HOUSE} step_bps=100 window_s=60 band_bps=2000");
+    let log = [
+        format!("1 {T0} genesis {GENESIS_PARAMS} markets="),
+        format!("2 {T0} test_amba id={a} amount=300000000000000"),
+        format!("3 {T0} stake id={a} amount=300000000000000"),
+        format!("4 {T0} price price=200000000"),
+        format!("5 {T0} {house}"),
+        // The first hour done: 300,000 AMBA at 2 x 10^8 is 60,000,000, the only open market's.
+        format!("6 {} price price=200000000", T0 + 3_600),
+        format!("7 {} {house}", T0 + 3_610),
+    ];
+    let mut replay = Replay::new();
+    for line in &log {
+        replay.feed(line).unwrap();
+    }
+    assert!(replay.refused.is_empty(), "{:?}", replay.refused);
+    let lines: Vec<_> = replay
+        .rows
+        .iter()
+        .filter(|r| r.op == OP_HOUSE_LINE)
+        .map(|r| (r.n, r.value, r.account))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            (1, 0, HOUSE),
+            (2, 60_000_000, HOUSE),
+            (3, 60_000_000, HOUSE)
+        ]
+    );
+}
+
+// ------------------------------- AMBA deposited on Solana into the pool
+// tensor/release/docs/bridge.md, section 7: the validators' bridge mode has no
+// gateway bridge cash; the free part of the id's own AMBA ledger comes in as a
+// `deposit_amba` total read from Solana.
+
+#[test]
+fn deposited_amba_comes_in_free_and_can_leave() {
+    let (a, b) = (hex_id(0xaa), hex_id(0xbb));
+    let f = 11_000_000;
+    let dest = "C1xaUAB3HLVv4R44YsefmVBa34fPF1ntrY5s3iTsNkB";
+    let line = format!("9 9 deposit_amba id={a} total=5 slot=7");
+    assert_eq!(parse_line(&line).unwrap().text(), line);
+    for bad in [
+        format!("9 9 deposit_amba id={a} total=5"),
+        format!("9 9 deposit_amba id={a} amount=5 slot=7"),
+    ] {
+        assert!(parse_line(&bad).is_err(), "{bad}");
+    }
+    let mut r = Replay::new();
+    let text = format!(
+        "1 {T0} genesis {GENESIS_PARAMS} markets=1:{f},2:{f}\n2 {T0} price price=1000000000\n"
+    );
+    assert_eq!(r.feed_bytes(text.as_bytes()).1, Ok(()));
+    let before = r.fingerprint();
+    let status = r.status_json(&[]);
+    assert!(!status.contains("deposited"), "{status}");
+    // In: a total, only growing; a resend or a lower total adds nothing.
+    assert!(r
+        .feed(&format!("3 {T0} deposit_amba id={a} total=1000 slot=1"))
+        .is_ok());
+    assert!(r
+        .feed(&format!("4 {T0} deposit_amba id={a} total=1000 slot=2"))
+        .is_ok());
+    assert!(r
+        .feed(&format!("5 {T0} deposit_amba id={a} total=999 slot=3"))
+        .is_ok());
+    assert!(r
+        .feed(&format!("6 {T0} deposit_amba id={a} total=1500 slot=4"))
+        .is_ok());
+    assert!(r
+        .feed(&format!("7 {T0} deposit_amba id={b} total=40 slot=4"))
+        .is_ok());
+    let pool = r.pool().unwrap();
+    assert!(pool.flows().is_empty(), "a deposit is not a flow");
+    assert_eq!(pool.deposited_total(), 1540);
+    assert_eq!(pool.supply(), 1540, "the supply counts it");
+    assert_ne!(r.fingerprint(), before);
+    let status = r.status_json(&[]);
+    assert!(
+        status.contains("\"deposited\":{\"total\":1540,"),
+        "{status}"
+    );
+    assert!(
+        status.contains("\"free\":1500") && status.contains("\"deposited\":1500"),
+        "{status}"
+    );
+    // It stakes like any free AMBA, and leaves: never more than came in.
+    assert!(r.feed(&format!("8 {T0} stake id={a} amount=500")).is_ok());
+    assert!(r
+        .feed(&format!(
+            "9 {T0} withdraw_amba id={a} amount=1001 destination={dest}"
+        ))
+        .is_ok());
+    assert!(r
+        .feed(&format!(
+            "10 {T0} withdraw_amba id={a} amount=1000 destination={dest}"
+        ))
+        .is_ok());
+    assert_eq!(r.pool().unwrap().supply(), 540);
+    // Refused, moving only the clock: the resend, the lower total, more out than came in.
+    let refused: Vec<u64> = r.refused.iter().map(|x| x.pos).collect();
+    assert_eq!(refused, vec![4, 5, 9], "{:?}", r.refused);
 }

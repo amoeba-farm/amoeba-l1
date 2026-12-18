@@ -637,7 +637,7 @@ fn coreb_bundle_is_deterministic_and_exercises_every_command() {
     assert_eq!(a, b);
     assert_eq!(&a[..8], b"WVMCB001");
     // Walk the stream: every op appears, every tick record parses.
-    let mut seen = [0u32; 17];
+    let mut seen = [0u32; 18];
     let mut at = 16;
     let (mut ticks_ok, mut fills) = (0, 0);
     for _ in 0..n {

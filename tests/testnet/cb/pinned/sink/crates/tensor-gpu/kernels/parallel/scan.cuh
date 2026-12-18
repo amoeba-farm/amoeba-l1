@@ -6,6 +6,7 @@
 // run: a window pays for one check of the book it starts on and one of the
 // book it leaves.
 namespace tc::parallel {
+#if !TC_UNIFIED
 // All threads of the group, 32 or more of them; ranks 0 to 31 are one warp and
 // do the scanning. `m` holds the market before the window and is left holding
 // it after, with the outcomes (digests included) in w.outcomes. w.reason is
@@ -142,4 +143,5 @@ __device__ __noinline__ bool segmented_window(const MarketState& initial,const T
   if(!group.rank()){w.error=!ok;for(unsigned i=0;i<6;++i)w.segments[i]=w.scan.runs[i];}
   group.sync();return ok;
 }
+#endif  // !TC_UNIFIED
 } // namespace tc::parallel

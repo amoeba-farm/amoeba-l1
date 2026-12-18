@@ -1,11 +1,25 @@
 // Part of tc.cuh, included only from there (inside namespace tc).
 // Limit and cancel orders, one event in sequence (the stream step), and the layout probe.
 
+#if TC_RANGES
+template<bool Cached=false>
+#endif
 TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h,
+#if TC_RANGES
+                       Touched* touched = nullptr, FillRecord* emitted = nullptr, RgExactCache* cache = nullptr) {
+#else
                        Touched* touched = nullptr) {
+#endif
 #if TC_COLLATERAL
   {
-    uint8_t admitted = co_admits(m, tx, ORDERS);
+    uint8_t admitted;
+#if TC_RANGES
+    if constexpr (Cached)
+      admitted = tx->pad || m->ranged_resting || (tx->account==m->rterms.pool && m->pool_e_bound)
+          ? rg_admits<true>(m,tx,ORDERS,cache) : co_admits_grid(m,tx,ORDERS);
+    else
+#endif
+      admitted = co_admits(m,tx,ORDERS);
     if (admitted != OK) return admitted;
   }
 #else
@@ -13,6 +27,9 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
 #endif
   uint32_t side = tx->side, opp = side ^ 1, remaining = tx->qty;
   Balance* taker = &m->accounts[tx->account];
+#if TC_RANGES
+  const uint32_t rt = tx->pad;
+#endif
   while (remaining > 0) {
     uint32_t best = opp == ASK ? m->best_ask : m->best_bid;
     if (best == NIL) break;
@@ -28,10 +45,19 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
     f.qty = take;
     f.pad = 0;
 #if !(TC_FORMAT_B && defined(TC_BREAK_B_FILLS_UNBOUND))
+#if TC_RANGES
+    if (emitted) emitted[o->fills] = f;
+    if (h)
+#endif
     sha_update(h, &f, sizeof f);
 #endif
 
     int64_t lots = side == BID ? (int64_t)take : -(int64_t)take;
+#if TC_RANGES
+    if (rt || m->order_range[slot]) {
+      rg_fill<Cached>(m, tx, slot, best, take, touched, cache);
+    } else {
+#endif
 #if TC_SPOT
     // The spot market: LOT base units a lot from seller to buyer, cost(best), the maker's price, a lot from buyer to
     // seller; the maker's resting lots leave its sums (what they reserved is what moves). Both fit i64: the side
@@ -46,7 +72,7 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
 #elif TC_COLLATERAL
     // k * q * p of collateral from buyer to seller; the maker's resting lots
     // leave its sums (its reservation becomes the lock, or is paid).
-    int64_t cash = lots * (int64_t)best * CO_K;
+    int64_t cash = lots * (int64_t)best * market_k(*m);
 #ifndef TC_BREAK_CO_FILL_KEEPS_RESERVE
     co_agg_add(m->agg[maker_order->account], opp, -(int64_t)take, best);
 #endif
@@ -80,6 +106,9 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
       wrote_account(touched, tx->account);
       wrote_account(touched, maker_order->account);
     }
+#if TC_RANGES
+    }
+#endif
 
 #if TC_SPOT && defined(TC_BREAK_SPOT_ROLL_SELF)
     spot_roll_add(m, take, best);  // Broken build: a self fill moves the roll's input too.
@@ -109,6 +138,18 @@ TC_FN uint8_t do_limit(MarketState* m, const TxVector* tx, Outcome* o, Sha256* h
   if (lv->tail != NIL) m->orders[lv->tail].next = slot; else lv->head = slot;
   lv->tail = slot;
   m->live++;
+#if TC_RANGES
+  m->order_range[slot] = rt;
+  if (rt) {
+    const __int128 rate = Cached ? (__int128)cache->rate : rg_rest_prem(rt, tx->price, side, m->rterms, market_k(*m));
+    m->prem[tx->account] += int64_t(remaining * rate);
+    if constexpr (Cached) {
+      cache->slot_rate[slot]=cache->rate;
+      cache->delta(tx->account,rt,side,remaining);
+    }
+    ++m->ranged_resting;
+  } else
+#endif
 #if TC_COLLATERAL
   co_agg_add(m->agg[tx->account], side, remaining, tx->price);
 #endif
@@ -128,8 +169,15 @@ TC_FN uint32_t cancel_slot(const MarketState* m, const TxVector* tx) {
   return slot;
 }
 
+#if TC_RANGES
+template<bool Cached=false>
+#endif
 TC_FN uint8_t do_cancel(MarketState* m, const TxVector* tx, Outcome* o,
-                        Touched* touched = nullptr) {
+                        Touched* touched = nullptr
+#if TC_RANGES
+                        , RgExactCache* cache = nullptr
+#endif
+                        ) {
   const uint32_t slot = cancel_slot(m, tx);
   if (slot == NIL) return NOT_FOUND;
   if (m->orders[slot].account != tx->account) return NOT_OWNER;
@@ -142,6 +190,15 @@ TC_FN uint8_t do_cancel(MarketState* m, const TxVector* tx, Outcome* o,
   wrote_level(touched, tx->side, tx->price);
 #endif
 #if TC_COLLATERAL
+#if TC_RANGES
+  if (const uint32_t r = m->order_range[slot]) {
+    const __int128 rate = Cached ? (__int128)cache->slot_rate[slot] : rg_rest_prem(r, tx->price, tx->side, m->rterms, market_k(*m));
+    m->prem[tx->account] -= int64_t(o->rested * rate);
+    if constexpr (Cached) cache->delta(tx->account,r,tx->side,-int64_t(o->rested));
+    m->order_range[slot] = 0;
+    --m->ranged_resting;
+  } else
+#endif
   co_agg_add(m->agg[tx->account], tx->side, -(int64_t)o->rested, tx->price);
 #ifdef TC_BREAK_CO_CANCEL_TWICE
   co_agg_add(m->agg[tx->account], tx->side, -(int64_t)o->rested, tx->price);  // Broken build: released twice.
@@ -324,7 +381,7 @@ TC_FN uint8_t do_cash(MarketState* m, const TxVector* tx, Outcome* o, Touched* t
 #else
 #ifdef TC_BREAK_CO_WITHDRAW_RESERVED
     // Broken build: only the lock is held back, not the resting orders' reserve.
-    if ((__int128)amount > (__int128)a->collateral - (__int128)CO_K * CO_TOP * (a->net_lots < 0 ? -(__int128)a->net_lots : 0)) return COLLATERAL_SHORT;
+    if ((__int128)amount > (__int128)a->collateral - (__int128)market_k(*m) * CO_TOP * (a->net_lots < 0 ? -(__int128)a->net_lots : 0)) return COLLATERAL_SHORT;
 #else
     if ((__int128)amount > co_free_of(m, tx->account)) return COLLATERAL_SHORT;
 #endif
@@ -387,7 +444,12 @@ TC_FN uint8_t validate(const MarketState* m, const TxVector* tx) {
   cash = cash || has_target;
 #endif
   bool destination = tx->op == OP_WITHDRAW;
+#if TC_RANGES
+  // An OP_LIMIT's pad is its range (checked below: BAD_RANGE); cancel and cash keep pad == 0.
+  if (tx->flags != 0 || (tx->op != OP_LIMIT && tx->pad != 0) || (!cash && tx->reserved[0] != 0) ||
+#else
   if (tx->flags != 0 || tx->pad != 0 || (!cash && tx->reserved[0] != 0) ||
+#endif
       (!destination && ((tx->reserved[1] != 0
 #if TC_MARKET_TRANSFER
                          && tx->op != OP_TRANSFER_OUT   // its open tag (transfer.cuh fact)
@@ -402,6 +464,10 @@ TC_FN uint8_t validate(const MarketState* m, const TxVector* tx) {
   if (tx->side > ASK) return BAD_SIDE;
   if (tx->price >= TICKS) return BAD_PRICE;
   if (tx->op == OP_LIMIT && tx->qty == 0) return BAD_QTY;
+#if TC_RANGES
+  if (tx->op == OP_LIMIT && tx->pad != 0 && (rg_bad(tx->pad, tx->price) || tx->account == m->rterms.pool))
+    return BAD_RANGE;
+#endif
   return OK;
 }
 #else

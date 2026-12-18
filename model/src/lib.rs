@@ -19,6 +19,9 @@
 //!   (`tensor/release/docs/markets.md`, "Credit"): the staking list's
 //!   `Target::Vault`, pledged, as its own rulebook, and the credit lines
 //!   it sends each market's card.
+//! - [`unified`]: the unified engine (one row an account, every market a
+//!   section; the unified contract), the
+//!   rulebook its engine core is checked against, and its hand vectors.
 //! - [`user`]: users' own oracle and staking calls on the L1: the call note a
 //!   user's session signs, and the rule that a batch takes only backed calls.
 //! - [`lists`]: both lists by position, and how an event of one reads the
@@ -43,6 +46,7 @@ pub mod service;
 pub mod settle;
 pub mod stake;
 pub mod time;
+pub mod unified;
 pub mod user;
 pub mod user_json;
 pub mod validators;

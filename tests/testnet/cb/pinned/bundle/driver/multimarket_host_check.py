@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import struct
 
+from card_host import PagedPoolManager
 from cb_live_term_gpu import opening_economics
 from gpu_fixture_driver import Gpu, Handle, U32, U64
 
@@ -37,8 +38,7 @@ def words(gpu, ptr, count):
 def check(args, gpu, manifest):
     used_ord, total = memory(gpu)
     sink = copy.copy(gpu)
-    sink.module = Handle()
-    gpu.load(ctypes.byref(sink.module), os.fsencode(args.bundle/'bin/sink-private-fast-commit-3060.cubin'))
+    sink.module = gpu.claim_module(args.bundle/'bin/sink-private-fast-commit-3060.cubin')
     sink.check_stack()
     used_both, _ = memory(gpu)
     results = gpu.alloc(256)
@@ -62,11 +62,7 @@ def check(args, gpu, manifest):
     box_size = words(gpu, results, 1)[0]
     box = gpu.alloc(box_size)
     gpu.clear(box, 0, box_size)
-    if args.compressed:
-        call('bind_compressed_market', U32(0), U32(0), U64(0), U64(0), want=0)
-        _, header_size, market_cap, hot_cap = words(gpu, results, 4)
-        if args.max_markets > market_cap or args.hot_slots > hot_cap:
-            raise ValueError(f'compiled pool has {market_cap} markets and {hot_cap} hot slots')
+    pool = PagedPoolManager(sink, args.hot_slots) if args.compressed else None
 
     env = json.loads((args.bundle/'profile.json').read_bytes())['environment']
     for flag in ('TC_TERM_CREDIT', 'TC_TERM_ORACLE_CASH'):
@@ -84,7 +80,7 @@ def check(args, gpu, manifest):
     first = manifest.get('market', 7)
     milestones = {1, 2, 10, 100, 256, 512, args.max_markets}
     roots = []
-    backing = 0
+    market_ids = []
 
     def check_book(slot):
         sink.run('tc_live_sink_book', book, root)
@@ -98,45 +94,42 @@ def check(args, gpu, manifest):
     print(f'device_bytes={total} used_ordering_bytes={used_ord} used_both_modules_bytes={used_both}')
     for slot in range(args.max_markets):
         mid = first if not slot else slot + (slot >= first)
-        if args.compressed:
-            if slot < args.hot_slots:
-                call('bind_hot_slot', U32(slot), gpu.alloc(state_bytes), U64(state_bytes))
-            buf = gpu.alloc(header_size)
-            call('bind_compressed_market', U32(slot), U32(mid), buf, U64(header_size))
+        market_ids.append(mid)
+
+        def initialize(slot):
+            if not slot:
+                public = (args.corpus/'authority.bin').read_bytes()
+                authority = upload(gpu, public)
+                # Service builds read the carried tail. Simpler builds read just
+                # the common prefix, so this also works for older bundle profiles.
+                econ = upload(gpu, opening_economics(manifest, True))
+                call('init', box, U32(0), authority, U32(len(public)), genesis, econ, want=0)
+                gpu.free(authority)
+            else:
+                col = base.copy()
+                col[0] += slot * 1000
+                econ = upload(gpu, struct.pack(f'<{3 + roots_count}Q', *manifest['terms'], *col))
+                call('init_market', U32(slot), U32(mid), genesis, econ, want=0)
+            gpu.free(econ)
+        if pool:
+            pool.add_market(mid, initialize)
         else:
             call('bind_market_state', U32(slot), U32(mid), gpu.alloc(state_bytes), U64(state_bytes))
-        if not slot:
-            public = (args.corpus/'authority.bin').read_bytes()
-            authority = upload(gpu, public)
-            # Service builds read the carried tail. Simpler builds read just
-            # the common prefix, so this also works for older bundle profiles.
-            econ = upload(gpu, opening_economics(manifest, True))
-            call('init', box, U32(0), authority, U32(len(public)), genesis, econ, want=0)
-            gpu.free(authority)
-        else:
-            col = base.copy()
-            col[0] += slot * 1000
-            econ = upload(gpu, struct.pack(f'<{3 + roots_count}Q', *manifest['terms'], *col))
-            call('init_market', U32(slot), U32(mid), genesis, econ, want=0)
-            call('select_market', U32(slot), grid=True)
-        gpu.free(econ)
-        if args.compressed:
-            # Reserve exactly this fixture's image size. Trading workloads can
-            # grow and rebind the allocation before their next eviction.
-            call('dehydrate_market', U32(slot), U64(0), U64(0), want=0, grid=True)
-            size = words(gpu, results, 2)[1]
-            assert size >= header_size
-            if size > header_size:
-                call('bind_compressed_market', U32(slot), U32(mid), gpu.alloc(size), U64(size))
-                gpu.free(buf)
-            backing += size
+            initialize(slot)
+            if slot:
+                call('select_market', U32(slot), grid=True)
         roots.append(check_book(slot))
         if slot + 1 in milestones:
             used, _ = memory(gpu)
+            backing = sum(size for _, _, size in pool.backing.values()) if pool else 0
             print(f'markets={slot + 1} used_bytes={used} allocated_backing_bytes={backing}')
     for slot in reversed(range(args.max_markets)):
-        call('select_market', U32(slot), grid=True)
-        assert check_book(slot) == roots[slot], slot
+        if pool:
+            with pool.market(market_ids[slot]):
+                assert check_book(slot) == roots[slot], slot
+        else:
+            call('select_market', U32(slot), grid=True)
+            assert check_book(slot) == roots[slot], slot
     assert len(set(roots)) == len(roots)
     if args.compressed:
         sink.run('tc_live_sink_market_vram_stats', results)
@@ -160,7 +153,9 @@ def main():
     if min(args.hot_slots, args.max_markets) < 1:
         ap.error('market and hot slot counts must be positive')
     manifest = json.loads((args.corpus/'manifest.json').read_bytes())
-    with Gpu(args.bundle/'bin/source-core-b-adjacent-3060.cubin', device=args.device) as gpu:
+    sink_cubin = args.bundle/'bin/sink-private-fast-commit-3060.cubin'
+    with Gpu(args.bundle/'bin/source-core-b-adjacent-3060.cubin', device=args.device,
+             extra_modules=(sink_cubin,)) as gpu:
         check(args, gpu, manifest)
 
 

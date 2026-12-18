@@ -204,7 +204,28 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
 
 #include "core_b_live_sink/market_slots.cuh"
 
+#if TC_RELIST
+#include "core_b_live_sink/relist.cuh"
+#endif
 #include "core_b_live_sink/authority.cuh"
+#if TC_UNIFIED
+#if !(defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING)
+#error "the unified engine's sink opens from a service opening (contract 14.2: TC_TRAFFIC_ROOTS, TC_SERVICE_OPENING)"
+#endif
+// The unified engine's term words (contract 14: the opening's engine part, the export, the opening digest's engine
+// part, the checkpoint block): one source the init, the readback, the term end and the checkpoint layout use.
+#include "core_b_unified.cuh"
+// The adoption (contract 16): the record an adoption term's opening check takes (tc_live_sink_adoption).
+#include "core_b_adoption.cuh"
+#endif
+// The spot chain's terminal term end (contract 16.2: tc_live_sink_end_terminal signs the opening of the unified chain
+// that adopts it). OFF by default and in every current profile; with 0 nothing below changes.
+#ifndef TC_SPOT_TERMINAL
+#define TC_SPOT_TERMINAL 0
+#endif
+#if TC_SPOT_TERMINAL && !(TC_SPOT && defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING)
+#error "TC_SPOT_TERMINAL is a spot sink's with the service opening (TC_SPOT, TC_TRAFFIC_ROOTS, TC_SERVICE_OPENING)"
+#endif
 
 #if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING
 // ---- The term-end statement and the opening check (docs/runtime.md) ----
@@ -226,7 +247,7 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
 // committee's keys (carried in the proof) and the previous genesis id, with the previous weights' quorum.
 // A base-format build signs a transfer activation at a term end (activation::append); a transfer build signs a
 // registry upgrade there (activation::upgrade). Both take the registry through the same `activate` input.
-#if TC_COLLATERAL && TC_FORMAT_B && !TC_TEST_FAUCET && !TC_SPOT
+#if TC_COLLATERAL && TC_FORMAT_B && !TC_TEST_FAUCET && !TC_SPOT && !TC_UNIFIED
 #include "core_b_transfer_activation.cuh"
 #define TC_CAN_ACTIVATE_TRANSFER 1
 #endif
@@ -235,6 +256,10 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
 // checked on the host against spot_state.py (tests/spot_engine.cu, traffic/spot_fuzz.py). No shared USDC registry to
 // activate on a spot chain.
 #include "core_b_spot.cuh"
+#if TC_SPOT_TERMINAL
+#include "core_b_adoption.cuh"
+#include "core_b_spot_adopt.cuh"
+#endif
 #endif
 #include "core_b_live_sink/term_end.cuh"
 #endif
@@ -277,5 +302,9 @@ extern "C" __global__ void tc_live_sink_bind_compressed_market(uint32_t slot,uin
 #include "core_b_worm_guard.cuh"
 #endif
 #if TC_WORM_VM
+#if TC_UNIFIED_WORM_VM
+#include "core_b_worm_vm_unified.cuh"   // the engine's bank (stage 2b)
+#else
 #include "core_b_worm_vm.cuh"
+#endif
 #endif

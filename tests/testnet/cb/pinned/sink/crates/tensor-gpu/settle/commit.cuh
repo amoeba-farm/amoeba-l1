@@ -206,6 +206,9 @@ static __device__ __noinline__ void final_root(const MarketState& m, const Recor
 // format 2's market root (commitment/market.cuh market_root_stream), block-level.
 // False, with `out` zeroed, when the book structure is not valid.
 static __device__ __noinline__ void state_hash(const MarketState& m, const Shared& sh, uint8_t* out) {
+#if TC_RANGES
+  merkle::range_market_root(m, sh.roots[0], sh.roots[1], sh.roots[2], sh.roots[3], out);
+#else
   Sha256 h;
   sha_init(&h);
 #if TC_SPOT
@@ -245,6 +248,7 @@ static __device__ __noinline__ void state_hash(const MarketState& m, const Share
   hash_le(h, TICKS, 4); hash_le(h, ORDERS, 4); hash_le(h, ACCOUNTS, 4); hash_le(h, GROUP, 4); hash_le(h, m.live, 4);
   sha_bytes(&h, sh.roots[0], 32); sha_bytes(&h, sh.roots[1], 32); sha_bytes(&h, sh.roots[2], 32);
   sha_done(&h, out);
+#endif
 }
 static __device__ __noinline__ bool market_root(const MarketState& m, Shared& sh, uint8_t* out, uint8_t* leaves_out) {
   if (!threadIdx.x) sh.ok = book_structure(&m);
@@ -253,6 +257,23 @@ static __device__ __noinline__ bool market_root(const MarketState& m, Shared& sh
   accounts_root(m, ACCOUNTS_LEAF, sh, sh.roots[0], leaves_out);
   book_root(m, BID, sh, sh.roots[1]);
   book_root(m, ASK, sh, sh.roots[2]);
+#if TC_RANGES
+  if constexpr (ACCOUNT_LEAVES == 64) {
+    for (uint32_t g = threadIdx.x; g < ACCOUNT_LEAVES; g += blockDim.x)
+      merkle::ranges_leaf(m, g, sh.leaves[0][g]);
+    __syncthreads();
+    fold64(sh, sh.roots[3]);
+  } else if (!threadIdx.x) {
+    merkle::Accumulator<16> fold;
+    merkle::transcript_init(fold);
+    uint8_t leaf[32];
+    for (uint32_t g = 0; g < ACCOUNT_LEAVES; ++g) {
+      merkle::ranges_leaf(m, g, leaf);
+      merkle::transcript_append(fold, leaf);
+    }
+    merkle::transcript_tree(fold, sh.roots[3]);
+  }
+#endif
   if (!threadIdx.x) {
     if (ok) state_hash(m, sh, out);
     else for (int j = 0; j < 32; ++j) out[j] = 0;

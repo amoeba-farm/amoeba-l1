@@ -23,9 +23,17 @@ struct Runtime {
   uint8_t rolling_anchor[32];
 };
 enum Section { Balances, Orders, Roots, Sessions, Receipts, Pending, Backups, FreeRuns,
+#if TC_RANGES
+               Extensions, WormSlots, Ranges, Opened, Changed, Falcon, Recipients, Sections };
+#else
                Extensions, WormSlots, Opened, Changed, Falcon, Recipients, Sections };
+#endif
 template<class T> struct Indexed { uint32_t index, pad; T row; };
+#if TC_RANGES
+struct BookRow { uint32_t slot; uint16_t price; uint8_t side, pad; Order row; uint32_t range; };
+#else
 struct BookRow { uint32_t slot; uint16_t price; uint8_t side, pad; Order row; };
+#endif
 struct Run { uint32_t first, length; };
 struct Recipient { uint32_t account; uint8_t bytes[32]; };
 struct Directory { uint64_t offset; uint32_t count, stride; };
@@ -48,6 +56,15 @@ constexpr uint32_t FEATURES = TC_COLLATERAL | TC_CREDIT << 1 | TC_ORACLE_CASH <<
 #endif
 #if TC_SPOT
     | 8192   // the spot rows and header (a spot image never loads into a futures build, nor the reverse)
+#endif
+#if TC_RANGES
+    | 65536
+#endif
+#if TC_RELIST
+    | 16384
+#endif
+#if TC_UNIFIED
+    | 32768  // the unified engine: no image of its state is written or taken (below)
 #endif
     ;
 struct alignas(16) Header {
@@ -83,6 +100,11 @@ struct alignas(16) Header {
 #if TC_NODE_TIME
   uint64_t node_time;
 #endif
+#if TC_RANGES
+  RangeTerms rterms;
+  int64_t pool_base;
+  uint64_t exposure;
+#endif
   merkle::Transcript transcript;
   auth::PoolCounts pools;   // the term's key pool counts (auth.cuh PoolCounts), copied as the state's
   Runtime runtime;
@@ -91,7 +113,8 @@ struct alignas(16) Header {
   alignas(16) uint8_t sha256_header[32];
 };
 static_assert(offsetof(Header, sha256_header) + 32 == sizeof(Header));
-#if TC_SPOT
+#if TC_UNIFIED
+#elif TC_SPOT
 static_assert(sizeof(Indexed<Balance>) == 56);   // the 48-byte spot row
 #elif TC_COLLATERAL
 static_assert(sizeof(Indexed<Balance>) == 40);
@@ -112,6 +135,10 @@ constexpr unsigned SHARDS = 64;
 struct Work {
   Header h;
   uint32_t prefix[Sections][SHARDS], seen[(ORDERS+31)/32], ok;
+#if TC_RANGES
+  uint32_t held_head[ACCOUNTS], held_next[ORDERS];
+  int64_t slope_changes[TICKS];
+#endif
 };
 TC_FN uint64_t aligned(uint64_t n) { return (n+15) & ~uint64_t(15); }
 TC_FN bool aligned_ptr(const void* p) { return p && !(reinterpret_cast<uintptr_t>(p) & 15); }
@@ -160,14 +187,28 @@ TC_FN void indexed(Work& w,Section id,const T* rows,uint32_t n,void* dst,Present
     if (present(rows[i])) emit(Indexed<T>{i,0,rows[i]});
   },g);
 }
+#if !TC_UNIFIED
+// (TC_UNIFIED: an AMMCMP01 image holds one market's MarketState; the unified engine is every market of the chain in
+// one state, so no image of it is written or taken: the pager's dehydrate, hydrate and page refuse it, and the one
+// engine stays resident in its hot slot. Its checkpoints and term carry are contract 14's.)
 template<uint32_t R,uint32_t S,uint32_t H,class Group>
 TC_FN void visit(const State<R,S,H>& s, Keys keys, Work& w, void* dst, bool only, const Header* saved, Group g) {
   auto nonzero=[](const auto& v){return populated(v);};
+#if TC_RANGES
+  compact<Indexed<RangeClaim>>(w,Ranges,only?0:ACCOUNTS*RG_MAX_CLAIMS,dst,[&](uint32_t i,auto emit){
+    const auto& claim=s.market.claims[i/RG_MAX_CLAIMS][i%RG_MAX_CLAIMS];
+    if (claim.range || claim.lots) emit(Indexed<RangeClaim>{i,0,claim});
+  },g);
+#endif
   indexed(w,Balances,s.market.accounts,only?0:ACCOUNTS,dst,nonzero,g);
   compact<BookRow>(w,Orders,only?0:2*TICKS,dst,[&](uint32_t i,auto emit){
     uint32_t side=i/TICKS, price=i%TICKS;
     for (uint32_t at=s.market.levels[side][price].head;at!=NIL;at=s.market.orders[at].next)
+#if TC_RANGES
+      emit(BookRow{at,uint16_t(price),uint8_t(side),0,s.market.orders[at],s.market.order_range[at]});
+#else
       emit(BookRow{at,uint16_t(price),uint8_t(side),0,s.market.orders[at]});
+#endif
   },g);
   indexed(w,Roots,s.roots,only?0:R,dst,nonzero,g);
   indexed(w,Sessions,s.sessions,only?0:s.session_count,dst,nonzero,g);
@@ -235,6 +276,9 @@ TC_FN void scalars(Header& h,const State<R,S,H>& s,const Runtime& rt) {
   h.runtime=rt; h.transcript=s.transcript;
   merkle::copy32(h.digest,m.digest); merkle::copy32(h.history,s.history);
   merkle::copy32(h.opened_root,s.opened_root);
+#if TC_RANGES
+  h.rterms=m.rterms; h.pool_base=m.pool_pay_at_0; h.exposure=rg_pool_max_e(&m);
+#endif
   h.executed=m.executed; h.free_head=m.free_head; h.live=m.live; h.best_bid=m.best_bid; h.best_ask=m.best_ask;
   h.session_count=s.session_count; h.receipt_count=s.receipt_count; h.deprecated=s.deprecated; h.pools=s.pools;
 #if TC_SPOT
@@ -344,9 +388,17 @@ TC_FN bool validate(const void* src,uint64_t len,Work& w,bool allow_keys=false) 
 #endif
   const uint32_t stride[Sections]={sizeof(Indexed<Balance>),sizeof(BookRow),sizeof(Indexed<Cursor>),
       sizeof(Indexed<Session>),sizeof(Indexed<Receipt>),sizeof(Indexed<PendingKey>),sizeof(Indexed<BackupContext>),
+#if TC_RANGES
+      sizeof(Run),sizeof(Extension),worm_size,sizeof(Indexed<RangeClaim>),sizeof(OpenedKey),sizeof(ChangedKey),sizeof(FalconKey),sizeof(Recipient)};
+#else
       sizeof(Run),sizeof(Extension),worm_size,sizeof(OpenedKey),sizeof(ChangedKey),sizeof(FalconKey),sizeof(Recipient)};
+#endif
   const uint32_t limit[Sections]={ACCOUNTS,ORDERS,R,h.session_count,h.receipt_count,PENDING_KEYS,BACKUP_CONTEXTS,
+#if TC_RANGES
+      ORDERS,1,worm_limit,ACCOUNTS*RG_MAX_CLAIMS,OPENED_POOL_CAP,CHANGED_POOL_CAP,FALCON_POOL_CAP,R};
+#else
       ORDERS,1,worm_limit,OPENED_POOL_CAP,CHANGED_POOL_CAP,FALCON_POOL_CAP,R};
+#endif
   uint64_t end=sizeof(Header);
   for(unsigned k=0;k<Sections;++k) {
     unsigned i=(Opened+k)%Sections;
@@ -363,6 +415,11 @@ TC_FN bool validate(const void* src,uint64_t len,Work& w,bool allow_keys=false) 
   if (!sorted<OpenedKey>(src,h,Opened,R,owner) || !sorted<ChangedKey>(src,h,Changed,2*min(R,ROOT_CHANGE_SLOTS),owner) ||
       !sorted<FalconKey>(src,h,Falcon,2*min(S,FALCON_SLOTS),owner) || !sorted<Recipient>(src,h,Recipients,R,owner)) return false;
   if(h.keys_only) return true;
+#if TC_RANGES
+  if (!sorted<Indexed<RangeClaim>>(src,h,Ranges,ACCOUNTS*RG_MAX_CLAIMS,idx)) return false;
+  for (auto& head : w.held_head) head = NIL;
+  for (auto& change : w.slope_changes) change = 0;
+#endif
   if(h.sections[Orders].count!=h.live || !sorted<Indexed<Balance>>(src,h,Balances,ACCOUNTS,idx) ||
      !sorted<Indexed<Cursor>>(src,h,Roots,R,idx) || !sorted<Indexed<Session>>(src,h,Sessions,h.session_count,idx) ||
      !sorted<Indexed<Receipt>>(src,h,Receipts,h.receipt_count,idx) || !sorted<Indexed<PendingKey>>(src,h,Pending,PENDING_KEYS,idx) ||
@@ -382,6 +439,12 @@ TC_FN bool validate(const void* src,uint64_t len,Work& w,bool allow_keys=false) 
   for(uint32_t i=0;i<h.live;++i) {
     const auto& b=orders[i];
     if(b.side>=2 || b.price>=TICKS || !visit_slot(w.seen,b.slot) || b.row.account>=ACCOUNTS || !b.row.remaining) return false;
+#if TC_RANGES
+    if (b.range) {
+      if (rg_bad(b.range,0) || b.row.account == h.rterms.pool) return false;
+      w.held_next[i] = w.held_head[b.row.account]; w.held_head[b.row.account] = i;
+    }
+#endif
     uint32_t level=b.side*TICKS+b.price;
     bool same=i && orders[i-1].side==b.side && orders[i-1].price==b.price;
     if(i && level<orders[i-1].side*TICKS+orders[i-1].price) return false;
@@ -407,6 +470,50 @@ TC_FN bool validate(const void* src,uint64_t len,Work& w,bool allow_keys=false) 
     for(uint32_t j=0;j<r.length;++j) if(!visit_slot(w.seen,r.first+j)) return false;
     free+=r.length;
   }
+#if TC_RANGES
+  // Check the derived state before the pager changes hot-slot ownership.
+  const auto* claims = section<Indexed<RangeClaim>>(src,h,Ranges);
+  const auto* balances = section<Indexed<Balance>>(src,h,Balances);
+  __int128 wg=0, base=0, bound=0;
+  for (uint32_t i=0; i<h.sections[Balances].count; ++i) wg+=balances[i].row.net_lots;
+  uint32_t next_claim=0;
+  for (uint32_t a=0; a<ACCOUNTS; ++a) {
+    if (w.held_head[a]==NIL && (next_claim==h.sections[Ranges].count ||
+        claims[next_claim].index/RG_MAX_CLAIMS!=a)) continue;
+    RangeClaim row[RG_MAX_CLAIMS]{};
+    while (next_claim<h.sections[Ranges].count && claims[next_claim].index/RG_MAX_CLAIMS==a) {
+      const auto& item=claims[next_claim++];
+      const auto c=item.row;
+      if (!c.range || !c.lots || rg_bad(c.range,0) || a==h.rterms.pool || !rg_has_pool(h.rterms)) return false;
+      row[item.index%RG_MAX_CLAIMS]=c;
+      bound+=rg_abs(c.lots)*rg_width(c.range);
+      if (c.lots<0) base-=int64_t(c.lots)*rg_width(c.range);
+      w.slope_changes[rg_lo(c.range)]+=c.lots;
+      w.slope_changes[rg_hi(c.range)]-=int64_t(c.lots);
+    }
+    RgHolds held{};
+    __int128 prem=0;
+#if TC_RELIST
+    const int64_t k=h.settle.terms.k;
+#else
+    const int64_t k=CO_K;
+#endif
+    for (uint32_t i=w.held_head[a]; i!=NIL; i=w.held_next[i]) {
+      const auto& b=orders[i];
+      if (!rg_hold_delta(held,b.range,b.side,b.row.remaining)) return false;
+      prem+=b.row.remaining*rg_rest_prem(b.range,b.price,b.side,h.rterms,k);
+    }
+    if (prem>INT64_MAX || rg_holds_fit(row,held)!=OK) return false;
+  }
+  bound+=(wg<0?-wg:wg)*RG_T;
+  if ((!rg_has_pool(h.rterms) && wg) || !rg_i64(bound) || base!=h.pool_base) return false;
+  __int128 value=base, peak=base, slope=wg;
+  for (uint32_t t=0; t<RG_T; ++t) {
+    slope+=w.slope_changes[t]; value+=slope;
+    if (value>peak) peak=value;
+  }
+  if (peak!=h.exposure) return false;
+#endif
   return free==ORDERS-h.live;
 }
 template<class T,class Group>
@@ -474,6 +581,9 @@ TC_FN void restore(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,Group g
     for(int i=0;i<2;++i){m.roll_lots[i]=h.roll_lots[i];m.roll_ticks[i]=h.roll_ticks[i];}
 #elif TC_COLLATERAL
     m.test_faucet=h.test_faucet; m.total_collateral=h.total_collateral;
+#if TC_RANGES
+    m.rterms=h.rterms;
+#endif
 #endif
 #if TC_CREDIT
     m.credit_owner=h.credit_owner; m.credit_limit=h.credit_limit; m.short_d=h.short_d; m.short_r=h.short_r;
@@ -482,6 +592,9 @@ TC_FN void restore(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,Group g
     m.oracle_in=h.oracle_in; m.oracle_out=h.oracle_out;
 #endif
 #if TC_SETTLEMENT
+#if TC_RELIST
+    m.k=int64_t(h.settle.terms.k); m.k_pad=0;
+#endif
     s.settle=h.settle; s.ring=ring; s.ring_mode=h.ring_mode;
 #endif
 #if TC_NODE_TIME
@@ -503,6 +616,12 @@ TC_FN void restore(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,Group g
 #endif
   for(uint32_t i=g.rank();i<2*TICKS;i+=g.size()) m.levels[i/TICKS][i%TICKS]={NIL,NIL};
   g.sync();
+#if TC_RANGES
+  const auto* claims=section<Indexed<RangeClaim>>(src,h,Ranges);
+  for (uint32_t i=g.rank(); i<h.sections[Ranges].count; i+=g.size()) {
+    const auto& c=claims[i]; m.claims[c.index/RG_MAX_CLAIMS][c.index%RG_MAX_CLAIMS]=c.row;
+  }
+#endif
   scatter(m.accounts,src,h,Balances,g); scatter(s.roots,src,h,Roots,g);
   scatter(s.sessions,src,h,Sessions,g); scatter(s.receipts,src,h,Receipts,g);
   scatter(s.pending,src,h,Pending,g); scatter(s.backup,src,h,Backups,g);
@@ -512,6 +631,9 @@ TC_FN void restore(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,Group g
   const auto* orders=section<BookRow>(src,h,Orders);
   for(uint32_t i=g.rank();i<h.live;i+=g.size()) {
     const auto& b=orders[i]; m.orders[b.slot]=b.row;
+#if TC_RANGES
+    m.order_range[b.slot]=b.range;
+#endif
     if(b.row.prev==NIL) m.levels[b.side][b.price].head=b.slot;
     if(b.row.next==NIL) m.levels[b.side][b.price].tail=b.slot;
   }
@@ -528,10 +650,16 @@ TC_FN void restore(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,Group g
   if(!g.rank()) {
     auto* backups=section<Indexed<BackupContext>>(src,h,Backups);
     for(uint32_t i=0;i<s.backup_count;++i) backup_touch(s,backups[i].index);
+#if TC_RANGES
+    rg_rebuild_exposure(&m);
+#endif
 #if TC_COLLATERAL
     co_rebuild(&m);
 #endif
   }
+#if TC_RANGES
+  build_tree(s.kept.trees.ranges,merkle::RangesLeaf{&m},g);
+#endif
   build_tree(s.kept.trees.accounts,merkle::AccountsLeaf{&m},g);
   for(unsigned side=0;side<2;++side) build_tree(s.kept.trees.levels[side],merkle::LevelsLeaf{&m,side},g);
   if(!g.rank()) {
@@ -564,4 +692,5 @@ TC_FN bool hydrate(State<R,S,H>& s,Keys keys,Runtime& rt,const void* src,uint64_
           );
   return true;
 }
+#endif  // !TC_UNIFIED
 } // namespace tc::market_compress

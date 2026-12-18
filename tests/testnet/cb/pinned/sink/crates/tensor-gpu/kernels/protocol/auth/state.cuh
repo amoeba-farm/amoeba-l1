@@ -83,7 +83,16 @@ static_assert(sizeof(PoolCounts) == 16, "the pool counts keep the state a multip
 // stop when a table here fills: results are committed once, as transcript
 // leaves, and are not part of the state.
 template<uint32_t Roots, uint32_t Sessions, uint32_t Receipts> struct State {
+#if TC_UNIFIED
+  // The unified engine (the unified contract; tc/unified.cuh): every account's row, the
+  // sections (one a market: book, positions, terms or grid, record, credit line, oracle counters), the directory and the
+  // derived caches. It keeps the member's name: `market.executed` is the engine's count, the chain's position (contract
+  // 14.1), which is what every core B path reads it for; anything else of a single market does not exist here, so a
+  // path not yet ported fails to compile.
+  uni::Engine market;
+#else
   MarketState market;
+#endif
 #if TC_MAKER_SLOTS
   // The slot bank beside the market: market, bank and capacity are laid out as
   // slots::SlotMarket (slot_market() below), so the slot layer works on them in
@@ -108,7 +117,18 @@ template<uint32_t Roots, uint32_t Sessions, uint32_t Receipts> struct State {
   // made from this one rehashes only what it changed. NOT committed and not
   // consensus state: a state root is the same bytes with or without them, and
   // `commitment` below never reads them. Last, so every other offset is as it was.
+#if TC_UNIFIED
+  uni::Kept kept;   // the engine's kept trees (commitment/unified.cuh), on the same terms
+  // Beside the engine, not committed: the marks of the events since the kept trees were last named (one Touched for a
+  // run of events, marked into the trees once at the next root: unified_marks_* in auth/record.cuh; the trees are named
+  // by the engine's version tag, market.digest, and its count). `chain`: the chain's market id (MARKET: the node
+  // events root's and the network field's; contract 14.1), from init.
+  uint64_t marks_since;
+  uint32_t marks_open, chain;
+  uni::Touched marks;
+#else
   merkle::Kept kept;
+#endif
 #if TC_AUTH_MERKLE_AUTHORITY
   AuthKept<Roots, Sessions> auth_kept;
 #endif
@@ -153,7 +173,8 @@ template<uint32_t Roots, uint32_t Sessions, uint32_t Receipts> struct State {
   // The worm table (worm.cuh): committed, through its running digest (seal).
   worm::Table worm;
 #endif
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
+  // (A unified chain's bank is its engine's, State::market.worm: worm/worm_vm_unified.cuh.)
   // Worm VM v2's bank (coreb::Bank: staged parts, owners' worm-stake funds, allocated sub-accounts, the registry with
   // its states and ownership index, the mark, the tape). Committed through the
   // manifest head each v2 event's leaf binds and, while a worm is active, the subroot seal folds into the authority.

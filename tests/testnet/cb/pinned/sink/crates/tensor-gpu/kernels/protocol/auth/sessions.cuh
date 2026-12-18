@@ -409,8 +409,8 @@ TC_FN const CashRecord* cash_record(const Receipt& r) {
 // reads it (receipts are not committed). The bridge sink tells a withdraw from oracle cash by it: their outcomes are
 // alike (core_b_bridge_sink.cuh is_applied_withdraw; security review finding 3). Without TC_COLLATERAL
 // there is no CASH request (auth_wire.cuh), so the word is always 0 (vram_stage2_layout.cu compiles this file so).
-#if TC_SPOT
-// The spot market: a CASH request's op and, in bits 8.., its asset (its side: 0 the quote, 1 the base), so the bridge
+#if TC_SPOT || TC_UNIFIED
+// The spot market (and the unified engine, contract 14.8): a CASH request's op and, in bits 8.., its asset (its side: 0 the quote, 1 the base), so the bridge
 // sink's release and withdraw facts count each asset's withdrawals against its own outbound total.
 TC_FN uint64_t root_receipt_word(uint32_t kind, uint8_t op, uint8_t side) {
   return kind == CASH ? uint64_t(op) | uint64_t(side & 1u) << 8 : 0;
@@ -440,6 +440,11 @@ template<uint32_t Roots> struct Genesis {
   uint8_t grid_lo[8], grid_step[8], grid_lot[8];
   uint8_t test_faucet;
   uint8_t spot_pad[7];
+#elif TC_UNIFIED
+  // The unified engine at genesis: the faucet flag only; the rows, the directory and the sections are the opening
+  // economics' (contract 14.2: tc_live_sink_init writes them after auth::init), bound by the state root.
+  uint8_t test_faucet;
+  uint8_t unified_pad[15];
 #elif TC_COLLATERAL
   // Collateral at genesis (collateral spec section 4.1: a test network may
   // allocate collateral to accounts; the faucet flag lets deposits credit).

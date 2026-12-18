@@ -82,7 +82,7 @@ TC_FN void co_effects(Ctx& c, uint32_t i, uint32_t pass) {
       const uint64_t* fw = reinterpret_cast<const uint64_t*>(&c.fills[f]);
       const uint32_t ma = uint32_t(fw[1]), p = uint32_t(fw[1] >> 32), q = uint32_t(fw[2]);
       const long long lots = x.side == BID ? (long long)q : -(long long)q;
-      const long long cash = (long long)((unsigned long long)lots * (unsigned long long)p * (unsigned long long)CO_K);
+      const long long cash = (long long)((unsigned long long)lots * (unsigned long long)p * (unsigned long long)market_k(*c.m));
       const long long ql = (long long)q, qc = (long long)q * (long long)p;
       // the maker's resting sums lose the lots taken (self-trades too)
       if (pass) co_add_eff(w, ma, i, ma != x.account ? -lots : 0, ma != x.account ? cash : 0,
@@ -243,19 +243,11 @@ static __device__ __noinline__ bool co_margin_proves(const MarketState* market, 
   }
   // Any account's gross executed volume is at most the total submitted quantity,
   // including fills against its resting orders. Keep the scalar i64 guard exact.
-  const __int128 lots = (__int128)bids[ACCOUNTS] * count, cash = lots * CO_TOP * CO_K;
+  const __int128 lots = (__int128)bids[ACCOUNTS] * count, cash = lots * CO_TOP * market_k(*market);
   for (uint32_t idx = rank; idx < span; idx += threads) {
     const uint32_t a = active_accounts ? active_accounts[idx] : idx;
-    const auto& balance = market->accounts[a];
-    const auto& g = market->agg[a];
-    const __int128 n = balance.net_lots, cl = balance.collateral;
-    const __int128 low = cl - (__int128)CO_K * g.bid_cost;
-    const __int128 high = cl + (__int128)CO_K * (CO_TOP * (n - g.ask_lots) + g.ask_cost);
-    const bool unsafe = g.bid_lots < 0 || g.ask_lots < 0 || g.bid_cost < 0 || g.ask_cost < 0 ||
-        g.bid_cost > (__int128)CO_TOP * g.bid_lots || g.ask_cost > (__int128)CO_TOP * g.ask_lots ||
-        n - lots < INT64_MIN || n + lots > INT64_MAX || cl - cash < INT64_MIN || cl + cash > INT64_MAX;
-    const bool bid = !unsafe && low >= (__int128)CO_K * bids[a];
-    const bool ask = !unsafe && high >= (__int128)CO_K * asks[a];
+    const uint8_t mask=co_margin_sides(*market,a,bids[a],asks[a],lots,cash);
+    const bool bid=mask & 1, ask=mask & 2;
     if (certified) {
       if constexpr (SideMask) certified[a] = uint8_t(bid) | (uint8_t(ask) << 1);
       else certified[a] = bid && ask;
@@ -377,7 +369,7 @@ static __device__ __noinline__ uint32_t co_verify(Ctx& c) {
       const uint64_t* fw = reinterpret_cast<const uint64_t*>(&c.fills[f]);
       const uint32_t ma = uint32_t(fw[1]), p = uint32_t(fw[1] >> 32), q = uint32_t(fw[2]);
       if (ma == a) { self_lots += q; self_cost += (long long)q * p; }
-      else { __int128 lots = x.side == BID ? (__int128)q : -(__int128)q; dl += lots; dc -= lots * p * CO_K; }
+      else { __int128 lots = x.side == BID ? (__int128)q : -(__int128)q; dl += lots; dc -= lots * p * market_k(*m); }
       freed += v.ffree[f]; filled += q;
     }
     CoAgg g{(long long)st[2], (long long)st[3], (long long)st[4], (long long)st[5]};
@@ -388,7 +380,7 @@ static __device__ __noinline__ uint32_t co_verify(Ctx& c) {
     const __int128 nn = (__int128)(long long)st[0] + dl, cc = (__int128)(long long)st[1] + dc;
     uint8_t why = OK;
     if (nn > INT64_MAX || nn < INT64_MIN || cc > INT64_MAX || cc < INT64_MIN) why = ARITHMETIC_OVERFLOW;
-    else if (co_free(int64_t(nn), int64_t(cc), g) < 0) why = COLLATERAL_SHORT;
+    else if (co_free_at(market_k(*m), int64_t(nn), int64_t(cc), g) < 0) why = COLLATERAL_SHORT;
 #ifdef TC_CO_BREAK_NO_VERIFY
     why = OK;  // Broken build (K7): the speculation never checked
 #endif

@@ -403,13 +403,21 @@ pub fn final_value(
     council: Option<u64>,
     terms: &Terms,
 ) -> Option<(u64, ValueSource)> {
-    if let Some(v) = council {
-        return Some((v, ValueSource::Council));
-    }
-    match period {
-        Some(p) if settled_for(p, terms) => Some((p.settlement_value, ValueSource::Oracle)),
-        _ => None,
-    }
+    let (value, source) = if let Some(v) = council {
+        (v, ValueSource::Council)
+    } else {
+        let p = period.filter(|p| settled_for(p, terms))?;
+        (p.settlement_value, ValueSource::Oracle)
+    };
+    let value = if crate::time::is_weekly_expiry(terms.expiry) {
+        let hi = terms
+            .lo_value
+            .saturating_add(terms.value_per_tick.saturating_mul(u64::from(TICKS - 1)));
+        value.clamp(terms.lo_value, hi)
+    } else {
+        value
+    };
+    Some((value, source))
 }
 
 /// What a validator reads of its own oracle list at a position.

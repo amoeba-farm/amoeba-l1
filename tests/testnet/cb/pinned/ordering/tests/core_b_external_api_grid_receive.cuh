@@ -1450,9 +1450,16 @@ __device__ __noinline__ bool take_edge_grant(transport::Frame& scratch,
   const auto* bytes = fragment.payload + api::HEADER;
   auth::Parsed request{};
   const auto& genesis_roots = roots_ref();
+#if TC_UNIFIED_INGRESS
+  // The unified chain (contract 14.1): a request's market names a section (any nonzero); the chain id binds the chain.
+  if (!auth::parse(bytes, input.bytes, request) || request.kind != auth::GRANT ||
+      !auth::equal(bytes + 32, auth::signing_chain(genesis_roots.id), 32) || !request.market ||
+      request.account >= sizeof(genesis_roots.keys) / sizeof(genesis_roots.keys[0])) return false;
+#else
   if (!auth::parse(bytes, input.bytes, request) || request.kind != auth::GRANT ||
       !auth::equal(bytes + 32, auth::signing_chain(genesis_roots.id), 32) || request.market != MARKET ||
       request.account >= sizeof(genesis_roots.keys) / sizeof(genesis_roots.keys[0])) return false;
+#endif
 
   // Scalar API frames identify the exact signed row, unlike generic
   // domain-separated transport fragments. The original scalar path handles

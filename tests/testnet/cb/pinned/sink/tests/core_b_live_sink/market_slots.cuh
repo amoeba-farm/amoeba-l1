@@ -55,9 +55,10 @@ extern "C" __global__ void tc_live_sink_init_market(uint32_t slot, uint32_t mark
   // The funded service loads each market into its own module through tc_live_sink_init/check_opening.
   return;
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   // A spot build loads its one market through tc_live_sink_init/check_opening (spot economics); this fixture's
-  // additional markets are futures markets' collateral rows.
+  // additional markets are futures markets' collateral rows. A unified build's markets are the engine's sections
+  // (contract 14.2: the opening's, or a LIST import).
   (void)slot; (void)market_id; (void)expected; (void)economics;
   return;
 #else
@@ -78,6 +79,9 @@ extern "C" __global__ void tc_live_sink_init_market(uint32_t slot, uint32_t mark
   for (uint32_t i=0;i<runtime::ROOTS;++i) ms.committed_state->market.accounts[i].collateral=economics[3+i];
   ms.committed_state->market.total_collateral=total;
   ms.committed_state->settle.terms = terms;
+#if TC_RELIST
+  ms.committed_state->market.k = int64_t(terms.k);
+#endif
   ms.committed_state->ring = &imports;
   ms.committed_state->ring_mode = settle::RING_CHECK;
   ms.market_id = market_id;
@@ -101,6 +105,9 @@ extern "C" __global__ void tc_live_sink_init_market(uint32_t slot, uint32_t mark
 extern "C" __global__ void tc_live_sink_dehydrate_market(uint32_t slot,void* dst,uint64_t cap,uint64_t* out) {
   parallel::GridGroup g{nullptr};
   if(!g.rank()) out[0]=out[1]=0;
+#if TC_UNIFIED
+  (void)slot; (void)dst; (void)cap;   // no image of the unified engine (protocol/market_compress.cuh): refused, out[0] 0
+#else
   if(slot>=MAX_MARKETS || !market_slots[slot].active) return;
   auto& m=market_slots[slot];
   if(dst && (!cmp::aligned_ptr(dst) || (!(m.paged && dst==m.compressed_buf && cap<=m.compressed_cap) &&
@@ -123,6 +130,7 @@ extern "C" __global__ void tc_live_sink_dehydrate_market(uint32_t slot,void* dst
   g.sync();
   bool ok=cmp::dehydrate(live_committed(validator),market_keys(),m,dst,cap,out+1,page_work,g);
   if(!g.rank()) out[0]=ok;
+#endif
 }
 extern "C" __global__ void tc_live_sink_hydrate_market(uint32_t slot,uint32_t hot_idx,const void* src,uint64_t len,uint64_t* out) {
   parallel::GridGroup g{nullptr};

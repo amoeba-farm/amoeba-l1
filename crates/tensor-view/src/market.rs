@@ -604,6 +604,7 @@ impl Market {
                 })
                 .collect(),
             order_capacity: ORDERS as usize,
+            house: None,
         }
     }
 

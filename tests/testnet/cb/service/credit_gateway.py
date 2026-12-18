@@ -124,7 +124,8 @@ def parse_line(text):
 class PoolLog:
     """The pool log's writer (section 4.1). One writer, under its lock; the file is opened for append for each line."""
 
-    def __init__(self, path):
+    def __init__(self, path, clock=time.time):
+        self.clock = clock
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
@@ -132,11 +133,15 @@ class PoolLog:
         self.outcomes = set()         # (market, kind, chain position) already appended
         self.recovered = {}           # market -> the recoveries x its exit lines paid (the AMBA part already paid)
         self.signed = {}              # id -> its signed events so far (the stake routes' sequence)
+        self.exits = {}               # recipient (hex) -> the AMBA withdraw_amba lines named it (pool_exits.py)
         self.carried = {}             # id -> the highest carryover total appended
         self.bridged = {}             # id -> the highest bridge_amba total appended (the bridge's moved-to-pool)
+        self.deposited = {}           # id -> the highest deposit_amba total appended (Solana deposits to its pool id)
         self.oracle_out = {}          # (market, chain hex) -> the highest oracle_out total n appended
         self.markets = {}             # market -> expiry: the genesis's markets and every `list` line's
         self.opens = {}               # market -> its `opens` line's time (the last one's)
+        self.houses = {}              # market -> its last `house` line's fields (spot_house.py)
+        self.line_bps = None          # the last `line_share` line's bps (None: the lines lend the whole capacity)
         if self.path.exists():
             data = self.path.read_bytes()
             end = data.rfind(b'\n') + 1
@@ -158,8 +163,16 @@ class PoolLog:
                 self.markets[int(m)] = int(e)
         elif kind == 'list':
             self.markets.setdefault(int(fields['market']), int(fields['expiry']))
-        elif kind == 'opens':
+        elif kind in ('opens', 'relists'):
+            if kind == 'relists':
+                self.markets[int(fields['market'])] = int(fields['expiry'])
             self.opens[int(fields['market'])] = int(fields['at'])
+        elif kind == 'line_share':
+            if 1 <= int(fields['bps']) <= 10_000:   # credit.rs refuses others; the last applied one counts
+                self.line_bps = int(fields['bps'])
+        elif kind == 'house':
+            self.houses[int(fields['market'])] = dict(fields)
+            self.markets.setdefault(int(fields['market']), U64_MAX)
         elif kind in ('lent', 'settled', 'exit'):
             self.outcomes.add((int(fields['market']), kind, int(fields['position'])))
             if kind == 'exit':
@@ -169,8 +182,14 @@ class PoolLog:
             self.carried[fields['id']] = max(self.carried.get(fields['id'], 0), int(fields['total']))
         if kind in SIGNED_KINDS:
             self.signed[fields['id']] = self.signed.get(fields['id'], 0) + 1
+        if kind == 'withdraw_amba':
+            import bridge as B
+            who = B.address(fields['destination']).hex()
+            self.exits[who] = self.exits.get(who, 0) + int(fields['amount'])
         if kind == 'bridge_amba':
             self.bridged[fields['id']] = max(self.bridged.get(fields['id'], 0), int(fields['total']))
+        if kind == 'deposit_amba':
+            self.deposited[fields['id']] = max(self.deposited.get(fields['id'], 0), int(fields['total']))
         if kind == 'oracle_out':
             key = (int(fields['market']), fields['chain'])
             self.oracle_out[key] = max(self.oracle_out.get(key, 0), int(fields['n']))
@@ -180,7 +199,9 @@ class PoolLog:
         with self.lock:
             if kind != 'genesis' and self.genesis is None:
                 raise RuntimeError('the pool log has no genesis')
-            t = max(int(time.time()), self.time)
+            t = max(int(self.clock()), self.time)
+            if kind == 'relists' and fields['at'] is None:
+                fields['at'] = t
             pos = self.pos + 1
             text = ' '.join([str(pos), str(t), kind] + [f'{k}={v}' for k, v in fields.items()])
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
@@ -230,17 +251,19 @@ def kill_leftovers(pids_path, directory):
 class CreditPool:
     """The pool log, the services, the import pumps and the views (one for the whole gateway: one pool, every market)."""
 
-    def __init__(self, hub, directory, binary, test=False, stakes=None, price_feed=None, feed_s=120.0):
+    def __init__(self, hub, directory, binary, test=False, stakes=None, price_feed=None, feed_s=120.0, line_bps=None):
         """`stakes`: the carryover snapshot (JSON path) whose staked entries the genesis stakes under their owners
         (carryover §4.3); `price_feed`: the Solana RPC (URL or keyfile:...) the Meteora price feed reads (meteora_price.py,
-        the genesis flag price_feed=meteora), every `feed_s` seconds."""
+        the genesis flag price_feed=meteora), every `feed_s` seconds; `line_bps`: the share of the capacity the lines
+        lend (credit.rs Event::LineShare), appended at start when the log's differs (None: the log's stands)."""
         self.hub = hub
+        self.line_bps = line_bps
         self.stakes_path, self.price_feed, self.feed_s = stakes, price_feed, feed_s
         self.feeder = None
         self.dir = Path(directory).resolve()
         self.binary = Path(binary).resolve() if binary else None
         self.test = test
-        self.log = PoolLog(self.dir / 'pool.log')
+        self.log = PoolLog(self.dir / 'pool.log', lambda: OG.log_time(getattr(hub, 'spot_clock', {})))
         self.procs = {}               # (market, v) -> Popen
         self.chains = {}              # market -> Chain (start)
         self.errors = []
@@ -251,6 +274,7 @@ class CreditPool:
         self.remote_services = None   # multihost.Services: the services on other hosts (--roster)
         # The newest line each market's import was sent for (a restart does not send it again).
         self.imported = {int(k): v for k, v in B.load_state(self.dir / 'imported.json', {}).items()}
+        self.houses = {}              # market -> spot_house.SpotHouse (a unified chain's spot house)
 
     # -- paths --
     def mdir(self, market):
@@ -269,13 +293,17 @@ class CreditPool:
         return {'TC_TERM_CREDIT_RING': self.ring_template(market)}
 
     # -- the genesis and the services --
-    def start(self, chains):
-        """Line 1 (once), then four services a market chain and an import pump a chain."""
+    def start(self, chains, houses=()):
+        """Line 1 (once), then four services a market chain and an import pump a chain. `houses`: [(unified chain,
+        house account)] whose spot section the pool backs too (spot_house.py: its `house` line, its pump; the
+        chain's services as a market chain's)."""
+        import spot_house as SH  # noqa: PLC0415
         markets = []
         for c in chains:
             if c.oracle is None:
                 raise SystemExit('--credit needs --oracle: the markets\' expiries are the oracle\'s definitions')
-            markets.append((c.market_id, int(c.oracle.d['expiry'])))
+            if not getattr(c, 'weekly', False):
+                markets.append((c.market_id, int(c.oracle.d['expiry'])))
         # A pool started before a market (the next quarter's: docs/markets.md) lists it with a
         # `list` line (credit.rs Event::List) once its quarter starts (`lister`); its genesis stays as written.
         later = [m for m in markets if self.log.genesis is not None and m[0] not in self.log.markets]
@@ -296,6 +324,9 @@ class CreditPool:
             # Written once, never changed by a restart (as the oracle's markets.json): a market or a flag that differs
             # now is logged, and the log's own genesis stands.
             self.hub.log('credit-genesis-differs', log=self.log.genesis, now={k: str(v) for k, v in want.items()})
+        self.set_line_share()
+        futures = list(chains)
+        chains = futures + [c for c, _ in houses]
         self.chains = {c.market_id: c for c in chains}
         kill_leftovers(self.dir / 'pids.json', self.dir)
         if not self.binary:
@@ -310,7 +341,7 @@ class CreditPool:
                     continue
                 command = [str(self.binary), 'run', '--me', str(v), '--log', str(self.log.path),
                            '--ring', str(self.ring(c.market_id, v)), '--status', str(self.status_path(c.market_id, v)),
-                           '--follow']
+                           '--chain', str(c.market_id), '--follow']
                 out = (self.mdir(c.market_id) / f'v{v}' / 'service.log').open('a')
                 self.procs[(c.market_id, v)] = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT,
                                                                 start_new_session=True)
@@ -321,19 +352,40 @@ class CreditPool:
                      hosts={f'{m}:{v}': h for (m, v), h in remote.items()} or None)
         if remote:
             threading.Thread(target=self.keep_remote, args=(remote,), name='credit-remote', daemon=True).start()
-        for c in chains:
+        for c in futures:
             threading.Thread(target=self.pump, args=(c,), name=f'credit-pump-{c.symbol}', daemon=True).start()
             threading.Thread(target=self.oracle_pump, args=(c,), name=f'credit-oracle-{c.symbol}',
                              daemon=True).start()
+        for c, account in houses:
+            self.houses[c.market_id] = SH.SpotHouse(self, c, account)
+            self.houses[c.market_id].start()
         if self.price_feed:
             import meteora_price as MP  # noqa: PLC0415
             self.feeder = MP.start(self, self.price_feed, self.feed_s)
         by_id = {c.market_id: c for c in chains}
-        for c in chains:
+        for c in futures:
             self.hold_until_quarter(c)
         for market_id, _ in later:
             threading.Thread(target=self.lister, args=(by_id[market_id],), name=f'credit-list-{market_id}',
                              daemon=True).start()
+
+    def weekly_open(self, c):
+        expiry = c.oracle.d['expiry']
+        previous = self.log.markets.get(c.market_id)
+        if previous == expiry:
+            return
+        if previous is None:
+            self.log.append('list', market=c.market_id, expiry=expiry)
+        else:
+            self.log.append('relists', market=c.market_id, at=None, expiry=expiry)
+
+    def set_line_share(self):
+        """Headroom: with the lines at the whole capacity, a small dip in the price average held every
+        unstake back (credit.rs: "what stays would not back the credit lent"). A `line_share` line when `line_bps` is set
+        and the log's last one differs; once (a restart finds it). An older tensor-credit-svc stops on the line."""
+        if self.line_bps is not None and self.log.line_bps != self.line_bps:
+            pos = self.log.append('line_share', bps=self.line_bps)
+            self.hub.log('credit-line-share', bps=self.line_bps, pos=pos)
 
     def hold_until_quarter(self, c):
         """A market the pool lists while its trading has not opened (a quarter's market listed ahead of its quarter
@@ -342,7 +394,9 @@ class CreditPool:
         d = c.oracle.d
         if c.market_id not in self.log.markets or OG.trading_opens(d) is None:
             return
-        at = OG.wall_of(d, int(d['quarter_start']))
+        at = int(d['quarter_start'])
+        if d.get('clock') != getattr(self.hub, 'spot_clock', {}).get('clock'):
+            at = OG.wall_of(d, at)
         if self.log.opens.get(c.market_id) != at:
             pos = self.log.append('opens', market=c.market_id, at=at)
             self.hub.log('credit-opens', market=c.market_id, at=at, pos=pos)
@@ -383,7 +437,7 @@ class CreditPool:
         a replica; its status and its ring's `.posted` (its driver's) up; its ring file up as a tail."""
         m = f'm{market}'
         argv = [str(self.binary), 'run', '--me', str(v), '--log', 'pool.log', '--ring', f'{m}/ring-{v}.bin',
-                '--status', f'{m}/v{v}/status.json', '--follow']
+                '--status', f'{m}/v{v}/status.json', '--chain', str(market), '--follow']
         mirror = dict(local=str(self.dir), remote='{oracle}/credit', replica=['pool.log'],
                       up=[f'{m}/v{v}/status.json', f'{m}/ring-{v}.bin.posted'], tail=[f'{m}/ring-{v}.bin'])
         return argv, mirror
@@ -440,10 +494,15 @@ class CreditPool:
             return None
         return [data[i * row_bytes:(i + 1) * row_bytes] for i in range(min(posted, len(data) // row_bytes))]
 
+    @staticmethod
+    def row_bytes(c):
+        """A ring row's bytes in this chain's ring file (80 under TC_NODE_TIME)."""
+        return ROW_BYTES_NODE_TIME if c.environment.get('TC_NODE_TIME') == '1' else ROW_BYTES
+
     def ready_line(self, c, term):
         """The newest credit row of this market that every present validator's driver posted, the same in each:
         (n, value), or None."""
-        row_bytes = ROW_BYTES_NODE_TIME if c.environment.get('TC_NODE_TIME') == '1' else ROW_BYTES
+        row_bytes = self.row_bytes(c)
         lines = None
         for v in range(4):
             if v in (term.absent or ()):
@@ -487,17 +546,17 @@ class CreditPool:
                 c.log('credit-pump-error', error=repr(error)[:300])
                 time.sleep(0.5)
 
-    def submit(self, c, request, n):
+    def submit(self, c, request, n, what='credit-import'):
         """One import, sent again (the same bytes: the chain answers a repeat from its results ring) until a reply
         commits it or refuses it (oracle_gateway.ChainOracle.submit_one)."""
         while not self.stopping and not self.hub.stop.is_set():
             term = c.term
             if term is None or not term.open or term.chain != request[32:64]:
                 return None                  # a new term (or chain): the next pass builds the import again
-            pend = c._submit(None, request, 'credit-import', SUBMIT_WAIT_S)
+            pend = c._submit(None, request, what, SUBMIT_WAIT_S)
             if pend.reply is not None and pend.done.is_set() and not pend.dropped:
                 if pend.reply['admission'] not in (0, 1):
-                    c.log('credit-import-refused', n=n, admission=pend.reply['admission'])
+                    c.log(f'{what}-refused', n=n, admission=pend.reply['admission'])
                 return pend
             time.sleep(0.2)
         return None
@@ -523,6 +582,8 @@ class CreditPool:
         chain = o.chain_hex if o is not None else None
         if chain is None:
             return
+        if getattr(self.hub, 'shared', None) and c.term is None:
+            return      # a payout's id is its slot's first key on c, checked against the running term (Chain.first_key)
         services = o.services()
         if len(services) != 4 or not all(services):
             return
@@ -555,6 +616,15 @@ class CreditPool:
             request = c.term.market.backup_applied.get(position, request)
         kind = struct.unpack_from('<I', request, 64)[0]
         if chain is None or chain.get('status') != 0:
+            return
+        if getattr(c, 'unified', False):
+            # A unified chain's import (contract 14.7): only its spot house's lines are the pool's (spot_house.py).
+            house = self.houses.get(c.market_id)
+            if kind == OG.IMPORT_KIND and house is not None:
+                import unified_state as US  # noqa: PLC0415
+                fields = US.import_fields(request)
+                if fields is not None:
+                    house.committed(position, fields[1], chain)
             return
         if kind == OG.IMPORT_KIND:
             row = OG.import_row(request)
@@ -595,16 +665,29 @@ class CreditPool:
     # -- accounts --
     def account_id(self, c, account):
         """An account's id in the pool: its first root key's hash as the bridge names it (bridge.recipient), or None.
-        The key its first OPEN bound (hub.opened, never moved by a ROOT_CHANGE), so an account upgraded to a passkey
-        keeps its id, and its stake, across the change and every later term (a later term's genesis names the changed
-        key: Chain.opened_key gave the id of the new key there); else the chain's opening key."""
+        The key its first OPEN bound, never moved by a ROOT_CHANGE, so an account upgraded to a passkey keeps its id,
+        and its stake, across the change and every later term (a later term's genesis names the changed key:
+        Chain.opened_key gave the id of the new key there). With shared USDC, slot `account` on market chain `c`
+        (account_key)."""
         import bridge as B
         public = self.account_key(c, account)
         return B.recipient(public).hex() if public else None
 
     def account_key(self, c, account):
         """The root key behind account_id: the one a stake route's signature must descend from (service.py
-        Api.stake_signature, security finding 20)."""
+        Api.stake_signature, security finding 20).
+
+        With shared USDC each market hands out its own slots (service_api free_account), so a slot number names
+        different owners on different markets and no OPEN binds one across them (Hub.bind is off): the key is slot
+        `account`'s first key on `c` itself (Chain.first_key: checked against the slot's immutable recipient there),
+        so one owner keeps one id on every market it opened with the same key, and another owner of the same number
+        on another market gets its own. hub.opened (the binds from before shared USDC) counts only where it is that
+        slot's first key on `c`: first checked here, it handed a slot the id of whoever held its number on any
+        market first (a stake to the wrong id, its owner refused), or none at all on a market but the first.
+        Without shared USDC a slot number is one owner's on every market: the key its first OPEN on any market bound
+        (hub.opened), else the chain's opening key."""
+        if getattr(self.hub, 'shared', None):
+            return c.first_key(account) if c is not None and hasattr(c, 'first_key') else None
         public = self.hub.opened.get(account)
         if public is None and c is not None:
             public = c.opened_key(account)
@@ -616,8 +699,10 @@ class CreditPool:
     def slot_id(self, c, account):
         """The id of slot `account` on market chain `c` (an exit's): its pool id when the key behind that is the
         slot's first key on `c`, else the id of `c`'s own first key for it (the slot number bound to another key on
-        another market: security finding 20), else None."""
+        another market: security finding 20), else None. With shared USDC the pool id is that already."""
         import bridge as B
+        if getattr(self.hub, 'shared', None):
+            return self.account_id(c, account)
         public = self.account_key(c, account)
         first_key_is = getattr(c, 'first_key_is', None)
         if public is None or first_key_is is None or first_key_is(account, public):
@@ -631,10 +716,20 @@ class CreditPool:
     def any_chain(self):
         return next(iter(self.chains.values()), None)
 
+    def home(self, name=None):
+        """The market chain a stake route's slot is on: the one `name` names (its symbol, key or market id), else the
+        first market (GET /v1/config l1.markets[0], whose slot the site's stake routes name), else the pool's first.
+        None: `name` names no market."""
+        if name not in (None, ''):
+            return self.hub.chain(name)
+        return self.hub.chains[0] if self.hub.chains else self.any_chain()
+
     def event(self, body, signer=None):
         """POST /v1/stake: {account, action, amount (stake, withdrawAmba, bridgeAmba, oracleIn), shares (startUnstake;
         omitted or "max": all), destination (withdrawAmba; omitted: it stays in bridge AMBA cash), market and chain
         (oracleIn: the market's symbol or key and its oracle's chain, hex), signature (hex; without legacy signing)}.
+        `market` names the market whose slot `account` is (resolve; default the first market's): with shared USDC
+        the id is that slot's first key's there, and `signer` (Api.stake_signature) checks the signature there.
         Appended to the log; (status, reply). One at a time."""
         with self.route_lock:
             return self._event(body, signer)
@@ -644,7 +739,9 @@ class CreditPool:
         if action not in ACTIONS:
             return 400, {"error": f"action is one of {', '.join(ACTIONS)}"}
         kind = ACTIONS[action][0]
-        account, who = self.resolve(body)
+        account, home, who = self.resolve(body)
+        if home is None:
+            return 404, {"error": "market: one of this gateway's markets (its symbol or key)"}
         if who is None:
             return 404, {"error": "no root key for that account"}
         fields = dict(id=who)
@@ -670,7 +767,12 @@ class CreditPool:
             except ValueError as error:
                 return 400, {"error": f"destination: {error}"}
             fields.update(destination=destination)
-        if kind in ('bridge_amba', 'withdraw_amba') and not self.gateway_bridge():
+        leaving = None
+        if kind == 'withdraw_amba' and not self.gateway_bridge() and self.exits_on():
+            leaving = self.exit_to(home, account, destination, body)      # into an AMBA market: the validators' bridge
+            if isinstance(leaving, tuple):
+                return leaving
+        elif kind in ('bridge_amba', 'withdraw_amba') and not self.gateway_bridge():
             return 404, {"error": "bridge AMBA needs the gateway's bridge (--bridge, --bridge-mode gateway)"}
         market = chain = None
         if kind == 'oracle_in':
@@ -682,13 +784,14 @@ class CreditPool:
         if signer is not None:
             error = signer(account, stake_message(who, action, amount, self.log.signed.get(who, 0), destination,
                                                   market, chain),
-                           bytes.fromhex(str(body.get('signature', ''))))
+                           bytes.fromhex(str(body.get('signature', ''))), home)
             if error:
                 return 403, {"error": error}
         if kind == 'bridge_amba':
             return self.bridge_in(account, who, amount, action)
         if kind == 'withdraw_amba':
-            return self.withdraw_amba(account, who, amount, destination, action)
+            return self.withdraw_amba(account, who, amount, destination, action, leaving and dict(
+                id=who, seq=self.log.signed.get(who, 0), key=leaving.hex(), signature=str(body.get('signature', ''))))
         at = self.log.append(kind, **fields)
         return 200, dict(self.reply(at), account=f'l1-account-{account}', id=who, action=action)
 
@@ -716,7 +819,9 @@ class CreditPool:
         who = body.get('account')
         if isinstance(who, int) or str(who).isdigit():
             body = dict(body, account=f'l1-account-{int(who)}')
-        account, who = self.resolve(body)
+        account, home, who = self.resolve(body)
+        if home is None:
+            return 404, {"error": "market: one of this pool's markets with an oracle (its symbol)"}
         if who is None:
             return 404, {"error": "no root key for that account"}
         amount = int(body.get('amount', 0))
@@ -750,7 +855,72 @@ class CreditPool:
         self.hub.bump()
         return 200, dict(self.reply(at), account=f'l1-account-{account}', id=who, action=action, total=total)
 
-    def withdraw_amba(self, account, who, amount, destination, action):
+    # -- AMBA out of the pool into an AMBA market (the validators' bridge; driver/pool_exits.py) --
+    def exits_on(self):
+        """Whether the validators count the pool's exits: their bridge, and their own pool services' files on this host
+        (with a roster they are on other hosts: not built)."""
+        return getattr(self.hub.bridge, 'mode', None) == 'validators' and not any(
+            getattr(c.args, 'roster', None) for c in self.hub.chains)
+
+    def exits_config(self, market, chains):
+        """The bridge config's `poolExits` for `market`'s validators: validator v's own pool service is the one it runs
+        for `market`, or (a market the pool lends nothing: no service there) for the pool's first market. Every one
+        replays the same log."""
+        market = market if market in self.chains else min(self.chains, default=market)
+        return dict(log=str(self.log.path), proofs=str(self.dir / 'pool-exits.jsonl'),
+                    status=str(self.mdir(market) / 'v{role}' / 'status.json'), chains=[c.hex() for c in chains])
+
+    def exit_to(self, home, account, destination, body):
+        """The owner's key when `destination` is that same key's account on the AMBA market `toMarket` (its slot
+        `toAccount`, l1-account-<n>: open, or keyless with the key's two KEY parts waiting there, which this exit
+        opens), else (status, error). The validators check the same on their own (pool_exits.proven)."""
+        import bridge as B
+        import bridge_validators as BV
+        bridge, c = self.hub.bridge, self.hub.chain(body.get('toMarket')) if body.get('toMarket') else None
+        if c is None or c.term is None or not (getattr(c, 'spot', False) or getattr(c, 'unified', False)) or \
+                not bridge.amba_on(c):
+            return 400, {"error": "toMarket names the AMBA market the AMBA goes to", "code": "wrong-market"}
+        key, now = self.account_key(home, account), home.root_key(account)
+        if key is None or key != now:
+            return 409, {"error": "this account's key was upgraded since it staked: its AMBA can't leave yet",
+                         "code": "key-changed"}
+        slot = str(body.get('toAccount', ''))
+        if not slot.startswith('l1-account-'):
+            return 400, {"error": "toAccount is l1-account-<n>"}
+        slot, who = int(slot[len('l1-account-'):]), B.address(destination)
+        a = c.term.market.authority
+        if not 0 <= slot < len(c.term.market.book.rows):
+            return 400, {"error": "toAccount is l1-account-<n>"}
+        if a.keyed(slot):
+            mine = c.bridge_recipient(slot) == who and any(
+                who == BV.recipient(chain, key) for chain in [c.term.chain, *c.past_chain_ids()])
+        else:
+            named = BV.sha(key)
+            mine = who == BV.recipient(c.term.chain, key) and a.joined(named, slot) == key and \
+                a.funded_for(slot) in (0, BV.funding_tag(named))
+        if not mine:
+            return 409, {"error": "the destination is not this key's own account on that market", "code": "not-yours"}
+        with self.hub.lock:
+            bridge.touch(slot)             # its ledger and the keys waiting there are read first
+            bridge.save()
+        return key
+
+    def prove_exit(self, proof):
+        """The exit's proof, on disk before its line: the validators count no line without one, so a line alone would
+        leave the AMBA in neither place. One left without its line proves nothing (its sequence number is the next
+        signed line's, whose own proof follows it)."""
+        path = self.dir / 'pool-exits.jsonl'
+        with open(path, 'ab') as f:
+            if f.tell():
+                with open(path, 'rb') as r:
+                    r.seek(-1, 2)
+                    if r.read(1) != b'\n':
+                        f.write(b'\n')      # a proof cut short by a crash stays on its own line
+            f.write(json.dumps(proof).encode() + b'\n')
+            f.flush()
+            os.fsync(f.fileno())
+
+    def withdraw_amba(self, account, who, amount, destination, action, proof=None):
         """withdrawAmba: checked against the lead service's state once it has read the whole log (route lock held: no
         other signed line comes between, and no other line takes free AMBA), so the line applies; then appended, and a
         payout to the destination recorded (carryover.Carryover.owe)."""
@@ -762,17 +932,20 @@ class CreditPool:
         if not lead or lead.get('pos', 0) < self.log.pos:
             return 503, {"error": "the pool's service has not read the log yet; try again in a moment"}
         mine = next((a for a in lead.get('accounts', []) if a.get('id') == who), {})
-        came, went = mine.get('carried', 0) + mine.get('bridged', 0), mine.get('out', 0)
+        came = mine.get('carried', 0) + mine.get('bridged', 0) + mine.get('deposited', 0)
+        went = mine.get('out', 0)
         if amount > mine.get('free', 0):
             return 409, {"error": "not that much free AMBA (unstake first)", "free": str(mine.get('free', 0))}
         if went + amount > came:
-            return 409, {"error": "more than came in from the bridge's vault (carried and bridged, less out)",
+            return 409, {"error": "more than came in from the bridge's vault (carried, bridged and deposited, less out)",
                          "in": str(came), "out": str(went)}
+        if proof:
+            self.prove_exit(proof)
         at = self.log.append('withdraw_amba', id=who, amount=amount, destination=destination)
-        if self.carryover is not None:
+        if self.carryover is not None and not proof:
             self.carryover.owe(who, at, amount, destination, account)
         out = dict(self.reply(at), account=f'l1-account-{account}', id=who, action=action, destination=destination)
-        if self.carryover is not None:
+        if self.carryover is not None and not proof:
             self.carryover.pay()
         self.hub.bump()
         return 200, out
@@ -799,7 +972,7 @@ class CreditPool:
             if not 0 < price <= U64_MAX:
                 return 400, {"error": "price is USDC atoms per whole AMBA x 10^6"}
             return 200, self.reply(self.log.append('price', price=price))
-        account, who = self.resolve(body)
+        account, _, who = self.resolve(body)
         if who is None:
             return 404, {"error": "no root key for that account"}
         amount = int(body['amount'])
@@ -809,11 +982,35 @@ class CreditPool:
                          account=f'l1-account-{account}', id=who)
 
     def resolve(self, body):
+        """A stake route's (account, market chain, id): slot `account` (l1-account-<n>) on the market `body` names
+        (home: an oracleIn's list's; else the first market's), its id that slot's (account_id); chain None when the
+        market is unknown, id None when the slot has no key there."""
         who = str(body.get('account', ''))
         if not who.startswith('l1-account-'):
             raise ValueError('account is l1-account-<n>')
         account = int(who[len('l1-account-'):])
-        return account, self.account_id(self.any_chain(), account)
+        c = self.home(body.get('market'))
+        return account, c, self.account_id(c, account) if c is not None else None
+
+    def deposit_check(self, body):
+        """POST /v1/stake/deposit {account, market?}: AMBA the account deposited on Solana to its pool id (the
+        recipient to deposit to: `recipient`, its Solana form) comes into its free AMBA now, and is read on every poll
+        from now on (carryover.Carryover.poll_deposits). Signs nothing and moves nothing but what Solana shows."""
+        import bridge as B
+        account, home, who = self.resolve(body)
+        if home is None:
+            return 404, {"error": "market: one of this gateway's markets (its symbol or key)"}
+        if who is None:
+            return 404, {"error": "no root key for that account"}
+        carry = getattr(self, 'carryover', None)
+        if carry is None or not carry.deposits_on():
+            return 404, {"error": "deposits to the pool need the validators' bridge and a Solana reader"}
+        carry.watch(who)
+        read = carry.poll_deposits([who])
+        free, total = read.get(who, (0, self.log.deposited.get(who, 0)))
+        self.hub.bump()
+        return 200, {"account": f'l1-account-{account}', "id": who, "recipient": B.b58encode(bytes.fromhex(who)),
+                     "onSolana": str(free), "credited": str(total)}
 
     def reply(self, at):
         """The line's position and, once the lead service read it (or STATUS_WAIT_S passed), whether it refused it."""
@@ -847,12 +1044,15 @@ class CreditPool:
         flat = [s for rows in services.values() for s in rows]
         lead = flat[0] if flat else None
         fingerprints = {(s['pos'], s.get('fingerprint')) for s in flat if s}
-        out = {"pool": {k: lead.get(k) for k in ('params', 'price', 'pool', 'capacity', 'allocated', 'open', 'markets',
-                                                 'minted', 'totalAmba', 'flows', 'oracle', 'supply')} if lead else None,
+        out = {"pool": {k: lead.get(k) for k in ('params', 'price', 'pool', 'capacity', 'lendable', 'lineBps',
+                                                 'allocated', 'open', 'markets', 'minted', 'totalAmba', 'flows',
+                                                 'deposited', 'oracle', 'supply')}
+                        if lead else None,
                "accounts": [{k: a.get(k) for k in ('id', 'free', 'shares', 'unbonding', 'unbondTs', 'unbondEnds',
-                                                   'carried', 'bridged', 'out', 'carryoverOwner', 'toOracle',
-                                                   'fromOracle')}
-                            for a in (lead or {}).get('accounts', []) if 'carried' in a or 'toOracle' in a],
+                                                   'carried', 'bridged', 'deposited', 'out', 'carryoverOwner',
+                                                   'toOracle', 'fromOracle')}
+                            for a in (lead or {}).get('accounts', [])
+                            if 'carried' in a or 'toOracle' in a or 'deposited' in a],
                "log": {"path": str(self.log.path), "position": self.log.pos, "time": self.log.time,
                        "genesis": self.log.genesis, "test": self.test},
                "services": {str(m): [None if s is None else {k: s.get(k) for k in (
@@ -863,8 +1063,15 @@ class CreditPool:
                "imported": {str(k): v for k, v in self.imported.items()},
                "refused": lead.get('refused', [])[-20:] if lead else [], "exits": lead.get('exits', []) if lead else [],
                "carryover": self.carryover.summary(lead) if self.carryover is not None else None,
+               # Whether AMBA deposited on Solana to an owner's pool id comes in (POST /v1/stake/deposit): the site shows
+               # its control by this, with no Solana read of its own.
+               "poolDeposits": self.carryover is not None and self.carryover.deposits_on(),
                "feed": self.feeder.view() if self.feeder is not None else None,
                "unclaimed": lead.get('unclaimed') if lead else None,
+               # The operator's market maker on a unified chain's spot section (spot_house.py), and the pool's view
+               # of its house (the `house` lines: account, settings, samples counted).
+               "spotHouse": [h.view() for _, h in sorted(self.houses.items())] or None,
+               "houses": lead.get('houses') if lead else None,
                "errors": self.errors[-5:] + (self.carryover.errors[-5:] if self.carryover is not None else [])}
         if account is not None:
             who = self.account_id(chain, account)
@@ -883,6 +1090,8 @@ class CreditPool:
                 # AMBA from the bridge's vault and back (section 4): carried in staked, bridged in, out to bridge cash.
                 "carried": str((mine or {}).get('carried', 0)), "bridged": str((mine or {}).get('bridged', 0)),
                 "out": str((mine or {}).get('out', 0)),
+                # AMBA its owner deposited on Solana to its pool id (deposit_amba lines).
+                "deposited": str((mine or {}).get('deposited', 0)),
                 # AMBA to market chains' staking lists (oracleIn) and back from them (their ToPool payouts).
                 "toOracle": str((mine or {}).get('toOracle', 0)), "fromOracle": str((mine or {}).get('fromOracle', 0))}
 

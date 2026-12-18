@@ -115,7 +115,7 @@ impl Log {
 }
 
 /// One ring row (`settle::RingRow`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub market: u32,
     pub op: u8,
@@ -125,11 +125,22 @@ pub struct Row {
     /// An oracle payout's payee (`OP_ORACLE_OUT`, tensor/release/docs/oracle.md section 8): reserved bytes 0..4 of the ring row
     /// and the import body's account field. 0 in every other row.
     pub account: u32,
+    /// A unified chain's import body fields past `account` (the unified
+    /// contract 14.7):
+    /// reserved bytes 4..8 `price`, 8..16 `nonce`, 16..24 `reserved[1]`
+    /// (`r1`). Only the spot house's HOUSE_TARGET row sets them (its
+    /// band_bps, the sample's time and window_s, section 21.3); 0 in every
+    /// other row, so every other row's bytes are as before.
+    pub price: u32,
+    pub nonce: u64,
+    pub r1: u64,
 }
 
 impl Row {
-    /// market u32, op u8, source u8, 2 zero bytes, n u64, value u64, 40 zero
-    /// bytes, little-endian (`struct.pack('<IBBxxQQ', …) + bytes(40)`).
+    /// market u32, op u8, source u8, 2 zero bytes, n u64, value u64, then
+    /// the 40 reserved bytes: account u32, price u32, nonce u64, r1 u64 and
+    /// 16 zero bytes, little-endian (`struct.pack('<IBBxxQQ', …) +
+    /// bytes(40)` for a row that sets none of them).
     pub fn bytes(&self) -> [u8; 64] {
         let mut b = [0u8; 64];
         b[0..4].copy_from_slice(&self.market.to_le_bytes());
@@ -138,6 +149,9 @@ impl Row {
         b[8..16].copy_from_slice(&self.n.to_le_bytes());
         b[16..24].copy_from_slice(&self.value.to_le_bytes());
         b[24..28].copy_from_slice(&self.account.to_le_bytes());
+        b[28..32].copy_from_slice(&self.price.to_le_bytes());
+        b[32..40].copy_from_slice(&self.nonce.to_le_bytes());
+        b[40..48].copy_from_slice(&self.r1.to_le_bytes());
         b
     }
 
@@ -170,6 +184,8 @@ pub struct Service {
     markets: Vec<(Market, MarketState)>,
     /// Every row emitted, in order.
     pub rows: Vec<Row>,
+    /// Expiry at the time each close row was emitted (a weekly chain reuses the market id).
+    close_expiries: std::collections::BTreeMap<(u32, u64), u64>,
     /// Each entry's results, for the record: (entry, per-event refusals).
     pub refused: Vec<(usize, usize, Error)>,
     entries: usize,
@@ -200,6 +216,7 @@ impl Service {
                 .map(|m| (*m, MarketState::default()))
                 .collect(),
             rows: Vec::new(),
+            close_expiries: Default::default(),
             refused: Vec::new(),
             entries: 0,
             payouts_emitted: 0,
@@ -242,6 +259,16 @@ impl Service {
         let oracle = self.lists.oracle_now();
         let mut out = Vec::new();
         for (m, st) in self.markets.iter_mut() {
+            if st.settled && crate::time::is_weekly_expiry(m.expiry) {
+                let next = crate::time::next_weekly_expiry(m.expiry);
+                if oracle
+                    .period(&m.product, next)
+                    .is_some_and(|p| p.status == PeriodStatus::Live)
+                {
+                    m.expiry = next;
+                    *st = MarketState::default();
+                }
+            }
             let period = oracle.period(&m.product, m.expiry);
             let row = |op, source, value| Row {
                 market: m.market,
@@ -250,6 +277,7 @@ impl Service {
                 n,
                 value,
                 account: 0,
+                ..Default::default()
             };
             if time < m.expiry && !st.closed {
                 if let Some(v) = period
@@ -265,6 +293,7 @@ impl Service {
             }
             if !st.closed && time >= m.expiry {
                 st.closed = true;
+                self.close_expiries.insert((m.market, n), m.expiry);
                 out.push(row(OP_CLOSE, 0, 0));
             }
             if st.closed && !st.settled {
@@ -299,6 +328,7 @@ impl Service {
                     n: p.n,
                     value: p.amount,
                     account: p.account,
+                    ..Default::default()
                 });
             }
         }
@@ -306,7 +336,7 @@ impl Service {
         out
     }
 
-    /// The market `id`'s definition, if the genesis has it.
+    /// The market's current definition, including the latest listing on a weekly chain.
     pub fn market(&self, id: u32) -> Option<Market> {
         self.markets
             .iter()
@@ -347,8 +377,7 @@ impl Service {
             .iter()
             .flat_map(|r| {
                 let due_ms = if r.op == OP_CLOSE {
-                    let m = self.markets.iter().find(|(m, _)| m.market == r.market);
-                    m.expect("a bound market").0.expiry * 1000
+                    self.close_expiries[&(r.market, r.n)] * 1000
                 } else {
                     0
                 };

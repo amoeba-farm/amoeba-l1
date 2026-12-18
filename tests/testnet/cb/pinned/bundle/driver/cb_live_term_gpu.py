@@ -23,9 +23,13 @@ from cb_live_term_openings import (  # noqa: F401
     economics_bytes, add_summary)
 
 
-def market_word_count(layout, live):
-    """The term end's market words (book_readback's) of a sink with this checkpoint layout and `live` resting orders:
-    a futures market's 4 x (1 + accounts + live), a spot market's spot_state.market_words."""
+def market_word_count(layout, values):
+    """The term end's market words (book_readback's `values`) of a sink with this checkpoint layout: a futures
+    market's 4 x (1 + accounts + live), a spot market's spot_state.market_words, a unified chain's W (its word 9,
+    contract 14.3). `values` may be the resting count alone for a single market's layout."""
+    live = values if isinstance(values, int) else values[2]
+    if 'unified_layout' in layout:
+        return int(values[9])
     if 'spot_layout' in layout:
         import spot_state
         return spot_state.market_words(layout['accounts_cap'], live)
@@ -53,8 +57,7 @@ class Checkpointer:
       term's end checks here that the host's layout of the committed state equals the card's own export (self_check).
     The next take is asked only after this one is written: a slow disk makes checkpoints rarer, never the chain slower.
     """
-    WORDS = 96            # >= checkpoint_export.READ_WORDS (93: a spot sink's block after LAYOUT_WORDS, 85) and the
-                          # board: 4 (5 with transfers) + a row
+    from checkpoint_export import READ_WORDS as WORDS  # also holds the checkpoint board and its row
     CERT_WAIT_S = 5.0     # a range is certified milliseconds after it executes; past that, written uncertified
     CERT_DOMAIN = b'amoeba/tensor/result-cert/v1'.ljust(32, b'\0')   # core_b_result_certificate.cuh `message`
 
@@ -113,6 +116,8 @@ class Checkpointer:
             raise RuntimeError('the checkpoint layout disagrees with the transfer profile')
         if bool(live.manifest.get('spot')) != ('spot_layout' in self.layout):
             raise RuntimeError('the checkpoint layout disagrees with the market\'s kind (spot or futures)')
+        if bool(live.manifest.get('unified')) != ('unified_layout' in self.layout):
+            raise RuntimeError('the checkpoint layout disagrees with the chain\'s kind (unified or a single market)')
         if self.transfer and 5 + self.row_bytes // 8 > self.WORDS:
             raise RuntimeError('checkpoint descriptor exceeds its board')
         if (self.layout['state_bytes'] > self.state_bytes if self.transfer else
@@ -133,7 +138,8 @@ class Checkpointer:
         self.pool_hosts = {'opened': self.keys_host}
         self.count_host = pinned(4) if 'pool_layout' in self.layout else None
         self.range_host = pinned(self.cert_layout['range_size'])
-        self.accounts = self.layout['accounts_cap']      # the market's account rows (market_accounts(roots) on a card)
+        # The market's account rows (market_accounts(roots) on a card): a unified sink's engine rows (its block's A).
+        self.accounts = self.layout.get('u_accounts', self.layout['accounts_cap'])
         self.chain_id = bytes.fromhex(live.manifest.get('chain_id') or live.manifest['genesis'])
         self.genesis = bytes.fromhex(live.manifest['genesis'])
         self.hot, self.weights = self.hot_keys(live)
@@ -452,7 +458,7 @@ class Checkpointer:
             layout = dict(layout, state_bytes=offset+length, transfer_length=length)
         keys = self.opened_keys()  # also joins the preceding state copies on this stream
         from worm_vm_host import export_section, fetch_blobs
-        card = ctypes.string_at(ctypes.addressof(values), 8 * market_word_count(self.layout, values[2])) + \
+        card = ctypes.string_at(ctypes.addressof(values), 8 * market_word_count(self.layout, values)) + \
             bytes(carried) + export_section(self.live, self.gpu)
         try:
             state = ctypes.string_at(self.state_host.value, layout['state_bytes'])

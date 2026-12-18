@@ -129,6 +129,7 @@ pub fn allowed(body: &Body) -> bool {
                 | Call::SetItem { .. }
                 | Call::SetComponent { .. }
                 | Call::CreateQuarterPeriod { .. }
+                | Call::CreateWeeklyPeriod { .. }
                 | Call::ListContract { .. }
                 | Call::Rule { .. }
                 | Call::SetRulingDeadline { .. }

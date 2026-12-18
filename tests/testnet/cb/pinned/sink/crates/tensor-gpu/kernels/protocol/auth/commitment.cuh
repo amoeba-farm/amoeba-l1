@@ -311,7 +311,8 @@ TC_FN bool seal(const State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t 
     sha_init(&h); sha_update(&h, domain, 32); sha_update(&h, authority, 32); hash_u32(h, s.deprecated);
     sha_final(&h, authority);
   }
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
+  // (A unified chain: the engine root binds the bank, commitment/unified.cuh engine_seal.)
   // Worm VM v2 (docs/worm.md, section 6): while a worm is active in this market, the authority is
   // sha256(pad32("amoeba/tensor/auth-worm/v2") || authority || the active subroot, spec section 8). None active (no
   // worm, or every one paused or tripped, the tick that pauses the last one included): no fold, as before. The whole
@@ -348,7 +349,15 @@ TC_FN bool seal(const State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t 
     sha_final(&h, out); return true;
   }
 #endif
+#if TC_UNIFIED
+  // The unified engine (contract 14.8): H(label, genesis id, engine root, authority), the engine root (contract 13) in
+  // the market root's place; u2 over the chunked level leaves.
 #if TC_CHUNKED_LEVELS
+  const uint8_t domain[32] = "amoeba/tensor/auth-state/u2";
+#else
+  const uint8_t domain[32] = "amoeba/tensor/auth-state/u1";
+#endif
+#elif TC_CHUNKED_LEVELS
   const uint8_t domain[32] = "amoeba/tensor/auth-state/b2";  // chunked levels (tests/chunked_levels_model.py state_root_b2)
 #else
   const uint8_t domain[32] = "amoeba/tensor/auth-state/b1";
@@ -363,7 +372,7 @@ TC_FN bool seal(const State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t 
   sha_final(&h, out); return true;
 #endif
 }
-#if TC_SETTLEMENT && TC_FORMAT_B
+#if TC_SETTLEMENT && TC_FORMAT_B && !TC_UNIFIED
 // Format B (plan I16): once Closed or Final the market's root binds the event
 // root of the node this state belongs to (the node built on s.settle.base, the
 // position set_version or base_stream recorded), in place of format 2's digest.
@@ -385,6 +394,87 @@ static __device__ __noinline__ bool settle_phase_root(const State<R,S,H>& s, con
 //
 // This one is the definition: it hashes the whole market from the state's bytes
 // and reads nothing that was kept. `commitment_kept` gives the same 32 bytes.
+#if TC_UNIFIED
+// The unified engine's state root (contract 14.8): the engine root (commitment/unified.cuh engine_root_full, the
+// definition: every leaf from the state, nothing kept) sealed with the authority. A section's record is bound by its
+// section root: no phase-dependent fold. (The engine's checks use its own scratch, not committed state.)
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool commitment(const State<R,S,H>& s, const Genesis<R>& genesis, uint8_t out[32]) {
+  for (unsigned i = 0; i < 32; ++i) out[i] = 0;
+  if (!consistent(s) || s.receipt_count > H) return false;
+  uint8_t engine[32];
+  if (!uni::engine_root_full(const_cast<uni::Engine*>(&s.market), engine)) return false;
+  return seal(s, genesis, engine, out, nullptr, nullptr, nullptr, true);
+}
+// The same root from the kept trees: the run's marks go into them first (unified_marks_close), and a new run starts
+// after (unified_marks_open). `rebuilt`: 1 when the trees did not follow the state (hashed whole).
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool commitment_kept(State<R,S,H>& s, const Genesis<R>& genesis, uint8_t out[32],
+                                                   uint32_t* rebuilt = nullptr, void* packed = nullptr,
+                                                   const uint32_t* grant_order = nullptr,
+                                                   const uint32_t (*authority_schedule)[64] = nullptr,
+                                                   const uint8_t (*account_leaves)[32] = nullptr,
+                                                   const uint8_t* authority_digest = nullptr) {
+  (void)packed; (void)account_leaves;
+  for (unsigned i = 0; i < 32; ++i) out[i] = 0;
+  if (rebuilt) *rebuilt = 0;
+  if (!consistent(s) || s.receipt_count > H) return false;
+  unified_marks_close(s);
+  if (rebuilt) *rebuilt = !uni::kept_follows(s.kept, &s.market, s.market.digest);
+  uint8_t engine[32];
+  const bool ok = uni::engine_root_kept(&s.market, s.kept, engine, nullptr, s.market.digest);
+  unified_marks_open(s);
+  if (!ok) return false;
+  return seal(s, genesis, engine, out, grant_order, authority_schedule, authority_digest);
+}
+// commitment_kept in two parts, its engine root computed by the whole group (the per-range state root,
+// protocol/core_b_exec/state_root.cuh; until 11 December rank zero hashed every marked leaf and ancestor and checked
+// every book alone: card run 12110400). unified_root_grid: every thread of `g` calls it; the run's marks go into the
+// kept trees (rank zero), then commitment/unified.cuh root_step, a barrier after each step. Rank zero's return: the
+// engine root is in `engine`. unified_root_seal (rank zero, while the caller's other lanes may work on): the next run
+// of marks opened and the seal with the authority. Together: commitment_kept's 32 bytes, kept set and marks.
+template<uint32_t R, uint32_t S, uint32_t H, typename Group>
+static __device__ __noinline__ bool unified_root_grid(State<R,S,H>& s, uint8_t engine[32], uint32_t* rebuilt,
+                                                     uni::RootWork& w, Group g) {
+  const uint32_t rank = g.rank();
+  // unified_marks_close, its rows' marks by every lane (2,048 words of rows at production's 131,072 accounts).
+  if (!rank) {
+    if (rebuilt) *rebuilt = 0;
+    w.valid = consistent(s) && s.receipt_count <= H;
+    w.marking = w.valid && unified_marks_due(s);
+  }
+  g.sync();
+  if (!*reinterpret_cast<volatile uint32_t*>(&w.valid)) return false;
+  if (*reinterpret_cast<volatile uint32_t*>(&w.marking)) uni::kept_mark_rows(s.kept, s.marks, g.task_rank(), g.size());
+  g.sync();
+  if (!rank) {
+    if (w.marking) {
+      uni::kept_mark_sections(s.kept, &s.market, s.marks);
+      uni::kept_name(s.kept, &s.market, s.market.digest);
+    }
+    s.marks_open = 0;
+    if (rebuilt) *rebuilt = !uni::kept_follows(s.kept, &s.market, s.market.digest);
+  }
+  g.sync();
+  for (uint32_t step = 0; step < uni::ROOT_STEPS; ++step) {
+    uni::root_step(&s.market, s.kept, w, step, g.task_rank(), g.size(), s.market.digest, engine);  // task rank 0: rank 0
+    g.sync();
+  }
+  return !rank && w.state == 1 && w.ok;
+}
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool unified_root_seal(State<R,S,H>& s, const Genesis<R>& genesis, const uint8_t engine[32],
+                                                     bool ok, const uni::RootWork& w, uint8_t out[32],
+                                                     const uint32_t* grant_order = nullptr,
+                                                     const uint32_t (*authority_schedule)[64] = nullptr,
+                                                     const uint8_t* authority_digest = nullptr) {
+  for (unsigned i = 0; i < 32; ++i) out[i] = 0;
+  if (!w.valid) return false;
+  unified_marks_open(s);
+  if (!ok) return false;
+  return seal(s, genesis, engine, out, grant_order, authority_schedule, authority_digest);
+}
+#else
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ bool commitment(const State<R,S,H>& s, const Genesis<R>& genesis, uint8_t out[32]) {
   for (unsigned i = 0; i < 32; ++i) out[i] = 0;
@@ -470,3 +560,4 @@ static __device__ __noinline__ bool commitment_kept(State<R,S,H>& s, const Genes
   return seal(s, genesis, market, out, grant_order, authority_schedule, authority_digest);
 #endif
 }
+#endif  // TC_UNIFIED

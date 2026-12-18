@@ -415,6 +415,68 @@ each entry's receipt leaf, namely the manifest head the row's leaf bound and, fo
 releases a v2 row only with its proof, as any row, and the shared-USDC relay rebuilds each range's whole receipt
 tree, v2 rows and placements included, against the certified root.
 
+### 6.8 On the AMBA spot market
+
+The same VM runs on the AMBA spot market, a spot section of the unified engine, in builds with
+`TC_UNIFIED_WORM_VM=1` beside `TC_WORM_VM=1` (profile `production-credit-vm-unified-house-worm`).
+It is in production on the AMBA spot market since 17 December (its bank
+opened then; the two worms below register once their owner is funded). What differs from a futures market:
+
+| | Futures market | AMBA spot section |
+|---|---|---|
+| The bank | One a market, in its state | One in the engine, bound to the chain's own spot section by its opening |
+| Opening | `TC_TERM_WORM_VM_OPEN` = `funds;allocations;units;margin_bps[;params]` | `TC_TERM_UNIFIED_WORM_VM_OPEN` = `market;units[;params]`: no funds, allocations or mark; margin 10,000. `market` is the chain's own id, the one the leader's `WORM_TICK` rows name |
+| Stake | Bridged into the bank: `WORM_FUND` (kind 23), out by `FUNDS_OUT` | Held in the owner's row: `CASH` op 15 `STAKE` moves free AMBA into `funds[owner].available`, op 16 `UNSTAKE` moves `available` back. No `WORM_FUND` (kind 23 is the row's AMBA deposit) and no `FUNDS_OUT` (refused `MALFORMED`) |
+| A row's free AMBA | | Its AMBA less what its orders reserve, its funds (available and unstaking) and its worms' stake. A `WITHDRAW` or an ask sees the hold |
+| VM price of tick `t` | `t x 2,000` | `lo + t x step` of the section's grid, the same for every level the context shows |
+| Position, equity | `net_lots`; collateral plus the position at the mark | `floor(amba / lot)`, never negative; USDC plus the AMBA at the mark |
+| Mark | The oracle's `OP_ORACLE_PRICE` | The section's committed Meteora sample, as its nearest tick; no sample (or one off the grid): no mark, and every `WORM_TICK` and `WORM_REGISTER` is refused `NO_MARK` |
+| Funding | The futures reserve rule | Fully paid: a bid's whole cost in USDC, an ask's whole size in AMBA; margin 10,000 only |
+| The house | | The house's worm quotes inside the house's bounds (bids at most `min(target, ref)`, asks at least `max(target, ref)`, makers only), and places no bid while the breaker holds |
+
+Kinds 19 to 22 keep their formats and rules, with the section's id as their header's market. Each applied one takes
+the chain's next position and the section's; a `WORM_TICK` at chain position P (section position P_s, its tick id)
+that places n orders takes P to P + n and P_s to P_s + n. Its leaf is the engine's: the unified event leaf over the
+bound request (`v2 request` above) and the outcome's head at the section position, as it is: a tick's head counts its
+batch's fills, and no fill records follow. Its reply row carries that section position in `control`, as a `TRADE` or
+`CASH` row's does, and the engine's status (0); a placement j's leaf binds P_s. A `ROLL` that moves the grid moves
+every worm order with it, and removes one its new grid has no tick for (a cancellation, settled into the worm's cost
+basis).
+
+**Carrying and checkpoints.** The bank's v2 section is the futures form with the words `units`, 0, 10,000, last in
+the unified export after its record words; the next opening carries it after the sessions and the opening digest binds
+it last, as on futures. Once the bank is open, the engine root binds it in place of the authority fold:
+
+```text
+engine root = H(pad32("amoeba/tensor/engine-worm/v1") || engine seal || live manifest head || subroot)
+```
+
+The live manifest is the carried one with the staged parts' ids. A checkpoint's layout (version 3) names the bank's
+staging table, so the host forms that head from the snapshot.
+
+**The gateway.** The routes are a futures market's: a client sends its signed kinds 19 to 21, and `CASH` 15 and 16,
+through `POST /v1/l1/submit`, and `GET /v1/markets/{m}` shows the bank as `wormVm`, with `section` and `heldAmba` (each
+owner's AMBA held for the bank). The gateway refuses `STAKE` and `UNSTAKE` on any other chain, a stake of USDC, and
+`FUNDS_OUT`. Its replay follows the stake and the positions. It does not run the VM, so from the first applied tick its
+book and rows lack the worms' fills and placements, as on a futures market.
+
+**The AMBA spot market's own worms** (`worm_vm_sdk/amba_worms.py`; run by `service/amba_worm_pilot.py`):
+
+| Worm | Id | Trades from | What it does |
+|---|---:|---|---|
+| House ladder | 9,999,901 | The house row (99999) | Up to 8 post-only levels a side at offsets from the mark (its weights), in four phases a tick: bids PLACE, MODIFY, asks PLACE, MODIFY; a PLACE only refills missing levels, a MODIFY moves a side whose mark or weights changed (the side moving away first, so the bids never cross the house's own old asks). The chain keeps every order inside the house's bounds |
+| Arb | 9,999,902 | Its own row | Immediate-or-cancel only: buys an outside ask at least one tick under the mark, sells to an outside bid at least one tick over it. The house's bounds put every house ask at or above `ref` and every bid at or below it, and the mark is the tick nearest `ref`, so the arb can never fill against the house |
+
+One owner account stakes both (10,000 AMBA each) and signs their controls. The pilot gives the ladder its weights from
+the house's bounds and Meteora's executable prices (`house_maker.house_ladder`) as offsets from the mark, and the arb its
+edges where a fill hedged on Meteora clears a margin. It uploads new weights only for a move of 3 ticks or more, at most
+every 5 minutes and 400 times a term: every `UPDATE_WEIGHTS` charges at least 4,096 bytes of the owner's 2 MiB a term.
+Between uploads the worms follow the mark by themselves. Without executable prices for 2 minutes the pilot pauses the
+ladder and resumes it when they return. A worm stopped by faults or its breaker is resumed. `start.sh` runs the pilot
+with `L1SVC_WORM_PILOT` (in place of `L1SVC_MM_BOT`). Checks: `test_amba_worms.py` (both worms on the reference with a
+bound house), `unified_worm_fuzz.py` with `UWF_AMBA_WORMS=1` (the engine's code against its model),
+`test_amba_worm_pilot.py`.
+
 ### 6.7 Where the code is
 
 | Component | Where | What |
@@ -423,8 +485,8 @@ tree, v2 rows and placements included, against the certified root.
 | CUDA reference | `crates/tensor-gpu/kernels/worm_vm/` | The VM (`worm_vm.cuh`, `worm_precompiles.cuh`, `worm_luts.cuh`, `worm_abi.cuh`) and `coreb/`, the same rules as host and device headers (`coreb/API.md`): the bank, the tick in phases and on lanes, the leaves, the carried section. `worm_vm_selftest.cu`, `coreb/coreb_selftest.cu` and `coreb/carry_selftest.cu` check them |
 | Execution module | `tests/testnet/cb/pinned/sink/` | A copy of the CUDA reference in `crates/tensor-gpu/worm_vm/`; the ordered effects in `crates/tensor-gpu/worm/worm_vm_auth.cuh` (kinds 19 to 22) and `worm_vm_fund.cuh` (kind 23); v2 proof heads in `worm_vm_proof.cuh`; the parse in `auth_wire.cuh`; the opening, read and export kernels in `tests/core_b_worm_vm.cuh` |
 | Ordering module | `tests/testnet/cb/pinned/ordering/` | The leader's tick in `tests/core_b_external_api_receive.cuh` |
-| Driver | `tests/testnet/cb/pinned/bundle/driver/` | `worm_vm_host.py` (the opening, the idle-tick arming), `worm_vm_section.py` (the carried section) |
-| Gateway | `tests/testnet/cb/service/` | `service_market.py: WormVm` (the bank replayed from the gateway's own replies, `wormVm` in the market view), `service_wire.py: worm_vm_body` (the v2 body checks), `bridge.py` (the AMBA relay) |
+| Driver | `tests/testnet/cb/pinned/bundle/driver/` | `worm_vm_host.py` (the opening, the idle-tick arming), `worm_vm_section.py` (the carried section); on the spot section `unified_state.py` (the bank in the export and the opening) and `checkpoint_export.py` (its version-3 layout and the engine root's fold) |
+| Gateway | `tests/testnet/cb/service/` | `service_market.py: WormVm` (the bank replayed from the gateway's own replies, `wormVm` in the market view), `service_wire.py: worm_vm_body` (the v2 body checks), `bridge.py` (the AMBA relay); on the spot section `service_unified.py` (the stake and the positions in the replay) |
 | SDK | `worm_vm_sdk/worm_sdk.py` | `WormAsm` (an assembler), `pack_image`, and two compilers: `compile_mlp_market_maker` (dense i8 layers with a chosen activation and optional softmax) and `compile_tree_strategy` (integer decision trees) |
 
 ## 7. Not built

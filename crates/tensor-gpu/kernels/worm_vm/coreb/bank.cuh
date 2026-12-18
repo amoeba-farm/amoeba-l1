@@ -9,6 +9,9 @@ namespace tc_worm::coreb {
 
 struct Funded {
     int64_t net_lots, collateral;
+#if TC_RELIST
+    int64_t k;
+#endif
 };
 struct CbOrder {
     uint64_t position;
@@ -16,7 +19,38 @@ struct CbOrder {
     uint8_t side;
     uint16_t tick;
     uint32_t remaining;
+#if TC_RANGES
+    uint32_t range;
+#endif
 };
+// A spot section's grid and house (docs/worm.md 6.8; registry.rs Kind::Spot, market.rs House): tick t
+// costs lo + t x step quote atoms a lot of `lot` base units (a row's net_lots holds the base units, AMBA's 10^-9, and its
+// collateral the quote atoms); the house account's VM orders only make, bids at most bid_max and asks at least ask_min.
+// Never part of a bank or a commitment: the market adapter supplies it (M::kind, tick.cuh) at every tick.
+struct SpotTerms {
+    int64_t lo, step, lot; // step and lot positive
+    uint32_t house;        // the house's Core B account (has_house)
+    uint8_t has_house;
+    int64_t bid_max, ask_min;
+};
+// Floor division by a positive divisor (Rust div_euclid there).
+WORM_FN i128 floor_div128(i128 a, i128 b) {
+    const i128 q = a / b;
+    return a % b != 0 && a < 0 ? q - 1 : q;
+}
+// registry.rs Kind::Spot equity at `price` quote atoms a lot: the quote atoms plus the base units' worth, rounded down;
+// false where the reference returns None (unrepresentable).
+WORM_FN bool spot_equity(const SpotTerms &s, Funded row, int64_t price, int64_t &equity) {
+    if (row.net_lots == 0) {
+        equity = row.collateral;
+        return true;
+    }
+    const i128 v = i128(row.collateral) + floor_div128(i128(row.net_lots) * i128(price), i128(s.lot));
+    if (!fits_i64(v))
+        return false;
+    equity = int64_t(v);
+    return true;
+}
 
 // ---- staging (staging.rs) ----
 struct StagedPart {
@@ -575,11 +609,21 @@ WORM_FN bool marked_equity(Funded row, uint16_t mark, bool present, int64_t &equ
     }
     if (!present)
         return false;
-    const i128 v = i128(row.collateral) + i128(row.net_lots) * i128(mark) * i128(CO_K);
+    const i128 v = i128(row.collateral) + i128(row.net_lots) * i128(mark) * i128(WORM_TICK_K(row.k));
     if (!fits_i64(v))
         return false;
     equity = int64_t(v);
     return true;
+}
+// The same on a spot section (registry.rs Kind::Spot equity at the bank's mark).
+WORM_FN bool spot_marked_equity(const SpotTerms &s, Funded row, uint16_t mark, bool present, int64_t &equity) {
+    if (row.net_lots == 0) {
+        equity = row.collateral;
+        return true;
+    }
+    if (!present)
+        return false;
+    return spot_equity(s, row, s.lo + int64_t(mark) * s.step, equity);
 }
 
 // Kind 19: parse and stage one datagram.
@@ -644,9 +688,11 @@ COREB_FN bool image_valid(const uint8_t *img, uint32_t len, const WormHeader &h,
 // checked after the chain walk (where the reference assembles).
 // The verifier's per-word scratch is taken from the blob arena's free tail.
 // `live_orders`: the sub-account's resting orders at this position, which must be none (registry.rs
-// SubAccountBusy: the worm's ownership index starts empty).
-COREB_FN Outcome register_worm(Bank &b, Blobs &blobs, uint32_t signer, const uint8_t body[64],
-                              Funded row, uint32_t live_orders, uint64_t *worm_id, uint32_t *parts) {
+// SubAccountBusy: the worm's ownership index starts empty). `marked(row, equity)`: the row's equity at the bank's
+// mark as the market's kind values it (false: no mark, or unrepresentable).
+template <class E>
+WORM_FN Outcome register_with(Bank &b, Blobs &blobs, uint32_t signer, const uint8_t body[64], Funded row,
+                              uint32_t live_orders, uint64_t *worm_id, uint32_t *parts, E marked) {
     const uint8_t *head;
     uint32_t sub;
     if (!parse_register(body, head, sub))
@@ -691,7 +737,7 @@ COREB_FN Outcome register_worm(Bank &b, Blobs &blobs, uint32_t signer, const uin
     if ((funded ? b.funds[fat].available : 0) < h.staked_amba)
         return refused(R_INSUFFICIENT_STAKE);
     int64_t equity;
-    if (!marked_equity(row, b.mark, b.mark_present, equity))
+    if (!marked(row, equity))
         return refused(R_NO_MARK);
     if (h.peak_equity != equity)
         return refused(R_EQUITY_MISMATCH);
@@ -739,6 +785,20 @@ COREB_FN Outcome register_worm(Bank &b, Blobs &blobs, uint32_t signer, const uin
     if (parts)
         *parts = count;
     return applied();
+}
+// On a futures market (registry.rs Kind::Futures: marked_equity).
+COREB_FN Outcome register_worm(Bank &b, Blobs &blobs, uint32_t signer, const uint8_t body[64],
+                              Funded row, uint32_t live_orders, uint64_t *worm_id, uint32_t *parts) {
+    return register_with(b, blobs, signer, body, row, live_orders, worm_id, parts,
+                         [&b](Funded r, int64_t &equity) { return marked_equity(r, b.mark, b.mark_present, equity); });
+}
+// On a spot section (registry.rs Kind::Spot): the row's base units valued at the mark's cost.
+COREB_FN Outcome register_worm(Bank &b, Blobs &blobs, uint32_t signer, const uint8_t body[64], Funded row,
+                              uint32_t live_orders, uint64_t *worm_id, uint32_t *parts, const SpotTerms &spot) {
+    return register_with(b, blobs, signer, body, row, live_orders, worm_id, parts,
+                         [&b, &spot](Funded r, int64_t &equity) {
+                             return spot_marked_equity(spot, r, b.mark, b.mark_present, equity);
+                         });
 }
 
 // The owner-level CONTROL ops (worm_id 0, the root: parse_control), registry.rs Bank::control's first arms.

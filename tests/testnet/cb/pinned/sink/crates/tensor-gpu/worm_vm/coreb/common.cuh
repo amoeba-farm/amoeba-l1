@@ -58,6 +58,11 @@ constexpr uint64_t USDC = 1000000ull;
 
 // Core B's tick grid (tc.cuh TICKS, CO_K, CO_TOP).
 constexpr int64_t CO_K = 2000;
+#if TC_RELIST
+#define WORM_TICK_K(x) (x)
+#else
+#define WORM_TICK_K(x) CO_K
+#endif
 constexpr int64_t CO_TOP = 1023;
 constexpr uint16_t TICK_MIN = 1;
 constexpr uint16_t TICK_MAX = 1022;

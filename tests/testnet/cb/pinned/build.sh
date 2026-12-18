@@ -49,6 +49,7 @@
 #                                build: every deposit is UNKNOWN_OP and the sink refuses an opening with the
 #                                faucet flag); 1 compiles it in (dev and tests ask for it). Given to both
 #                                cubins (only the sink executes cash).
+#   TC_RANGES=0|1                Authenticate capped limits, execute ranges in the funded sink, and set TC_TERM_RANGES.
 #   TC_OPEN_CLIENTS=0|1          any client (tensor/release/docs/building.md 2.4): 1 builds the ordering
 #                                cubin's leader to take API requests from any source address and answer each
 #                                at the address it came from, and sets TC_TERM_OPEN_CLIENTS=1 in the bundle's
@@ -77,6 +78,8 @@
 #   SINK_EXTRA_FLAGS with -DTC_SPOT=1  the AMBA/USDC spot market's sink (TC_SPOT): the engine's switches (TC_ENGINE,
 #                                TC_INDEX_PAR, TC_CO_*, and the two that need them) are dropped from the recorded
 #                                arguments, so it matches on the S5a walk (a development build: EXPECT=none).
+#   SINK_EXTRA_FLAGS with -DTC_UNIFIED=1  the unified engine's sink (TC_UNIFIED): the same switches dropped, its
+#                                sections on the scalar S5a walk until the lanes are ported (EXPECT=none).
 #   TC_CUDA_ARCH=sm_NN           the cards' SASS target for the ordering, sink, key-holder and ingress cubins
 #                                (default sm_86, the RTX 3060/3090 the pinned hashes were made for; e.g. sm_89 for
 #                                RTX 4080/4090). Any other value is a development build (EXPECT=none) and is
@@ -132,6 +135,16 @@ if [[ -n ${TC_TEST_FAUCET:-} ]]; then
   [[ $TC_TEST_FAUCET == 0 || $TC_TEST_FAUCET == 1 ]] || { echo "TC_TEST_FAUCET is 0 or 1" >&2; exit 2; }
   traffic+=" -DTC_TEST_FAUCET=$TC_TEST_FAUCET"
 fi
+ranges=0
+if [[ -n ${TC_RANGES:-} ]]; then
+  [[ $TC_RANGES == 0 || $TC_RANGES == 1 ]] || { echo "TC_RANGES is 0 or 1" >&2; exit 2; }
+  ranges=$TC_RANGES
+  if [[ $ranges == 1 ]]; then
+    traffic+=" -DTC_RANGES=1"
+    if [[ -n ${PINNED_REUSE:-} ]]; then PINNED_BUILD=" ${PINNED_BUILD:-} sink ordering"; fi
+    SINK_EXTRA_ENTRIES="${SINK_EXTRA_ENTRIES:+$SINK_EXTRA_ENTRIES,}tc_live_sink_ranges,tc_live_sink_rg_paths"
+  fi
+fi
 
 open_clients=0
 if [[ -n ${TC_OPEN_CLIENTS:-} ]]; then
@@ -169,6 +182,14 @@ if [[ -n ${TC_ORACLE_CASH:-} ]]; then
   fi
 fi
 
+# The ordering module does not execute futures. Keep these switches sink-local.
+if [[ ${TC_RELIST:-0} == 1 ]]; then
+  SINK_EXTRA_FLAGS="${SINK_EXTRA_FLAGS:-} -DTC_RELIST=1"
+  SINK_EXTRA_ENTRIES="${SINK_EXTRA_ENTRIES:+$SINK_EXTRA_ENTRIES,}tc_live_sink_relist_end_fields"
+fi
+if [[ -n ${TC_COMPACT_STACK:-} ]]; then
+  SINK_EXTRA_FLAGS="${SINK_EXTRA_FLAGS:-} -DTC_COMPACT_STACK=$TC_COMPACT_STACK"
+fi
 market_transfer=${TC_MARKET_TRANSFER:-0}
 case "$market_transfer" in
   1)
@@ -382,17 +403,29 @@ if flags:
     extra = flags.split()
     if any(arg.startswith("-Xptxas=-O") for arg in extra):
         out = [arg for arg in out if not arg.startswith("-Xptxas=-O")]
-    if "-DTC_SPOT=1" in extra:
+    if "-DTC_SPOT=1" in extra or "-DTC_UNIFIED=1" in extra:
         # The spot market (TC_SPOT; docs/markets.md): its sink matches on the S5a
         # walk, so the engine and the futures' margin machinery built on it are left out (each refuses TC_SPOT until
         # ported: engine/window.cuh, contested.cuh, tc/switches_core_b.cuh), with the two switches that need them.
+        # The unified engine (TC_UNIFIED; the unified contract section 14) the same way: its
+        # sections run on the scalar S5a walk until the lanes are ported (slice U3).
         strip = ("-DTC_ENGINE", "-DTC_ENGINE_RESIDENT", "-DTC_INDEX_PAR", "-DTC_CB_EXEC_OPENING_MAP",
                  "-DTC_CB_EXEC_OVERLAP_AUTH_MATCH", "-DTC_PACKED_PENDING_REPLACE")
+        if "-DTC_UNIFIED=1" in extra:
+            # The unified engine's state root is the engine root from its kept trees (commitment/unified.cuh, through
+            # auth::commitment_kept): the market's grid root accelerations over MarketState are left out too.
+            strip += ("-DTC_BOOK_ROOT_GRID", "-DTC_CB_GRID_C2_PRICE", "-DTC_CB_DISJOINT_ROOT_FORESTS",
+                      "-DTC_CB_PARALLEL_KEPT_SLOTS")
         out = [arg for arg in out if arg.split("=")[0] not in strip and not arg.startswith("-DTC_CO_")]
         extra = [arg for arg in extra if arg.split("=")[0] not in strip and not arg.startswith("-DTC_CO_")]
         # The engine's own kernels (engine/five_stack.cuh, bilateral_tick.cuh) are not in such a sink: the driver calls
         # them only with TC_TERM_LIVE_FIVE_STACK or TC_TERM_LIVE_BILATERAL set, which a spot profile leaves unset.
         gone = {"tc_stack_enable", "tc_stack_engagement", "tc_bilateral_control", "tc_bilateral_stats"}
+        if "-DTC_UNIFIED=1" in extra:
+            # TC_CB_PARALLEL_KEPT_SLOTS is stripped above, and with it its counter kernel: the driver runs it only with
+            # TC_TERM_TEST_KEPT_SLOT_STATS=1, which production's profiles keep off. ptxas refuses an --entries name
+            # the module does not define (the first card run of the unified bundle, 10 December).
+            gone.add("tc_live_kept_slot_stats")
         out = ["--entries=" + ",".join(n for n in arg[len("--entries="):].split(",") if n not in gone)
                if arg.startswith("--entries=") else arg for arg in out]
     at = out.index(f"{here}/sink/tests/core_b_live_sink.cu")
@@ -508,11 +541,16 @@ PY
   fi
   spot=0
   [[ " ${SINK_EXTRA_FLAGS:-} " == *' -DTC_SPOT=1 '* ]] && spot=1
+  unified=0
+  [[ " ${SINK_EXTRA_FLAGS:-} " == *' -DTC_UNIFIED=1 '* ]] && unified=1
   python3 -I - "$out/profile.json" "$open_clients" "$row_proofs" "${TC_MARKET_ORDERS:-}" "$arch" "$credit" \
-    "$oracle_cash" "$market_transfer" "${MAX_TRANSFER_MARKETS:-0}" "$spot" <<'PY'
+    "$oracle_cash" "$market_transfer" "${MAX_TRANSFER_MARKETS:-0}" "$spot" "${TC_RELIST:-0}" "$ranges" "$unified" <<'PY'
 import json, sys
-profile, open_clients, row_proofs, orders, arch, credit, oracle_cash, transfer, capacity, spot = sys.argv[1:]
+profile, open_clients, row_proofs, orders, arch, credit, oracle_cash, transfer, capacity, spot, relist, ranges, unified = sys.argv[1:]
 data = json.load(open(profile))
+if relist == "1":
+    data["environment"]["TC_TERM_RELIST"] = "1"
+    data["environment"]["TC_STACK_BYTES"] = "fit"
 data["market_transfer"] = int(transfer)
 data["environment"]["TC_TERM_MARKET_TRANSFER"] = transfer
 if transfer == "1":
@@ -533,6 +571,8 @@ if open_clients == "1" or "TC_TERM_OPEN_CLIENTS" in data["environment"]:
     data["environment"]["TC_TERM_OPEN_CLIENTS"] = open_clients  # the driver's half of the build's switch
 if row_proofs == "1" or "TC_TERM_ROW_PROOFS" in data["environment"]:
     data["environment"]["TC_TERM_ROW_PROOFS"] = row_proofs      # the driver's and the gateway's half
+if ranges == "1":
+    data["environment"]["TC_TERM_RANGES"] = "1"
 if orders:
     data["environment"]["TC_MARKET_ORDERS"] = orders  # the book's slots: the driver's and the gateway's capacity
 if spot == "1":
@@ -553,6 +593,26 @@ if spot == "1":
     # - the leader's API source ring: 32 slots (the range ring's least; each up to a range's 2 MiB arena).
     # The client role's stack is every bundle's (TC_STACK_BYTES_CLIENT=fit, pinned/bundle/profile.json).
     data["environment"].update(TC_STACK_BYTES="9472", TC_TERM_API_RX_CAPACITY="16384", TC_TERM_API_SOURCE_SLOTS="32")
+if unified == "1":
+    # The unified engine's sink (TC_UNIFIED; the unified contract section 14): no futures
+    # engine either, so none of its modes. At step A it is the AMBA market's pipeline in the spot bundle's place
+    # (contract section 18), so it takes the spot bundle's card memory (the stack at the same deepest frame, the
+    # leader's API rings), and the driver and the replay take the engine's sizes from its flags.
+    data["unified"] = 1
+    for name in ("TC_TERM_LIVE_FIVE_STACK", "TC_TERM_LIVE_BILATERAL"):
+        data["environment"].pop(name, None)
+    data["environment"].update(TC_STACK_BYTES="9472", TC_TERM_API_RX_CAPACITY="16384", TC_TERM_API_SOURCE_SLOTS="32")
+    import os, re
+    flags = os.environ.get("SINK_EXTRA_FLAGS", "")
+    for define, name in (("TC_UNIFIED_SECTIONS", "TC_TERM_UNIFIED_SECTIONS"),
+                         ("TC_UNIFIED_FUTURE_SLOTS", "TC_TERM_UNIFIED_FUTURE_SLOTS")):
+        found = re.findall(r"-D" + define + r"=(\d+)", flags)
+        if found:
+            data["environment"][name] = found[-1]
+    # The spot house (contract 21, TC_UNIFIED_SPOT_HOUSE): the 35-word section header the driver, the replay and the
+    # gateway read (unified_state.spot_house).
+    if re.findall(r"-DTC_UNIFIED_SPOT_HOUSE=1\b", flags):
+        data["environment"]["TC_TERM_UNIFIED_SPOT_HOUSE"] = "1"
 open(profile, "w").write(json.dumps(data, indent=2) + "\n")
 PY
   mv "$out/build" "$work/build"

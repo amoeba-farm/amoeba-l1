@@ -57,6 +57,38 @@ static __device__ __noinline__ bool worm_vm_placed(State<R,S,H>& s, uint64_t tic
   }
   return true;
 }
+#if TC_UNIFIED_WORM_VM
+// A unified chain's tick placements (worm/worm_vm_unified.cuh; docs/worm.md 6.8): the TICK at
+// chain position `tick` is the bank section's position `section` (its tick id), and its j-th placed order rests in the
+// section's book at `section` + j. Each takes chain position tick + j (its receipt, unsigned, root 2, and its leaf in the
+// node), its result's head names the section's position as every unified outcome does (contract 14.1), and its leaf is
+// coreb placement_leaf(section, j): placement_request(section, j) under head(section + j, CONTROL_STATUS, filled
+// WORM_TICK, rested j), so a replay that holds the section's book finds each placement by its own position.
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ bool worm_uni_placed(State<R,S,H>& s, uint64_t tick, uint64_t section, uint32_t n) {
+  if (n > tc_worm::coreb::PENDING || n > H || tick + n < tick || tick + n > s.market.executed || section + n < section)
+    return false;
+  for (uint32_t j = 1; j <= n; ++j) {
+    const uint64_t position = tick + j;
+    auto& kept = s.receipts[(position - 1) % H];
+    kept = {}; kept.root = 2u;
+    if (s.receipt_count < H) ++s.receipt_count;
+    Result& r = kept.result;
+    r = {}; r.kind = WORM_TICK; r.position = position;
+    auto& out = r.trade;
+    out.position = section + j; out.status = CONTROL_STATUS; out.filled = WORM_TICK; out.rested = j;
+#ifdef TC_BREAK_UWA_PLACE_CHAIN
+    out.position = position;   // Broken build: the chain's positions in place of the section's.
+    tc_worm::coreb::placement_request(tick, j, kept.request);
+#else
+    tc_worm::coreb::placement_request(section, j, kept.request);
+#endif
+    if (!merkle::b::event_leaf(kept.request, nullptr, 0, &out, merkle::b::RUNTIME_LEAF, out.digest)) return false;
+    for (unsigned i = 0; i < 32; ++i) r.history[i] = s.history[i] = out.digest[i];
+  }
+  return true;
+}
+#endif
 #endif
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& genesis, Result& result) {
@@ -79,11 +111,19 @@ static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& ge
 #if TC_WORM_VM
   // A v2 event's leaf binds the bank's manifest head after it (worm_vm_auth.cuh worm_vm_leaf; a tick's, after the
   // whole tick: its placements follow it below).
+#if TC_UNIFIED_WORM_VM
+  // A unified chain: every v2 event's leaf was formed by the engine where it ran (tc/unified_worm.cuh worm_close), its
+  // outcome's position the bank section's (contract 14.1), the result's the chain's.
+  if (worm_vm_kind(result.kind)) {
+    if (!result.trade.position) return false;
+  } else
+#else
   if (result.kind == WORM_UPLOAD_PART || result.kind == WORM_TICK || result.kind == WORM_FUND) {
     if (result.trade.position != result.position) return false;
   } else if (result.kind == WORM_REGISTER || result.kind == WORM_CONTROL) {
     if (!worm_vm_leaf(s.worm_vm, kept.request, result, result.trade.rested)) return false;   // its code: apply_worm_vm_signed
   } else
+#endif
 #endif
 #if TC_COLLATERAL
   // A cash request's leaf was formed where it ran (tc::apply_event), as a trade's.
@@ -92,7 +132,7 @@ static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& ge
 #if TC_MARKET_TRANSFER
       result.kind == 13u ||
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
       result.kind == 23u /* a spot market's observed AMBA: bridge_chain.cuh, as kind 12 */ ||
 #endif
       result.kind == 12u /* bridge_chain::DEPOSIT_KIND */) {
@@ -103,13 +143,22 @@ static __device__ __noinline__ bool record(State<R,S,H>& s, const Genesis<R>& ge
 #else
   if (result.kind == TRADE) {
 #endif
+#if !TC_UNIFIED
+    // (The unified engine: the outcome's position is its section's, the result's the chain's: contract 14.1.)
     if (result.trade.position != result.position) return false;
+#endif
   } else if (!control_leaf(result, kept.request)) return false;
   for (unsigned i = 0; i < 32; ++i) result.history[i] = s.history[i] = result.trade.digest[i];
   kept.result = result;
 #if TC_WORM_VM
   // An applied tick's code (rested) is its placement count: their positions follow its own.
+#if TC_UNIFIED_WORM_VM
+  // (A unified chain: the placements' chain positions follow the TICK's, their book positions the section's.)
+  if (result.kind == WORM_TICK && !worm_uni_placed(s, result.position, result.trade.position, result.trade.rested))
+    return false;
+#else
   if (result.kind == WORM_TICK && !worm_vm_placed(s, result.position, result.trade.rested)) return false;
+#endif
 #endif
   return true;
 }
@@ -165,7 +214,10 @@ static __device__ __noinline__ bool node_events(const State<R,S,H>& s, const Gen
   }
   merkle::transcript_tree(fold, tree);
 #endif
-#if defined(TC_BREAK_B_NODE_FIRST_UNBOUND)
+#if TC_UNIFIED
+  // The chain's market id (contract 14.1), where a single market's chain names its market.
+  merkle::b::node_events_root(genesis.id, s.chain, parent_position + 1, executed - parent_position, tree, out);
+#elif defined(TC_BREAK_B_NODE_FIRST_UNBOUND)
   merkle::b::node_events_root(genesis.id, s.market.market, 1, executed - parent_position, tree, out);
 #elif defined(TC_BREAK_B_NODE_COUNT_UNBOUND)
   merkle::b::node_events_root(genesis.id, s.market.market, parent_position + 1, 0, tree, out);
@@ -180,6 +232,60 @@ static __device__ __noinline__ bool node_events(const State<R,S,H>& s, const Gen
 // view (the actor's serial, bumped every time). Never committed. The kept trees
 // that followed the state still follow it under the new tag.
 TC_CONST char VERSION_DOMAIN[32] = "amoeba/tensor/kept-version/b1";
+#if TC_UNIFIED
+// The unified engine's kept trees (commitment/unified.cuh) follow a run of events through one Touched (the U2 note:
+// marked once, never cleared per event). The rule: while marks_open, the trees describe the state at marks_since
+// (named (version, marks_since)) and `marks` holds everything every event since then wrote; every change of the engine
+// goes through uni::apply_request, apply_import or place with unified_marks(s) as its Touched (null while closed: the
+// trees then no longer follow and the next root rebuilds them whole). unified_marks_close marks them into the trees
+// (only when they still describe the state at marks_since) and names them for the state as it stands;
+// unified_marks_open starts the next run (after a root, with the trees named for this state).
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN uni::Touched* unified_marks(State<R,S,H>& s) { return s.marks_open ? &s.marks : nullptr; }
+// Whether the run's marks go into the trees at its close: the trees still describe the state at marks_since.
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN bool unified_marks_due(const State<R,S,H>& s) {
+  if (!s.marks_open || !s.kept.named || s.kept.executed != s.marks_since) return false;
+  bool same = true;
+  for (int i = 0; i < 32; ++i) same = same && s.kept.tag[i] == s.market.digest[i];
+  return same;
+}
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ void unified_marks_close(State<R,S,H>& s) {
+  if (unified_marks_due(s)) { uni::kept_mark(s.kept, &s.market, s.marks); uni::kept_name(s.kept, &s.market, s.market.digest); }
+  s.marks_open = 0;
+}
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ void unified_marks_open(State<R,S,H>& s) {
+  s.marks_open = 0;
+  if (!uni::kept_follows(s.kept, &s.market, s.market.digest)) return;
+  uni::touched_clear(&s.marks);
+  s.marks_since = s.market.executed;
+  s.marks_open = 1;
+}
+// The engine changed by something that told the trees nothing (an opening, a recovery): they are rebuilt whole.
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN void unified_marks_drop(State<R,S,H>& s) { s.marks_open = 0; uni::kept_reset(s.kept); }
+template<uint32_t R, uint32_t S, uint32_t H>
+static __device__ __noinline__ void set_version(State<R,S,H>& s, const uint8_t* node, uint64_t serial) {
+  // The marks so far go into the trees under the old tag first; the trees that followed the state follow it under
+  // the new tag, as set_version's rule is for a market's.
+  unified_marks_close(s);
+  const bool follows = uni::kept_follows(s.kept, &s.market, s.market.digest);
+  Sha256 h; sha_init(&h); sha_update(&h, VERSION_DOMAIN, 32); sha_update(&h, node, 32);
+  uint8_t* tag = s.market.digest;
+  for (int i = 0; i < 8; ++i) tag[i] = uint8_t(serial >> (8 * i));
+  sha_update(&h, tag, 8); sha_final(&h, tag);
+  if (follows) uni::kept_name(s.kept, &s.market, s.market.digest);
+  unified_marks_open(s);
+}
+#if TC_SETTLEMENT
+template<uint32_t R, uint32_t S, uint32_t H>
+TC_FN void settle_rebase(State<R,S,H>& s) {
+  if (!merkle::equal32(s.settle.tag, s.market.digest)) { s.settle.base = s.market.executed; merkle::copy32(s.settle.tag, s.market.digest); }
+}
+#endif
+#else
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ void set_version(State<R,S,H>& s, const uint8_t* node, uint64_t serial) {
   const bool follows = merkle::kept_follows(s.kept, s.market);
@@ -201,6 +307,7 @@ TC_FN void settle_rebase(State<R,S,H>& s) {
   if (!merkle::equal32(s.settle.tag, s.market.digest)) { s.settle.base = s.market.executed; merkle::copy32(s.settle.tag, s.market.digest); }
 }
 #endif
+#endif  // TC_UNIFIED
 #else
 template<uint32_t R, uint32_t S, uint32_t H>
 TC_FN bool record(State<R,S,H>& s, const Genesis<R>& genesis, Result& result) {
@@ -297,8 +404,18 @@ static __device__ __noinline__ void slots_apply_kept(slots::SlotMarket& s, merkl
 // `kept`: the trees of the state being changed, told what the event wrote.
 // With none the event runs the same and the state's trees stop describing it.
 struct ScalarExecution {
+#if TC_UNIFIED
+  // The unified engine (contract 14.8): a TRADE or CASH request is uni::apply_request's, its writes marked into the
+  // state's run of marks (unified_marks; null: the trees no longer follow, rebuilt at the next root).
+  uni::Touched* marks = nullptr;
+  TC_FN void apply(uni::Engine* engine,const TxVector* tx,Outcome* outcome,const uint8_t* request) {
+    uni::apply_request(engine,tx,outcome,request,marks);
+  }
+#else
   merkle::Kept* kept = nullptr;
-#if TC_MAKER_SLOTS
+#endif
+#if TC_UNIFIED
+#elif TC_MAKER_SLOTS
   // apply_event with the slot changes (slots::apply_slot_trade): last_fill, a filled
   // slot quote leaves its record, the capacity rule, a cancel of a slot quote
   // refused. `market` is the first member of its state's SlotMarket view. The

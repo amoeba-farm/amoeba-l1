@@ -50,6 +50,10 @@ APPLIED = 0
 OP_DEPOSIT, OP_WITHDRAW = 8, 9                        # tc.cuh; CASH requests (kind 9) are root-signed
 OP_ORACLE_IN = 11       # tc.cuh (TC_ORACLE_CASH): collateral into the oracle (docs/oracle.md)
 UNKNOWN_OP = 4
+# A unified chain's worm stake (TC_UNIFIED_WORM_VM; docs/worm.md 6.8): CASH requests 15 STAKE
+# and 16 UNSTAKE, AMBA (side 1) between the row's free AMBA and the bank's funds, the amount in reserved[0]. Only such a
+# chain takes them (service_api.Api.relay refuses them elsewhere; every other chain's parse is MALFORMED).
+OP_WORM_STAKE, OP_WORM_UNSTAKE = 15, 16
 WORM_KINDS = (13, 14)       # WORM, WORM_PLACE (traffic/worm_events.py; 10 OPEN, 11 KEY, 12 the bridge deposit)
 # Worm VM v2 (TC_WORM_VM; pinned/sink/.../protocol/auth_wire.cuh, worm/worm_vm_auth.cuh;
 # docs/worm.md): an account's WORM_UPLOAD_PART (unsigned), WORM_REGISTER (root)
@@ -89,17 +93,41 @@ LEADER_ROW_DOMAIN = b'amoeba/gateway/worm-vm-row/v1'.ljust(32, b'\0')
 LEADER_ROW_WHAT = {WORM_TICK: 'worm-tick'}
 
 
-def leader_row_record(identity, kind, market, code):
-    """The ledger's stand-in for a leader row (LEADER_ROW_DOMAIN): 80 bytes."""
-    return LEADER_ROW_DOMAIN + identity + struct.pack('<IIII', kind, market, 0, code)
+TICK_EXTRA = struct.Struct('<Q32s32s32sIIII')   # time, parent, manifest head, leaf, fills, filled, notional, flags
+TICK_PARENT = 1                                   # flags: the parent hash is known
+
+
+def leader_row_record(identity, kind, market, code, tick=None):
+    """The ledger's stand-in for a leader row (LEADER_ROW_DOMAIN): 80 bytes, then with `tick` (a dict: what the TICK's
+    proof and reply carried, for the replay to run it: service_unified.UnifiedMarket.leader_row) 144 more: its
+    leader-stamped `time`, its `parent` hash (the event leaf before it, None when this gateway does not know it), the
+    proven manifest `head` after it, its own event `leaf`, and the chain's `fills`, `filled` and `notional` (the
+    clearing tick)."""
+    out = LEADER_ROW_DOMAIN + identity + struct.pack('<IIII', kind, market, 0, code)
+    if tick is not None:
+        parent = tick.get('parent')
+        out += TICK_EXTRA.pack(int(tick['time']), parent or bytes(32), tick['head'], tick.get('leaf') or bytes(32),
+                               int(tick['fills']), int(tick['filled']), int(tick['notional']),
+                               TICK_PARENT if parent is not None else 0)
+    return out
 
 
 def parse_leader_row_record(record):
     """(identity, kind, market, code) of a leader row's stand-in, or None for any other bytes."""
-    if len(record) != 80 or record[:32] != LEADER_ROW_DOMAIN:
+    if len(record) not in (80, 80 + TICK_EXTRA.size) or record[:32] != LEADER_ROW_DOMAIN:
         return None
     kind, market, _, code = struct.unpack_from('<IIII', record, 64)
     return (record[32:64], kind, market, code) if kind in WORM_VM_LEADER_KINDS else None
+
+
+def leader_row_tick(record):
+    """A stand-in's tick fields (leader_row_record's `tick`), or None when it carries none (written before 17 December,
+    or by a gateway that had no proof of the TICK)."""
+    if len(record) != 80 + TICK_EXTRA.size:
+        return None
+    time_ms, parent, head, leaf, fills, filled, notional, flags = TICK_EXTRA.unpack_from(record, 80)
+    return dict(time=time_ms, parent=parent if flags & TICK_PARENT else None, head=head, leaf=leaf, fills=fills,
+                filled=filled, notional=notional)
 
 OUTCOME_FIELDS = ('status', 'reason', 'fills', 'filled', 'rested', 'notional')
 ROLLOVER_MARGIN = 16      # ranges kept free at a term's end (each order may take one range at low traffic)
@@ -335,11 +363,11 @@ def verify_certificate(payload, market, chain_id, genesis, keys, weights):
                 receiptRoot=receipt_root.hex()), None
 
 
-def trade_signed(market, genesis, account, session, nonce, op, side, price, qty, target):
+def trade_signed(market, genesis, account, session, nonce, op, side, price, qty, target, pad=0):
     """fixture.trade_signed for an explicit market (the fixture reads one module-wide MARKET)."""
     header = (F.pad32('amoeba/tensor/auth/v1') + genesis + struct.pack('<IIII', F.TRADE, market, account, 0) +
               struct.pack('<QQII', nonce, session, 64, 0))
-    return header + F.TRADE_BODY.pack(0, op, side, 0, market, account, price, qty, 0, nonce, target, 0, 0, 0)
+    return header + F.TRADE_BODY.pack(0, op, side, 0, market, account, price, qty, pad, nonce, target, 0, 0, 0)
 
 
 def grant_signed(market, genesis, account, root_nonce, session_public):
@@ -362,6 +390,15 @@ def cash_signed(market, genesis, account, root_nonce, op, amount, destination=No
     header = (F.pad32('amoeba/tensor/auth/v1') + genesis + struct.pack('<IIII', F.CASH, market, account, 0) +
               struct.pack('<QQII', root_nonce, 0, 64, 0))
     return header + F.TRADE_BODY.pack(0, op, asset, 0, market, account, 0, 0, 0, root_nonce, 0, amount, *words)
+
+
+def move_signed(market, genesis, account, root_nonce, dest, amount, asset=0, tag=0):
+    """MOVE (CASH op 14, a unified chain's: the unified contract 3.3 and 14.8): `amount` of
+    `asset` (its side: 0 USDC, 1 AMBA) from the account's row to slot `dest` (target), reserved[1] the open tag T (0
+    none: shared-usdc section 10's tag, the slot then resolved by auth), signed by the account's root."""
+    header = (F.pad32('amoeba/tensor/auth/v1') + genesis + struct.pack('<IIII', F.CASH, market, account, 0) +
+              struct.pack('<QQII', root_nonce, 0, 64, 0))
+    return header + F.TRADE_BODY.pack(0, 14, asset, 0, market, account, 0, 0, 0, root_nonce, dest, amount, tag, 0)
 
 
 def revoke_signed(market, genesis, account, root_nonce, session):
@@ -434,7 +471,7 @@ def parse_request(request):
     if kind == F.CASH:
         if request[105] == 12:
             BV.parse_transfer_out(request)
-        elif request[105] not in (OP_DEPOSIT, OP_WITHDRAW, OP_ORACLE_IN):
+        elif request[105] not in (OP_DEPOSIT, OP_WITHDRAW, OP_ORACLE_IN, OP_WORM_STAKE, OP_WORM_UNSTAKE):
             raise ValueError('unknown CASH opcode')
     if kind in WORM_VM_CLIENT_KINDS:
         worm_vm_body(kind, request, session, bool(zero or zero2))
@@ -481,6 +518,15 @@ CONTROL_OK, SESSION_NOT_FOUND, NO_FREE_SLOT, GRANT_BEFORE_REVOKE = 0, 1, 2, 3
 NONCE_WINDOW = 64
 OPEN, KEY = 10, 11                       # auth_wire.cuh: accounts that open on the chain
 KEY_PART, PENDING_KEYS, PENDING_WAYS = 449, 4096, 4  # auth_wire.cuh KEY_PART_BYTES, auth.cuh TC_PENDING_KEYS/_WAYS
+
+
+def resendable(request):
+    """Whether the gateway may send `request` again when no reply came (RESEND_AFTER_S): only a request whose copy can
+    never execute twice. A KEY part cannot: it is unsigned, uses no nonce and keeps no result, so the card applies a
+    copy again at a new position (auth/key_open.cuh: "a resent part is applied again"). With shared USDC the replay
+    skips no position, and that copy's row, whose first reply was already committed, held every later row of its
+    market for the rest of the term (unanswered requests, a replay mismatch at the term end)."""
+    return len(request) < 68 or struct.unpack_from('<I', request, 64)[0] != KEY
 MAX_REQUEST_BYTES = F.HEADER_BYTES + 64 + 2 + F.FALCON_SIG_MAX      # auth_wire.cuh: 883
 RELAY_BODY_BYTES = {F.GRANT: 32, F.REVOKE: 0, F.TRADE: 64, F.CASH: 64, OPEN: 32, KEY: 32 + KEY_PART, F.GRANT_KEYED: 64,
                     F.ROOT_CHANGE: 64, F.OPEN_PAIR: 64,          # SLH_PART's follows its piece index

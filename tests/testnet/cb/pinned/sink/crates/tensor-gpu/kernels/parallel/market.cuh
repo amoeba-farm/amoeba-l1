@@ -10,6 +10,9 @@ struct MarketMetrics {
   uint64_t local, contested, possible_crossers, actual_crossers, fills;
   uint32_t fallback, error;
 };
+#if !TC_UNIFIED
+// (TC_UNIFIED: a market's parallel window over MarketState; the unified engine runs its sections on the scalar walk
+// until slice U3 ports the lanes.)
 // Collective typed copy: each array element has one writer, with no integer
 // pointer aliasing of the enclosing state. Caller supplies the following barrier.
 template<typename Group=BlockGroup>
@@ -19,7 +22,15 @@ TC_FN void copy_market(const MarketState& from,MarketState& to,Group group={}) {
   for(unsigned i=group.rank();i<32;i+=group.size())to.digest[i]=from.digest[i];
   for(unsigned i=group.rank();i<2*TICKS;i+=group.size())to.levels[i/TICKS][i%TICKS]=from.levels[i/TICKS][i%TICKS];
   for(unsigned i=group.rank();i<ORDERS;i+=group.size()){to.orders[i]=from.orders[i];group.worked();}
+#if TC_RANGES
+  for(unsigned i=group.rank();i<TICKS;i+=group.size())to.pool_slope[i]=from.pool_slope[i];
+  for(unsigned i=group.rank();i<ORDERS;i+=group.size())to.order_range[i]=from.order_range[i];
+#endif
   for(unsigned i=group.rank();i<ACCOUNTS;i+=group.size()){to.accounts[i]=from.accounts[i];
+#if TC_RANGES
+    for (unsigned j=0;j<8;++j) to.claims[i][j]=from.claims[i][j];
+    to.prem[i]=from.prem[i];
+#endif
 #if TC_HAS_BALANCE_PREFLIGHT
     to.preflight.projected[i]=from.preflight.projected[i];to.preflight.touched[i]=from.preflight.touched[i];
     to.preflight.marked[i]=from.preflight.marked[i];
@@ -31,6 +42,16 @@ TC_FN void copy_market(const MarketState& from,MarketState& to,Group group={}) {
     to.grid_step=from.grid_step;to.grid_lot=from.grid_lot;to.test_faucet=from.test_faucet;to.co_pad=from.co_pad;
     for(int i=0;i<2;++i){to.roll_lots[i]=from.roll_lots[i];to.roll_ticks[i]=from.roll_ticks[i];}}
 #else
+#if TC_RANGES
+  if (!group.rank()) {
+    to.rterms = from.rterms; to.pool_wg_net = from.pool_wg_net;
+    to.pool_pay_at_0 = from.pool_pay_at_0; to.pool_e_bound = from.pool_e_bound;
+    to.ranged = from.ranged; to.ranged_resting = from.ranged_resting;
+  }
+#endif
+#if TC_RELIST
+  if(!group.rank()){to.k=from.k;to.k_pad=0;}
+#endif
   if(!group.rank()){to.total_collateral=from.total_collateral;to.test_faucet=from.test_faucet;to.co_pad=from.co_pad;}
 #endif
 #if TC_CREDIT
@@ -253,4 +274,5 @@ __device__ __noinline__ bool market_window(const MarketState& initial,const TxVe
   group.sync();
   return !work.metrics.error;
 }
+#endif  // !TC_UNIFIED
 } // namespace tc::parallel

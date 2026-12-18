@@ -31,7 +31,11 @@ that does not fit is refused as `Overflow`, the same on every validator built al
   of a market. Appending never moves a referenced byte; a discarded bank only leaves
   unreferenced bytes behind. `{uint8_t *bytes; uint64_t used, capacity;}`.
 - `Funded {int64_t net_lots, collateral;}`; `CbOrder {uint64_t position; uint32_t account;
-  uint8_t side; uint16_t tick; uint32_t remaining;}`.
+  uint8_t side; uint16_t tick; uint32_t remaining;}`. (The pinned sink's builds add `Funded::k`
+  under `TC_RELIST` and `CbOrder::range` under `TC_RANGES`; the canonical headers carry the same
+  guarded fields, so `scripts/worm_vm_pinned_sync.sh` copies them as they are.)
+- `SpotTerms {int64_t lo, step, lot; uint32_t house; uint8_t has_house; int64_t bid_max, ask_min;}`:
+  a spot section's grid and house (below). Never in a bank, a record or a commitment.
 - `Outcome {uint8_t cls, code;}`: class 0 applied/staged, 1 malformed, 2 refused; codes as
   `bundle.rs` (`malformed_code`, `refusal_code`, `tick_refusal_code`). Class 3 (this port
   only) is node provisioning: the blob or state arena, or a placement the market refused
@@ -43,6 +47,7 @@ The tick (its placements included) and PAUSE's cancel-all read and write the enc
 market only through `M`:
 
 ```cpp
+K        kind() const;                // by value: FuturesKind{} or SpotKind{terms} (below)
 uint64_t executed() const;            void set_executed(uint64_t);
 Funded   row(uint32_t account) const; void set_row(uint32_t account, Funded);
 uint32_t live() const;                uint32_t capacity() const;   // order pool
@@ -55,6 +60,30 @@ bool     append(const CbOrder &);         // rest at its level's tail; false: po
 // each_unit(u, f) visiting part u's live orders; every live order in exactly one part.
 uint32_t units() const;               template<class F> void each_unit(uint32_t u, F f) const;
 ```
+
+### The market's kind (docs/worm.md 6.8, registry.rs `Kind`)
+
+`M::kind()` says what the tick's prices, funded views, funding test and fills mean. The tick
+stashes it in `Work` at prepare (`kind.stash(w)`; `Work::spot`, scratch) and reads it through the
+kind type's static functions, so the phases need no other argument and settle sees prepare's terms
+(the caller must not change the market between the phases, as before).
+
+| | `FuturesKind` (every futures market) | `SpotKind{SpotTerms}` (a spot section) |
+|---|---|---|
+| price of tick t | `t x CO_K` (`t x k` under `TC_RELIST`) | `lo + t x step` |
+| a VM limit is on the grid | `price % CO_K == 0` | `price >= lo && (price - lo) % step == 0` |
+| `position_lots` (and the auction's position) | `net_lots` | `floor(net_lots / lot)` |
+| equity at the mark | `collateral + net_lots x mark_atoms` | `collateral + floor(net_lots x mark_atoms / lot)` |
+| the view's `collateral` | `collateral` | the equity |
+| a PLACE/MODIFY and the settled book funded | `co_free(net_lots, collateral, agg) >= 0` | `collateral >= lo x bid_lots + step x bid_cost && net_lots >= lot x ask_lots` |
+| a fill of n lots for c atoms | `net_lots += n`, `collateral += c` | `net_lots += n x lot`, `collateral += c` |
+| `margin_bps` | 1..=10,000 | 10,000 only (else `InvalidInput`) |
+| staging also refuses | nothing | the house account's (`has_house`, `house`) intents unless POST_ONLY and bids <= `bid_max`, asks >= `ask_min` |
+
+`FuturesKind`'s functions are today's expressions, so a futures build computes exactly what it did
+(the helpers that take the kind as a template argument: `build_snapshot`, `admit`, `stage_intent`,
+`stage_all`, `settle_record`, `clear_lanes`). The bank never holds the kind: `register_worm` takes
+the spot section's terms as an argument (below).
 
 ## Functions
 
@@ -69,7 +98,10 @@ void   set_mark(Bank &, uint16_t tick, bool present);
 Outcome upload(Bank &, const uint8_t *bytes, uint32_t length);
 // Kind 20, after the enclosing authentication verified the signer's current root.
 Outcome register_worm(Bank &, Blobs &, uint32_t signer, const uint8_t body[64], Funded row,
-                      uint64_t *worm_id, uint32_t *parts);
+                      uint32_t live_orders, uint64_t *worm_id, uint32_t *parts);
+// The same on a spot section: the peak equity checked is the row valued at the mark's cost (SpotKind).
+Outcome register_worm(Bank &, Blobs &, uint32_t signer, const uint8_t body[64], Funded row,
+                      uint32_t live_orders, uint64_t *worm_id, uint32_t *parts, const SpotTerms &);
 // Kind 21, after authentication under body[1]'s authority. On an applied PAUSE,
 // *cancel_sub is the sub-account whose live orders the caller cancels with cancel_all.
 Outcome control(Bank &, Blobs &, uint32_t signer, const uint8_t body[64], uint32_t *cancel_sub);
@@ -115,6 +147,9 @@ rows (9 December). `TickRecord` serializes to the WVMCB001 tick record.
 The bank keeps the active subroot (`kept_subroot`, `kept_ok`): `tick_commit` keeps the tick
 record's, `init`, an applied `register_worm` and an applied `control` drop it, and `subroot`
 returns it while kept (the seal reads it at every state root). It is never serialized.
+
+WVMCB001's op 17 (SPOT) switches the replayed market to a spot section (and back at RESET):
+`coreb_selftest.cu` then runs every phase through `AsSpot`, the same market with `SpotKind`.
 
 `coreb_selftest.cu --lanes N`, `--compare K` and `--synthetic T` check the lanes against
 WVMCB001 and against the one-thread phases (host threads as lanes); `--gpu --lanes` runs them

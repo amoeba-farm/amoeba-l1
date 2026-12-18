@@ -12,9 +12,16 @@ TC_FN EdgeSignature bind_edge_signature(const uint8_t* bytes, uint32_t length) {
 
   auth::Parsed parsed;
   const auto& genesis_roots = roots_ref();
+#if TC_UNIFIED_INGRESS
+  // The unified chain (contract 14.1): a request's market names a section (any nonzero); the chain id binds the chain.
+  if (!auth::parse(bytes, length, parsed) || parsed.kind != auth::TRADE ||
+      !auth::equal(bytes + 32, auth::signing_chain(genesis_roots.id), 32) || !parsed.market ||
+      parsed.account >= sizeof(genesis_roots.keys) / sizeof(genesis_roots.keys[0])) return {};
+#else
   if (!auth::parse(bytes, length, parsed) || parsed.kind != auth::TRADE ||
       !auth::equal(bytes + 32, auth::signing_chain(genesis_roots.id), 32) || parsed.market != MARKET ||
       parsed.account >= sizeof(genesis_roots.keys) / sizeof(genesis_roots.keys[0])) return {};
+#endif
 
   const ia::Key* found = ia::lookup(*ingress_keys, parsed.account, parsed.session);
 #if TC_CB_LAZY_KEY_TABLES

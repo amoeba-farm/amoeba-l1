@@ -29,9 +29,33 @@ def optional_listener(bodies, args, gpu, store):
     return Live(bodies, args, gpu, store, path) if path and args.role in roles else bodies
 
 
+def market_word_count(manifest, market_cap, values):
+    """The book readback's market words: a futures market's 4 x (1 + accounts + live), a TC_SPOT market's
+    spot_state.market_words, a TC_UNIFIED chain's W (its word 9, contract 14.3: "how many it wrote", 14.9)."""
+    if manifest.get('unified'):
+        return int(values[9])
+    if manifest.get('spot'):   # a TC_SPOT sink's export words (spot_state.words; core_b_spot.cuh export_market)
+        import spot_state
+        return spot_state.market_words(market_cap, values[2])
+    return 4 * (1 + market_cap + values[2])
+def _changed_spans(now, then):
+    """[[start, end), ...] of the byte runs where `now` differs from `then` (equal lengths)."""
+    spans, start = [], None
+    for i, (a, b) in enumerate(zip(now, then)):
+        if a != b and start is None:
+            start = i
+        elif a == b and start is not None:
+            spans.append([start, i])
+            start = None
+    if start is not None:
+        spans.append([start, len(now)])
+    return spans
+
+
 class Live:
     worm = None  # the worm runtime (worm_host.py), set at the end of __init__ when TC_TERM_WORM=1
     worm_stats = None
+    worm_vm_stall = None  # a unified chain's worm stall check (worm_vm_host.py Stall), set in __init__
     oracle_ring = None  # the ring files (oracle_ring.py), when TC_TERM_ORACLE_RING, _CREDIT_RING or _MARK_RING is set
     checkpointer = None
     checkpoint_note = None
@@ -46,8 +70,7 @@ class Live:
         self.exec_worker = None
         self.exec_launch_stats = dict(configured_us=0, signals=0, rechecks=0)
         self.exec_launch_lock = None
-        self.sink.module = Handle()
-        gpu.load(ctypes.byref(self.sink.module), os.fsencode(image))
+        self.sink.module = gpu.claim_module(image)
         self.sink.check_stack()
         self.bilateral_mode=os.environ.get('TC_TERM_LIVE_BILATERAL')
         if self.bilateral_mode is not None:
@@ -219,6 +242,9 @@ class Live:
                 raise
 
         m = bodies.manifest
+        needs_ranges = m.get('capped') is not None or os.environ.get('TC_TERM_RANGES') == '1'
+        if needs_ranges != self.sink.has_function('tc_live_sink_ranges'):
+            raise ValueError('ranges opening disagrees with loaded CUDA module')
         section, group = transfer_opening(m)
         if (bool(group) != self.sink.has_function('tc_live_sink_transfer_recover') or
                 bool(group) != gpu.has_function('tc_term_transfer_profile')):
@@ -247,6 +273,8 @@ class Live:
         econ_ptr = upload(econ)
         group_ptr = upload(group) if group else None
         transfer_args = (U64(len(econ)), group_ptr, U64(len(group))) if group else ()
+        if not group and self.sink.has_function('tc_live_sink_relist_end_fields'):
+            transfer_args = (U64(len(econ)),)
         self.sink.run('tc_live_sink_init', self.box, U32(args.role), pub_ptr, U32(len(public)),
                       gen_ptr, econ_ptr, self.results, *transfer_args)
         if group_ptr is not None:
@@ -487,9 +515,10 @@ class Live:
         from worm_host import assign_slots
         assign_slots(self)
         # Worm VM v2's opening (TC_WORM_VM cubins): the same on every validator, before any range; nothing unless
-        # TC_TERM_WORM_VM_OPEN is set or the opening carries a bank (`worm_vm`, installed by tc_live_sink_init; Slice 3:
-        # then it is checked and the leader's ticks set) (worm_vm_host.py).
-        if os.environ.get('TC_TERM_WORM_VM_OPEN') or m.get('worm_vm'):
+        # TC_TERM_WORM_VM_OPEN is set (a unified chain's engine bank: TC_TERM_UNIFIED_WORM_VM_OPEN) or the opening
+        # carries a bank (`worm_vm`, installed by tc_live_sink_init; Slice 3: then it is checked and the leader's ticks
+        # set) (worm_vm_host.py).
+        if os.environ.get('TC_TERM_WORM_VM_OPEN') or os.environ.get('TC_TERM_UNIFIED_WORM_VM_OPEN') or m.get('worm_vm'):
             from worm_vm_host import open_bank as open_worm_vm
             print(f'worm vm: opened, manifest head {open_worm_vm(self, U32, U64)}', flush=True)
         from worm_vm_host import optional_watch as optional_worm_vm_watch
@@ -498,6 +527,10 @@ class Live:
         # without an opening.
         from worm_vm_host import optional_arm as optional_worm_vm_arm
         self.worm_vm_arm = optional_worm_vm_arm(self, args.role)
+        # A unified chain's engine worm (docs/worm.md 6.8): the card's worm work watched from
+        # host memory, and a stall stops this validator loudly (worm_vm_host.py Stall); None on every other chain.
+        from worm_vm_host import optional_stall as optional_worm_vm_stall
+        self.worm_vm_stall = optional_worm_vm_stall(self)
         if group:
             # Preserve the executed slot rules with this vote holder's bodies. Replay never runs a maker model.
             from bridge_validators import write_whole
@@ -515,8 +548,10 @@ class Live:
         # into the same ring (its credit import rows, op 7), its own PATH.posted.
         # TC_TERM_MARK_RING (service/mark_feed.py): the oracle mark's rows (op 5, OP_ORACLE_PRICE: the worm guard's
         # reference while the book is not two-sided), a third source into the same ring, its own PATH.posted.
+        # TC_TERM_SECTION_RING (service/service_unified.py SectionFeed; contract 14.7): a unified chain's LIST, RETIRE
+        # and ROLL rows, a fourth source into the same ring, its own PATH.posted.
         files = [f for f in (os.environ.get('TC_TERM_ORACLE_RING'), os.environ.get('TC_TERM_CREDIT_RING'),
-                             os.environ.get('TC_TERM_MARK_RING')) if f]
+                             os.environ.get('TC_TERM_MARK_RING'), os.environ.get('TC_TERM_SECTION_RING')) if f]
         ring_file = files[0] if len(files) == 1 else files
         if ring_file:
             from oracle_ring import attach as attach_oracle_ring
@@ -529,6 +564,8 @@ class Live:
         if interval > 0 and args.role < 4:
             try:
                 self.checkpointer = Checkpointer(self, interval)
+                if gpu.endpoint_cleanup is not None:
+                    gpu.endpoint_cleanup.callback(self.checkpointer.close, True)
             except Exception as exc:     # e.g. a layout this driver does not read (ValueError): never stops the term
                 if group:
                     raise RuntimeError('v7 checkpoint initialization failed') from exc
@@ -541,7 +578,9 @@ class Live:
             if args.role == 0:
                 from transfer_public_archive import PublicArchive
                 self.public_archive = PublicArchive(self)
-        report = gpu.vram_report(args.role) if hasattr(gpu, 'vram_report') else None
+                if gpu.endpoint_cleanup is not None:
+                    gpu.endpoint_cleanup.callback(self.public_archive.close, True)
+        report = gpu.vram_report(args.role) if getattr(gpu, '_owns_context', True) and hasattr(gpu, 'vram_report') else None
         if report is not None:      # TC_TERM_VRAM_REPORT=1 (TEST): this validator's card memory once set up
             print(json.dumps(report), flush=True)
 
@@ -598,7 +637,7 @@ class Live:
         a spot market's."""
         return 'oracle_in' in self.manifest and not self.manifest.get('spot')
 
-    def authority_words(self, gpu):
+    def authority_words(self, gpu, values):
         """tc_live_sink_authority's words (export_state's second half), as a ctypes array."""
         transfer = 'marketTransfer' in self.manifest
         self.sink.run('tc_live_sink_authority', self.results, U64(7 if transfer else 2))
@@ -609,6 +648,8 @@ class Live:
             raise RuntimeError('the sink cannot export its carried authority')
         count = 3 + 3 * roots + 9 * sessions + 113 * falcon + 114 * opened + 4 * paired + 4 + (2 if deprecated else 0) + \
             SETTLE_WORDS   # + the settlement record (v4)
+        if self.manifest.get('relist'):
+            count += 6
         if self.credit_export():
             count += CREDIT_WORDS                                                # + the credit line (v5)
         if self.oracle_export():
@@ -625,6 +666,28 @@ class Live:
         gpu.free(authority)
         if transfer and carried[0] != roots:
             raise RuntimeError('transfer authority readback failed')
+        if self.sink.has_function('tc_live_sink_ranges'):
+            from service_state import market_accounts, range_section
+            cap = market_accounts(roots)
+            dense = (U64 * (5 + 8 * cap + values[2]))()
+            block = gpu.alloc(ctypes.sizeof(dense))
+            try:
+                self.sink.run('tc_live_sink_ranges', block)
+                gpu.read(dense, block, ctypes.sizeof(dense))
+            finally:
+                gpu.free(block)
+            pool, sigma, spread, base, exposure = dense[:5]
+            claims = {}
+            for a in range(cap):
+                for slot in range(8):
+                    v = dense[5 + 8 * a + slot]
+                    if v:
+                        claims.setdefault(str(a), []).append([slot, v & 0xffffffff, ctypes.c_int32(v >> 32).value])
+            orders = {str(values[4 + 4 * cap + 4 * i + 1]): pad for i, pad in enumerate(dense[5 + 8 * cap:]) if pad}
+            capped = dict(pool=None if pool == (1 << 64) - 1 else pool, sigma=sigma, spread_bps=spread,
+                          pool_pay_at_0=ctypes.c_int64(base).value, exposure=exposure, claims=claims, order_ranges=orders)
+            trailer = range_section(capped, roots)
+            return (U64 * (count + len(trailer) // 8)).from_buffer_copy(bytes(carried) + trailer)
         return carried
 
     def stop_execution_worker(self):
@@ -840,7 +903,17 @@ class Live:
 
     def book_words(self, market_cap, orders):
         """tc_live_sink_book's words at most: a futures market's 4 x (1 + accounts + orders), a TC_SPOT market's
-        spot_state.market_words (13 + 6 x accounts + 4 x orders)."""
+        spot_state.market_words (13 + 6 x accounts + 4 x orders), a TC_UNIFIED chain's EXPORT_WORDS_MAX (contract 14.9:
+        10 + 6A + 8 DIRECTORY + SECTIONS (30 + 4 ORDERS) + FUTURE_SLOTS x 2A, contract 18; the engine's SECTIONS,
+        DIRECTORY and futures slots from TC_TERM_UNIFIED_SECTIONS, TC_TERM_UNIFIED_DIRECTORY and
+        TC_TERM_UNIFIED_FUTURE_SLOTS, the contract's defaults 8, 256 and one a section when unset)."""
+        if self.manifest.get('unified'):
+            import unified_state
+            future = os.environ.get('TC_TERM_UNIFIED_FUTURE_SLOTS')
+            return unified_state.export_words_max(
+                market_cap, int(os.environ.get('TC_TERM_UNIFIED_DIRECTORY') or unified_state.DIRECTORY_DEFAULT),
+                int(os.environ.get('TC_TERM_UNIFIED_SECTIONS') or unified_state.SECTIONS_DEFAULT), orders,
+                int(future) if future else None)
         if self.manifest.get('spot'):
             import spot_state
             return spot_state.market_words(market_cap, orders)
@@ -850,13 +923,10 @@ class Live:
         """Write this validator's state export (service_state.write_export): the book words `values`
         (tc_live_sink_book, already checked against `last_row`'s state root), then the committed authority."""
         from service_state import write_export
-        market_words = 4 * (1 + market_cap + values[2])
-        if self.manifest.get('spot'):   # a TC_SPOT sink's export words (spot_state.words; core_b_spot.cuh export_market)
-            import spot_state
-            market_words = spot_state.market_words(market_cap, values[2])
+        market_words = market_word_count(self.manifest, market_cap, values)
         if market_words > book_words:
             raise RuntimeError('live CBX resting order count exceeds the exported book')
-        carried = self.authority_words(gpu)
+        carried = self.authority_words(gpu, values)
         # A TC_WORM_VM market's opened v2 bank, last (worm_vm_host.export_words; none otherwise: Slice 3).
         from worm_vm_host import export_words as worm_vm_words
         bank = worm_vm_words(self, gpu)
@@ -867,6 +937,9 @@ class Live:
         if self.manifest.get('spot'):
             from service_state import FORMAT_SPOT
             export_format = FORMAT_SPOT
+        if self.manifest.get('unified'):
+            from service_state import FORMAT_UNIFIED
+            export_format = FORMAT_UNIFIED
         return write_export(self.bodies.store.parent, self.bodies.role,
                             list(values[:market_words]) + list(carried) + bank,
                             self.manifest['genesis'], self.manifest.get('market'), market_cap, last_row,
@@ -893,7 +966,8 @@ class Live:
                        9: 'the signers are below the quorum',
                        10: "this genesis's committee is not the signed next validator set",
                        11: 'an SLH identity signature does not verify', 12: 'the SLH signers are below the quorum',
-                       13: 'a deprecated scheme without the ending committee\'s SLH signatures'}
+                       13: 'a deprecated scheme without the ending committee\'s SLH signatures',
+                       14: 'the adoption record does not match this opening and its proof'}
 
     def check_opening(self, gpu, args):
         """Before anything executes: the sink verifies its opening on the card against the previous term's term-end
@@ -912,6 +986,21 @@ class Live:
         self.end_leaves, self.end_pairs = leaves, pairs
         path = args.funded_corpus / 'opening-proof.bin'
         proof = path.read_bytes() if path.exists() else b''
+        if self.manifest.get('adoption'):
+            # An adoption term (the unified contract 16.4): the record of the spot chain it
+            # adopts, handed to the sink before its check, which wraps the opening's digest with it and checks it.
+            from unified_adopt import record_of
+            record = record_of(self.manifest['adoption'])
+            if not self.sink.has_function('tc_live_sink_adoption'):
+                raise RuntimeError('an adoption term needs a unified sink with tc_live_sink_adoption')
+            rptr = gpu.alloc(len(record))
+            gpu.write(rptr, ctypes.c_char_p(record), len(record))
+            self.sink.run('tc_live_sink_adoption', rptr, U64(len(record)), self.results)
+            gpu.free(rptr)
+            loaded, = self.words(1)
+            print(json.dumps(dict(adoption_record=dict(validator=self.bodies.role, refused=loaded))), flush=True)
+            if loaded:
+                raise RuntimeError(f'the sink refused the adoption record ({loaded})')
         ptr = gpu.alloc(max(8, len(proof)))
         if proof:
             gpu.write(ptr, ctypes.c_char_p(proof), len(proof))
@@ -937,10 +1026,8 @@ class Live:
         before its close; its digest checked), else this committee. None without the check."""
         if self.end_leaves is None:
             return None
-        from service_state import (END_MESSAGE_BYTES, NEXT_BYTES, NEXT_SET_FILE, SET_BYTES, next_buffer, read_next_set,
-                                   write_end_statement)
+        from service_state import END_MESSAGE_BYTES, NEXT_SET_FILE, SET_BYTES, read_next_set, write_end_statement
         self.sink.run('tc_live_sink_root_leaves', self.end_leaves, threads=128, blocks=256)  # an OPEN adds a key
-        fields, out = gpu.alloc(192), gpu.alloc(8 + END_MESSAGE_BYTES + 64)
         # A deprecation this validator's operator asks the next term to start with (service.py: POST
         # /v1/l1/admin/deprecate writes it into the run directory): the card adds it to the set its export hash binds,
         # one way, when the committee has identity keys (tc_live_sink_end_fields).
@@ -969,70 +1056,103 @@ class Live:
                     atomic_write(path, handed.encode())
             section, identities = read_next_set(path, identities=True)
             section = section or b''
-            next_set = gpu.alloc(NEXT_BYTES)
-            if len(section) == SET_BYTES:
-                gpu.write(next_set, ctypes.c_char_p(next_buffer(section, identities)), NEXT_BYTES)
-            elif path.exists():
+            if len(section) != SET_BYTES and path.exists():
                 print(json.dumps(dict(term_end_statement=self.bodies.role, next_validators='unreadable: this committee')), flush=True)
-            args = (self.end_leaves, self.end_pairs, next_set if len(section)==SET_BYTES else U64(0), U32(add), fields)
             approved = os.environ.get('TC_TERM_TRANSFER_ACTIVATION')
-            if approved and 'marketTransfer' in self.manifest:
-                # An activated (v7) chain's registry upgrade (docs/markets.md):
-                # the approved G' adds markets to the running registry G; the card checks it again
-                # (core_b_transfer_activation.cuh upgrade) and signs nothing on a refusal (ok 0).
-                from bridge_validators import group_upgrade, parse_group, board_config, sha
-                public = self._bridge.bridge_public if self._bridge else getattr(self, 'bridge_public', None)
-                group = Path(approved).read_bytes()
-                running = bytes.fromhex(self.manifest['marketTransfer']['group'])
-                registry, config = parse_group(group), board_config()
-                group_upgrade(running, group)
-                if (public is None or not self.sink.has_function('tc_live_sink_upgrade_transfer') or
-                        sha(running).hex() != config.get('transferGroup') or
-                        sha(group).hex() != config.get('transferUpgrade') or
-                        registry['program'].hex() != config['program'] or registry['mint'].hex() != config['mint'] or
-                        registry['keys'][self.bodies.role] != public):
-                    raise ValueError('registry upgrade differs from validator custody, role or bundle')
-                registry_ptr = gpu.alloc(len(group))
-                try:
-                    gpu.write(registry_ptr, ctypes.c_char_p(group), len(group))
-                    self.sink.run('tc_live_sink_upgrade_transfer', *args, registry_ptr, U64(len(group)))
-                finally:
-                    gpu.free(registry_ptr)
-            elif approved:
-                from bridge_validators import term_activation_proofs, parse_group, board_config, sha
-                public = self._bridge.bridge_public if self._bridge else getattr(self, 'bridge_public', None)
-                if 'marketTransfer' in self.manifest or public is None:
-                    raise ValueError('activation requires a base-format predecessor and its validator bridge')
-                group = Path(approved).read_bytes()
-                registry, config = parse_group(group), board_config()
-                if (sha(group).hex() != config.get('transferGroup') or registry['program'].hex() != config['program'] or
-                        registry['mint'].hex() != config['mint'] or registry['keys'][self.bodies.role] != public):
-                    raise ValueError('activation registry differs from validator custody or role')
-                proofs = term_activation_proofs(self.manifest, self.bodies.role)
-                registry_ptr = gpu.alloc(len(group))
-                proof_ptr = gpu.alloc(len(proofs)) if proofs else U64(0)
-                try:
-                    gpu.write(registry_ptr, ctypes.c_char_p(group), len(group))
-                    if proofs:
-                        gpu.write(proof_ptr, ctypes.c_char_p(proofs), len(proofs))
-                    self.sink.run('tc_live_sink_activate_transfer', *args, registry_ptr, U64(len(group)),
-                                  proof_ptr, U64(len(proofs)))
-                finally:
-                    if proofs:
-                        gpu.free(proof_ptr)
-                    gpu.free(registry_ptr)
-            else:
-                self.sink.run('tc_live_sink_end_fields', *args)
-            signed_fields = (ctypes.c_ubyte * 192)()
-            gpu.read(signed_fields, fields, 192)
-            deprecated = struct.unpack_from('<I', bytes(signed_fields), 176)[0]
+            from service_state import requested_relist, relist_words
+            try:
+                proposal = requested_relist(self.manifest)
+            except (ValueError, TypeError, KeyError, OSError) as error:
+                print(json.dumps(dict(term_end_statement=self.bodies.role, signed=False, reason=str(error))), flush=True)
+                return None
+
+            def end_fields(fields, next_set):
+                args = (self.end_leaves, self.end_pairs, next_set, U32(add), fields)
+                if proposal is not None:
+                    if approved:
+                        raise ValueError('cannot change registry and weekly contract in the same term end')
+                    raw = struct.pack('<5Q', *relist_words(proposal))
+                    record = gpu.alloc(len(raw))
+                    try:
+                        gpu.write(record, ctypes.c_char_p(raw), len(raw))
+                        self.sink.run('tc_live_sink_relist_end_fields', *args, record)
+                    finally:
+                        gpu.free(record)
+                elif approved and 'marketTransfer' in self.manifest:
+                    # An activated (v7) chain's registry upgrade (docs/markets.md):
+                    # the approved G' adds markets to the running registry G; the card checks it again
+                    # (core_b_transfer_activation.cuh upgrade) and signs nothing on a refusal (ok 0).
+                    from bridge_validators import group_upgrade, parse_group, board_config, sha
+                    public = self._bridge.bridge_public if self._bridge else getattr(self, 'bridge_public', None)
+                    group = Path(approved).read_bytes()
+                    running = bytes.fromhex(self.manifest['marketTransfer']['group'])
+                    registry, config = parse_group(group), board_config()
+                    group_upgrade(running, group)
+                    if (public is None or not self.sink.has_function('tc_live_sink_upgrade_transfer') or
+                            sha(running).hex() != config.get('transferGroup') or
+                            sha(group).hex() != config.get('transferUpgrade') or
+                            registry['program'].hex() != config['program'] or registry['mint'].hex() != config['mint'] or
+                            registry['keys'][self.bodies.role] != public):
+                        raise ValueError('registry upgrade differs from validator custody, role or bundle')
+                    registry_ptr = gpu.alloc(len(group))
+                    try:
+                        gpu.write(registry_ptr, ctypes.c_char_p(group), len(group))
+                        self.sink.run('tc_live_sink_upgrade_transfer', *args, registry_ptr, U64(len(group)))
+                    finally:
+                        gpu.free(registry_ptr)
+                elif approved:
+                    from bridge_validators import term_activation_proofs, parse_group, board_config, sha
+                    public = self._bridge.bridge_public if self._bridge else getattr(self, 'bridge_public', None)
+                    if 'marketTransfer' in self.manifest or public is None:
+                        raise ValueError('activation requires a base-format predecessor and its validator bridge')
+                    group = Path(approved).read_bytes()
+                    registry, config = parse_group(group), board_config()
+                    if (sha(group).hex() != config.get('transferGroup') or registry['program'].hex() != config['program'] or
+                            registry['mint'].hex() != config['mint'] or registry['keys'][self.bodies.role] != public):
+                        raise ValueError('activation registry differs from validator custody or role')
+                    proofs = term_activation_proofs(self.manifest, self.bodies.role)
+                    registry_ptr = gpu.alloc(len(group))
+                    proof_ptr = gpu.alloc(len(proofs)) if proofs else U64(0)
+                    try:
+                        gpu.write(registry_ptr, ctypes.c_char_p(group), len(group))
+                        if proofs:
+                            gpu.write(proof_ptr, ctypes.c_char_p(proofs), len(proofs))
+                        self.sink.run('tc_live_sink_activate_transfer', *args, registry_ptr, U64(len(group)),
+                                      proof_ptr, U64(len(proofs)))
+                    finally:
+                        if proofs:
+                            gpu.free(proof_ptr)
+                        gpu.free(registry_ptr)
+                elif os.environ.get('TC_TERM_SPOT_TERMINAL') == '1':
+                    # The spot chain's terminal term end (the unified contract 16.2): the
+                    # export hash is the adoption digest A, so no later spot term can open; the unified chain adopts it.
+                    if proposal is not None or approved:
+                        raise ValueError('a terminal term end carries no relist and no registry change')
+                    if not self.manifest.get('spot') or not self.sink.has_function('tc_live_sink_end_terminal'):
+                        raise ValueError('a terminal term end needs a spot market on a TC_SPOT_TERMINAL bundle')
+                    self.sink.run('tc_live_sink_end_terminal', *args)
+                else:
+                    self.sink.run('tc_live_sink_end_fields', *args)
+
+            def sign(next_set):
+                """One statement over `next_set` (U64(0): this committee): the sink's fields, then the ordering module's
+                hot-key signature; (the fields, out) as read back."""
+                fields, out = gpu.alloc(192), gpu.alloc(8 + END_MESSAGE_BYTES + 64)
+                end_fields(fields, next_set)
+                signed_fields = (ctypes.c_ubyte * 192)()
+                gpu.read(signed_fields, fields, 192)
+                self.source.run('tc_term_end_sign', fields, out, threads=32)
+                raw = (ctypes.c_ubyte * (8 + END_MESSAGE_BYTES + 64))()
+                gpu.read(raw, out, ctypes.sizeof(raw))
+                return bytes(signed_fields), bytes(raw)
+
+            signed_fields, raw = self.checked_statement(gpu, sign, section, identities)
+            if raw is None:
+                return None
+            deprecated = struct.unpack_from('<I', signed_fields, 176)[0]
             if add and deprecated & add != add:
                 print(json.dumps(dict(term_end_statement=self.bodies.role, deprecation_refused=add,
                                       why='this committee has no identity keys')), flush=True)
-            self.source.run('tc_term_end_sign', fields, out, threads=32)
-            raw = (ctypes.c_ubyte * (8 + END_MESSAGE_BYTES + 64))()
-            gpu.read(raw, out, ctypes.sizeof(raw))
-            raw = bytes(raw)
             ok, signer = struct.unpack_from('<II', raw)
             if not ok or signer != self.bodies.role:
                 print(json.dumps(dict(term_end_statement=self.bodies.role, signed=False)), flush=True)
@@ -1047,12 +1167,58 @@ class Live:
                     slh = identity_sign(self.corpus_dir, self.keys_dir, signer, message)
                 except (OSError, RuntimeError, ValueError) as error:
                     print(json.dumps(dict(term_end_statement=signer, slh='unsigned', error=str(error)[:200])), flush=True)
-            write_end_statement(self.bodies.store.parent, signer, message, signature, slh, deprecated)
+            write_end_statement(self.bodies.store.parent, signer, message, signature, slh, deprecated, proposal)
             if link is not None:
                 put_statement(json.loads((self.bodies.store.parent / f'end-{signer}.json').read_text()))
         print(json.dumps(dict(term_end_statement=signer, position=struct.unpack_from('<Q', message, 96)[0],
                               export_hash=message[136:168].hex())), flush=True)
         return message.hex()
+
+    # The next validator set a statement names is known here: next-validators.json, its digest checked. The card hashes
+    # the set from a device buffer this driver allocates and fills at the term's end, single-threaded and only after the
+    # opening digest of the whole state, so a write into that buffer from elsewhere on the card in between is signed as
+    # an unknown set. On 11 December (NANDX-27Q1 term 10, the shared card host) validator 3 signed 3bf1a32f.. for the
+    # published 5e401093..: its hot-key signature verifies over that message, so the card hashed foreign bytes. A
+    # statement is written only over the digest the host expects; a refused attempt's buffers stay allocated (never
+    # handed out again while their writer may still be at work), the attempt is repeated once in fresh buffers and the
+    # run log gets the evidence: the buffer's address, the byte spans that changed and what the card signed.
+    STATEMENT_ATTEMPTS = 2
+
+    def checked_statement(self, gpu, sign, section, identities):
+        """sign(next_set) -> (fields, out) as read back, checked: the out's message names the next validator set
+        `section`/`identities` (service_state.validator_set_hash). (fields, out), or (None, None) when no attempt
+        signed it. Without a readable set (U64(0): this committee) and for a statement the card refused (ok 0) there is
+        nothing to compare."""
+        from service_state import NEXT_BYTES, SET_BYTES, next_buffer, validator_set_hash
+        if len(section) != SET_BYTES:
+            return sign(U64(0))
+        uploaded = next_buffer(section, identities)
+        expected = validator_set_hash(section, identities)
+        role = self.bodies.role
+        for attempt in range(1, self.STATEMENT_ATTEMPTS + 1):
+            next_set = gpu.alloc(NEXT_BYTES)
+            gpu.write(next_set, ctypes.c_char_p(uploaded), NEXT_BYTES)
+            fields, out = sign(next_set)
+            signed = out[8 + 200:8 + 232]        # the message's next validator set (service_state.end_fields)
+            if not struct.unpack_from('<I', out)[0] or signed == expected:
+                if attempt > 1:
+                    print(json.dumps(dict(term_end_statement=role, next_set_check='signed after a retry',
+                                          attempt=attempt)), flush=True)
+                return fields, out
+            held = (ctypes.c_ubyte * NEXT_BYTES)()
+            gpu.read(held, next_set, NEXT_BYTES)
+            held = bytes(held)
+            flag = held[SET_BYTES:SET_BYTES + 8] != bytes(8)
+            print(json.dumps(dict(
+                term_end_statement=role, next_set_check='differs', attempt=attempt, address=hex(next_set.value),
+                expected=expected.hex(), signed=signed.hex(), fields=fields[144:176].hex(),
+                # What the card's hash of the buffer gives now: equal to `signed` when the bytes changed before it read
+                # them, else they changed later or the fields did.
+                held=validator_set_hash(held[:SET_BYTES], held[SET_BYTES + 8:] if flag else None).hex(),
+                changed=_changed_spans(held, uploaded)[:16])), flush=True)
+        print(json.dumps(dict(term_end_statement=role, signed=False,
+                              reason='the card did not sign the next validator set it was given')), flush=True)
+        return None, None
 
     def executed(self):
         """(error, ranges executed, their end position) from the sink, between its launches."""
@@ -1118,8 +1284,33 @@ class Live:
         self.sink.run('tc_live_sink_exec_diag', self.results)
         jobs_at = len(stages)
         values = self.words(jobs_at + 2 + len(counts))
-        return dict(stage_ns=dict(zip(stages, values[:jobs_at], strict=True)), jobs=values[jobs_at],
-                    events=values[jobs_at + 1], counters=dict(zip(counts, values[jobs_at + 2:], strict=True)))
+        diagnostics = dict(stage_ns=dict(zip(stages, values[:jobs_at], strict=True)), jobs=values[jobs_at],
+                           events=values[jobs_at + 1], counters=dict(zip(counts, values[jobs_at + 2:], strict=True)))
+        if os.environ.get('TC_TERM_RANGES') == '1':
+            # The engine's serial-lane windows by the range gate (engine/window.cuh tc_rg_paths): per gate class
+            # windows, events, walk ns, margin certificate, endpoint bound, packed opening; then the gate's reasons
+            # and the ranged takers' checks. Diagnostics only.
+            self.sink.run('tc_live_sink_rg_paths', self.results, U32(0))
+            words = self.words(24)
+            self.sink.run('tc_live_sink_rg_paths', self.results, U32(24))
+            cycles = self.words(16)
+            fields = ('windows', 'events', 'walk_ns', 'margin_certified', 'endpoints', 'packed')
+            diagnostics['range_paths'] = dict(
+                **{f'{cls}_{f}': words[6 * c + i] for c, cls in enumerate(('whole', 'certified', 'exact'))
+                   for i, f in enumerate(fields) if not (c == 1 and i in (2, 3))},
+                # These two previously unmeasured fields stay zero for existing readers.
+                certified_walk_ns=0, certified_margin_certified=0,
+                hybrid_windows=words[8], hybrid_events=words[9],
+                range_change_windows=words[18], pool_row_windows=words[19], certificate_refused=words[20],
+                ranged_limits=words[21], quick_yes=words[22], exact_walks=words[23])
+            if any(cycles):  # TC_RG_CYCLES builds: events and SM cycles of the walk by class, and the range steps
+                names = ('ranged_limit', 'ranged_window_whole_limit', 'ranged_window_cancel', 'whole_window_limit',
+                         'whole_window_cancel')
+                diagnostics['range_cycles'] = dict(
+                    **{f'{n}_{f}': cycles[2 * i + j] for i, n in enumerate(names) for j, f in enumerate(('events', 'cycles'))},
+                    admission_cycles=cycles[10], fill_cycles=cycles[11], fill_calls=cycles[12],
+                    reserve_cycles=cycles[13], reserve_calls=cycles[14])
+        return diagnostics
 
     def advance_drains(self):
         if self.continuation_depth:
@@ -1179,6 +1370,8 @@ class Live:
         self._bridge.poll(self.stream)
 
     def advance(self, readback=False):
+        if self.worm_vm_stall is not None:
+            self.worm_vm_stall.beat()
         self.advance_bridge()
         if self.oracle_ring is not None:
             self.oracle_ring.poll()
@@ -1369,10 +1562,7 @@ class Live:
         if ring:
             base['live_cbx']['ring'] = dict(slots=ring, count=n, lowest_row=lowest)
         if deferred_arrival:
-            market_words = 4 * (1 + market_cap + values[2])
-            if self.manifest.get('spot'):      # a TC_SPOT sink's market words (spot_state.market_words)
-                import spot_state
-                market_words = spot_state.market_words(market_cap, values[2])
+            market_words = market_word_count(self.manifest, market_cap, values)
             if market_words > book_words:
                 raise RuntimeError('live CBX resting order count exceeds the exported book')
             market = struct.pack(f'<{market_words}Q', *values[:market_words])
@@ -1388,7 +1578,7 @@ class Live:
         if self.checkpoint_closed is not None:
             # The term's end, the chain stopped: the host's layout of the committed state against the card's export.
             try:
-                base['checkpoint_self_check'] = self.checkpoint_closed.self_check(values, self.authority_words(gpu))
+                base['checkpoint_self_check'] = self.checkpoint_closed.self_check(values, self.authority_words(gpu, values))
             except RuntimeError as error:
                 base['checkpoint_self_check'] = dict(equal=False, error=str(error))
         self.sink.run('tc_live_key_radix8',U32(2),self.results)

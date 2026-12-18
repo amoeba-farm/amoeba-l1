@@ -84,7 +84,7 @@ static __device__ __noinline__ bool co_trace_margin(Ctx& c, uint32_t effects, ui
     const long long ask = (long long)((unsigned long long)(CO_TOP * agg.ask_lots - agg.ask_cost)
                                    + w.order[1][s] - w.order[1][base] + d[3]);
     if (net < INT64_MIN || net > INT64_MAX || cash < INT64_MIN || cash > INT64_MAX ||
-        cash < (__int128)CO_K * bid || cash + (__int128)CO_K * (CO_TOP * net - ask) < 0)
+        cash < (__int128)market_k(*c.m) * bid || cash + (__int128)market_k(*c.m) * (CO_TOP * net - ask) < 0)
       atomicMin(&w.first, i);
   }
   gsync(c);

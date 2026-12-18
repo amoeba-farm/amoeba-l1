@@ -20,10 +20,11 @@
 //!
 //!   tensor-oracle-svc run --me V --conf FILE --dir DIR --ring FILE --feed FILE --outbox DIR --peers DIR,...
 //!       --note-secret FILE [--leader] [--clock host|test:W:L:S] [--first-nonce N] [--status FILE] [--inbox FILE]
-//!       [--board FILE] [--price-rows [--price-max-age S]] [--pool-log FILE]
-//!   tensor-oracle-svc make-log OUT --product TICKER --market M --t0 S --expiry S --terms LO,VPT,K
+//!       [--board FILE] [--price-rows [--price-max-age S] [--price-base N]] [--pool-log FILE]
+//!   tensor-oracle-svc make-log OUT --product TICKER --market M --t0 S [--expiry S] --terms LO,VPT,K
 //!       [--scenario oracle|fallback|live] [--board FILE] [--seed N] [--level V] [--base V]
 //!       [--test-users N,CASH,AMBA (TEST)]
+//!       --expiry can be omitted for a weekly board, which calculates it from --t0.
 //!       (--base: the board's base, the contract's value at its listing at 6 decimals; default 1,000,000; the service's
 //!       markets.json gives 100,000,000: index 100 = tick 500 on the terms 0,200000,2000)
 //!   tensor-oracle-svc encode < JSON        a user's request from its JSON (`tensor_model::user_json`): its bytes
@@ -55,6 +56,11 @@
 //! `--price-rows` (a TC_WORM_GUARD sink): the contract's live value as oracle price rows (op 5, `Pipe::price_row`) in
 //! the ring file and, from the leader, imported (the newest, while the source's newest print is at most
 //! `--price-max-age` seconds old): the house worm's mark.
+//! `--price-base N`: the price rows' n is N + the oracle position (`Pipe::price_base`; default 0, as before). A
+//! re-anchored chain's opening carries the worm VM bank's mark index, and its card refuses every price import at or
+//! below it (MARK_NOT_NEWER), so the gateway gives that chain's four services N = the carried index + 1. The base is
+//! the chain's for good: kept in DIR (`price-base`, written at the chain's first start here; a chain whose service ran
+//! before it existed keeps 0), and a later N is not used ([`price_base`]).
 //!
 //! CONF lines: `chain HEX32`, `market M`, `quorum Q`, `import_weight W`, `tolerance_ms T` (genesis parameters),
 //! `log PATH` (the lists' genesis and the fetcher stand-in's events), and one `note ACCOUNT:SESSION:WEIGHT:PUBLIC_HEX`
@@ -100,14 +106,22 @@ fn wall_ms() -> u64 {
 enum Clock {
     /// The host's clock: a stand-in for the validator's own (NIC) clock.
     Host,
+    TestOffset(PathBuf),
     /// TEST: the log's timeline at `speed` from `wall0`.
-    Test { wall0: u64, log0: u64, speed: u64 },
+    Test {
+        wall0: u64,
+        log0: u64,
+        speed: u64,
+    },
 }
 
 impl Clock {
     fn parse(text: &str) -> Self {
         if text == "host" {
             return Clock::Host;
+        }
+        if let Some(path) = text.strip_prefix("test-offset:") {
+            return Clock::TestOffset(path.into());
         }
         let f: Vec<&str> = text.split(':').collect();
         assert!(
@@ -124,6 +138,14 @@ impl Clock {
     fn now_ms(&self) -> u64 {
         match self {
             Clock::Host => wall_ms(),
+            Clock::TestOffset(path) => {
+                let offset: i64 = std::fs::read_to_string(path)
+                    .expect("test clock")
+                    .trim()
+                    .parse()
+                    .expect("seconds");
+                wall_ms().saturating_add_signed(offset * 1000)
+            }
             Clock::Test { wall0, log0, speed } => log0 + wall_ms().saturating_sub(*wall0) * speed,
         }
     }
@@ -278,6 +300,47 @@ impl RingFile {
     }
 }
 
+/// The chain's price row base ([`Pipe::price_base`], `--price-base N`): kept in this service's directory (`price-base`,
+/// written once, before the service derives anything), so a restart on the same chain keeps the base it started with,
+/// whatever it is given: every start derives the rows again from the feed, and they must be the bytes the ring file
+/// and the outbox already hold (`ring-from`'s reason). A chain whose service ran here before `price-base` existed
+/// (`earlier`: files in its outbox or store) numbered its rows from 0 and keeps 0. A new chain takes `asked` (none:
+/// 0, as before). Returns the base and, when `asked` is not it, a line for the log. A `price-base` that does not read
+/// as a number stops the service: guessing could give this validator other rows than the others'.
+fn price_base(path: &Path, asked: Option<u64>, earlier: bool) -> (u64, Option<String>) {
+    let base = match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse::<u64>().unwrap_or_else(|_| {
+            panic!(
+                "{}: not a price base ({text:?}); every validator's service of a chain must keep the same one",
+                path.display()
+            )
+        }),
+        Err(_) => {
+            let b = if earlier { 0 } else { asked.unwrap_or(0) };
+            let tmp = path.with_extension("tmp");
+            std::fs::File::create(&tmp)
+                .and_then(|mut f| {
+                    f.write_all(format!("{b}\n").as_bytes())?;
+                    f.sync_all()
+                })
+                .and_then(|_| std::fs::rename(&tmp, path))
+                .expect("write price-base");
+            b
+        }
+    };
+    let note = asked.filter(|a| *a != base).map(|a| {
+        format!(
+            "price-base: this chain's price rows keep base {base} ({}); --price-base {a} is not used",
+            if earlier && base == 0 {
+                "its service ran here before the base existed"
+            } else {
+                "kept in price-base since its first start"
+            }
+        )
+    });
+    (base, note)
+}
+
 fn read_number(path: &Path) -> u64 {
     std::fs::read_to_string(path)
         .ok()
@@ -316,7 +379,7 @@ fn make_log(args: &[String]) {
     cfg.product = feed::product(&get("--product"));
     cfg.market = get("--market").parse().expect("market");
     cfg.t0 = get("--t0").parse().expect("t0");
-    cfg.expiry = Some(get("--expiry").parse().expect("expiry"));
+    cfg.expiry = opt.get("--expiry").map(|s| s.parse().expect("expiry"));
     let terms: Vec<u64> = get("--terms")
         .split(',')
         .map(|t| t.parse().expect("terms"))
@@ -351,6 +414,14 @@ fn make_log(args: &[String]) {
         );
         cfg.board = Some(board);
     }
+    assert!(
+        cfg.expiry.is_some()
+            || cfg
+                .board
+                .as_ref()
+                .is_some_and(|b| b.schedule == tensor_model::oracle::PeriodKind::Weekly),
+        "--expiry"
+    );
     let log = feed::test_log(&cfg).unwrap_or_else(|e| panic!("the test sequencer: {e}"));
     std::fs::write(&out, log.to_bytes()).expect("write the log");
     let reference = tensor_model::service::Service::run(&log).expect("the log runs");
@@ -450,12 +521,12 @@ fn run(args: &[String]) {
     std::fs::create_dir_all(&outbox).expect("the outbox");
     let log = Log::from_bytes(&std::fs::read(&conf.log).expect("the log")).expect("a log");
     let market = conf.g.market;
-    let product_expiry = log
+    let product = log
         .genesis
         .markets
         .iter()
         .find(|m| m.market == market)
-        .map(|m| (m.product, m.expiry))
+        .map(|m| m.product)
         .expect("the log's genesis defines this market");
     // The accepted order is derived again from the feed at every start: the store keeps the bytes only.
     let _ = std::fs::remove_file(dir.join("certified.log"));
@@ -509,12 +580,12 @@ fn run(args: &[String]) {
                     .unwrap_or_else(|e| panic!("--board {b}: {e}"));
                 assert_eq!(
                     board.product_id(),
-                    product_expiry.0,
+                    product,
                     "--board is for this market's product"
                 );
                 tensor_model::intake::Intake::for_board(Path::new(f), &dir, &board)
             }
-            None => tensor_model::intake::Intake::new(Path::new(f), &dir, product_expiry.0),
+            None => tensor_model::intake::Intake::new(Path::new(f), &dir, product),
         });
     // Users' calls (`--calls DIR`): each call note's state, by its position.
     let calls_dir = opt.get("--calls").map(PathBuf::from);
@@ -537,6 +608,15 @@ fn run(args: &[String]) {
     // This chain's service ran here before when its outbox or its store holds anything (RingFile::open).
     let stored = std::fs::read_dir(dir.join("batches")).is_ok_and(|mut d| d.next().is_some());
     let earlier = !noted_seqs.is_empty() || !imports_written.is_empty() || stored;
+    // The price rows' base (a re-anchored chain's: above the mark index its opening carries), fixed for the chain.
+    let asked_base = opt
+        .get("--price-base")
+        .map(|s| s.parse::<u64>().expect("--price-base N"));
+    let (base, note) = price_base(&dir.join("price-base"), asked_base, earlier);
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    p.price_base = base;
     let mut ring = RingFile::open(&ring_path, &dir.join("ring-from"), earlier);
     let mut feed_at = 0u64;
     let mut feed_records = 0u64;
@@ -637,11 +717,7 @@ fn run(args: &[String]) {
                     user::revenue_submission(
                         position,
                         account,
-                        if p.calls.locked {
-                            [0; 32]
-                        } else {
-                            product_expiry.0
-                        },
+                        if p.calls.locked { [0; 32] } else { product },
                         amount,
                     ),
                 );
@@ -737,13 +813,7 @@ fn run(args: &[String]) {
                 .map(|r| r.n)
                 .max();
             let print_ts = (0u32..)
-                .map_while(|h| {
-                    p.orderer
-                        .service
-                        .lists
-                        .oracle_now()
-                        .head(&product_expiry.0, h)
-                })
+                .map_while(|h| p.orderer.service.lists.oracle_now().head(&product, h))
                 .map(|h| h.value_source_ts)
                 .max()
                 .unwrap_or(0);
@@ -772,9 +842,14 @@ fn run(args: &[String]) {
         // 8. What it holds, for the gateway's /v1 views and the tests.
         if let Some(path) = &status_path {
             let oracle = p.orderer.service.lists.oracle_now();
-            let period = oracle.period(&product_expiry.0, product_expiry.1);
-            let live =
-                tensor_model::oracle::live_value(oracle, &product_expiry.0, product_expiry.1);
+            let expiry = p
+                .orderer
+                .service
+                .market(market)
+                .expect("the log defines the market")
+                .expiry;
+            let period = oracle.period(&product, expiry);
+            let live = tensor_model::oracle::live_value(oracle, &product, expiry);
             let rows: Vec<String> = p
                 .derived
                 .iter()
@@ -802,7 +877,7 @@ fn run(args: &[String]) {
                 .service
                 .lists
                 .oracle_now()
-                .head(&product_expiry.0, tensor_model::intake::HEAD);
+                .head(&product, tensor_model::intake::HEAD);
             let oracle_now = p.orderer.service.lists.oracle_now();
             let feed = intake.as_ref().map_or("null".to_string(), |i| {
                 // Every source the intake feeds (a board definition's: one per key).
@@ -810,7 +885,7 @@ fn run(args: &[String]) {
                     .feeds
                     .iter()
                     .map(|f| {
-                        let h = oracle_now.head(&product_expiry.0, f.head);
+                        let h = oracle_now.head(&product, f.head);
                         serde_json::json!({
                             "key": f.key,
                             "head": f.head,
@@ -848,7 +923,7 @@ fn run(args: &[String]) {
                 "{{\"me\":{me},\"market\":{market},\"leader\":{leader},\"clock\":\"{}\",\"feedRecords\":{feed_records},\
                  \"seq\":{},\"accepted\":{},\"skipped\":{},\"forged\":{},\"pendingEvents\":{},\"eventsTaken\":{tick},\
                  \"eventsTotal\":{},\"noted\":{},\"ringRows\":{},\"ringFrom\":{},\"posted\":{},\"fingerprint\":\"{}\",\
-                 \"oracleTime\":{},\"expiry\":{},\"period\":{},\"liveValue\":{},\"pricesPassed\":{prices_passed},\"lastPrice\":{},\"feed\":{},\"rows\":[{}],\"imports\":[{}]}}",
+                 \"oracleTime\":{},\"expiry\":{},\"period\":{},\"liveValue\":{},\"pricesPassed\":{prices_passed},\"priceBase\":{base},\"lastPrice\":{},\"feed\":{},\"rows\":[{}],\"imports\":[{}]}}",
                 if matches!(clock, Clock::Host) { "host (stand-in for the validator's clock)" } else { "TEST" },
                 p.orderer.seq,
                 p.accepted.len(),
@@ -862,7 +937,7 @@ fn run(args: &[String]) {
                 read_number(&posted_path),
                 hex(&p.fingerprint()),
                 p.orderer.service.lists.oracle_time(),
-                product_expiry.1,
+                expiry,
                 period.map_or("null".to_string(), |q| format!(
                     "{{\"status\":\"{}\",\"settlementValue\":{},\"settledTs\":{},\"valueDecimals\":{},\"effectiveListingTs\":{}}}",
                     period_status(q.status), q.settlement_value, q.settled_ts, q.value_decimals, q.effective_listing_ts
@@ -927,10 +1002,10 @@ fn run(args: &[String]) {
                     );
                 }
                 let heads: Vec<serde_json::Value> = (0u32..)
-                    .map_while(|h| oracle.head(&product_expiry.0, h))
+                    .map_while(|h| oracle.head(&product, h))
                     .map(|h| {
                         let claims = (h.claim_seq.saturating_sub(8)..=h.claim_seq)
-                            .filter_map(|q| oracle.claim(&product_expiry.0, h.head_id, q))
+                            .filter_map(|q| oracle.claim(&product, h.head_id, q))
                             .map(|c| user_json::claim_json(&c))
                             .collect();
                         user_json::head_json(&h, claims)
@@ -956,12 +1031,12 @@ fn run(args: &[String]) {
                         |q| serde_json::json!({"account": q.account, "amount": q.amount, "n": q.n}),
                     )
                     .collect();
-                let currency = match oracle.currency(&product_expiry.0) {
+                let currency = match oracle.currency(&product) {
                     tensor_model::oracle::records::Currency::Usdc => "usdc",
                     tensor_model::oracle::records::Currency::Amba => "amba",
                 };
                 serde_json::json!({
-                    "product": user_json::product_name(&product_expiry.0),
+                    "product": user_json::product_name(&product),
                     "currency": currency,
                     "oracleAmba": {"custody": oracle.amba_custody(), "held": oracle.amba_held()},
                     "cash": {"in": cash_in, "out": cash_out, "deposits": deposits_seen, "payouts": payouts},
@@ -969,7 +1044,7 @@ fn run(args: &[String]) {
                              "poolLog": pool_log.is_some(), "poolStopped": pool_feed.stopped()},
                     "revenue": {
                         "imports": revenue_seen,
-                        "board": oracle.board(&product_expiry.0).map(|b| serde_json::json!({
+                        "board": oracle.board(&product).map(|b| serde_json::json!({
                             "prizeFunded": b.prize_funded, "delegatorFunded": b.delegator_funded,
                             "reserve": b.reserve, "liveDelegation": b.live_delegation,
                             "rewardIndex": b.reward_index.to_string(),
@@ -1070,6 +1145,7 @@ mod tests {
             n,
             value: 100_000_000,
             account: 0,
+            ..Default::default()
         }
         .bytes()
     }
@@ -1203,6 +1279,87 @@ mod tests {
         let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), true);
         assert_eq!((b.from, b.rows), (1, 1));
         assert!(b.post(price(8)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- the price rows' base (`--price-base`, `price-base` in DIR) ----
+
+    /// A re-anchored chain's first start takes the base it is given and keeps it; a restart keeps it whatever it is
+    /// given then (its rows, derived again from the feed, are the ones its ring file holds).
+    #[test]
+    fn a_new_chain_takes_its_base_and_keeps_it() {
+        let d = scratch("base-new");
+        let path = d.join("chain-b/price-base");
+        assert_eq!(price_base(&path, Some(5730), false), (5730, None));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "5730\n");
+        // The restart: the same base, given again or not given.
+        assert_eq!(price_base(&path, Some(5730), true), (5730, None));
+        assert_eq!(price_base(&path, None, true).0, 5730);
+        // Given another one (a gateway that read another mark): kept, and said so.
+        let (base, note) = price_base(&path, Some(6801), true);
+        assert_eq!(base, 5730);
+        assert!(note.unwrap().contains("keep base 5730"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "5730\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// No base given: 0, as before this option (a chain that carries no mark index).
+    #[test]
+    fn no_base_is_zero() {
+        let d = scratch("base-none");
+        let path = d.join("chain-a/price-base");
+        assert_eq!(price_base(&path, None, false), (0, None));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A chain whose service ran here before `price-base` existed numbered its rows from 0: it keeps 0 (its ring file
+    /// and outbox hold those rows; a new base would post every row of the chain again under new n).
+    #[test]
+    fn a_chain_from_before_the_base_keeps_zero() {
+        let d = scratch("base-legacy");
+        let path = d.join("chain-a/price-base");
+        let (base, note) = price_base(&path, Some(5730), true);
+        assert_eq!(base, 0);
+        assert!(note.unwrap().contains("before the base existed"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n");
+        assert_eq!(price_base(&path, Some(5730), true).0, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A `price-base` that is not a number stops the service rather than guess.
+    #[test]
+    #[should_panic(expected = "not a price base")]
+    fn an_unreadable_base_stops_the_service() {
+        let d = scratch("base-bad");
+        let path = d.join("chain-a/price-base");
+        std::fs::write(&path, "57x0\n").unwrap();
+        price_base(&path, Some(5730), true);
+    }
+
+    /// The rows of a chain with a base are the rows without one, n moved up by the base: the ring file's "written
+    /// once per chain" rule (RingFile) and the card's ring check hold as before.
+    #[test]
+    fn based_rows_pass_the_ring_like_any_others() {
+        let d = scratch("base-ring");
+        let ring = d.join("ring-0.bin");
+        let base = 5730;
+        let mut b = RingFile::open(&ring, &d.join("chain-b/ring-from"), false);
+        for pos in [8, 19, 30] {
+            assert!(b.post(price(base + pos)));
+        }
+        assert!(
+            !b.post(price(base + 8)),
+            "a row this chain wrote is written once"
+        );
+        b.sync();
+        let file = file_rows(&ring);
+        assert_eq!(card_check(&file, 0, &price(base + 30)), "match");
+        assert_eq!(
+            card_check(&file, 0, &price(30)),
+            "absent",
+            "an unbased row is not in the ring"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

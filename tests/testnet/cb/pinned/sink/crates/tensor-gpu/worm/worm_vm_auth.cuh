@@ -54,102 +54,11 @@ __device__ tc_worm::coreb::TickRecord worm_vm_tick_record;
 TC_FN void worm_vm_lock() { while (atomicCAS(&worm_vm_work_lock, 0u, 1u)) {} __threadfence(); }
 TC_FN void worm_vm_unlock() { __threadfence(); atomicExch(&worm_vm_work_lock, 0u); }
 
-// The market as coreb sees it (coreb/API.md, "Market view"): every write keeps the account's resting sums (co_agg_add)
-// and marks the kept trees, as apply_worm's book writes do.
-struct WormVmMarket {
-  MarketState& m;
-  merkle::Kept& kept;
-  TC_FN uint64_t executed() const { return m.executed; }
-  TC_FN void set_executed(uint64_t e) { m.executed = e; }
-  TC_FN tc_worm::coreb::Funded row(uint32_t a) const {
-    if (a >= ACCOUNTS) return {0, 0};
-#if TC_COLLATERAL
-    return {m.accounts[a].net_lots, m.accounts[a].collateral};
+#if TC_UNIFIED_WORM_VM
+// A unified chain (stage 2b): the bank is the engine's and its effects are tc/unified_worm.cuh's entry points.
+#include "worm_vm_unified.cuh"
 #else
-    return {m.accounts[a].net_lots, m.accounts[a].cash_ticks};
-#endif
-  }
-  TC_FN void set_row(uint32_t a, tc_worm::coreb::Funded r) {
-    if (a >= ACCOUNTS) return;
-    m.accounts[a].net_lots = r.net_lots;
-#if TC_COLLATERAL
-    m.accounts[a].collateral = r.collateral;
-#else
-    m.accounts[a].cash_ticks = r.collateral;
-#endif
-    merkle::touch_account(kept.trees, a);
-  }
-  TC_FN uint32_t live() const { return m.live; }
-  TC_FN uint32_t capacity() const { return ORDERS; }
-  template<class F> TC_FN void each(F f) const {
-    for (uint32_t u = 0; u < units(); ++u) each_unit(u, f);
-  }
-  // The book in independent parts for the tick's lanes (coreb tick_prepare_lanes): one price level each, both sides.
-  TC_FN uint32_t units() const { return 2u * TICKS; }
-  template<class F> TC_FN void each_unit(uint32_t u, F f) const {
-    const uint32_t side = u / TICKS, tick = u % TICKS;
-    if (side > 1) return;
-    for (uint32_t at = m.levels[side][tick].head; at != NIL; at = m.orders[at].next) {
-      const Order& o = m.orders[at];
-      tc_worm::coreb::CbOrder c{};
-      c.position = o.position; c.account = o.account; c.side = uint8_t(side); c.tick = uint16_t(tick);
-      c.remaining = o.remaining;
-      f(c);
-    }
-  }
-  TC_FN uint32_t slot_of(uint64_t position, uint8_t side, uint16_t tick) const {
-    if (side > 1 || tick >= TICKS) return NIL;
-    for (uint32_t at = m.levels[side][tick].head; at != NIL; at = m.orders[at].next)
-      if (m.orders[at].position == position) return at;
-    return NIL;
-  }
-  TC_FN bool find(uint64_t position, uint8_t side, uint16_t tick, tc_worm::coreb::CbOrder& out) const {
-    const uint32_t at = slot_of(position, side, tick);
-    if (at == NIL) return false;
-    out.position = position; out.account = m.orders[at].account; out.side = side; out.tick = tick;
-    out.remaining = m.orders[at].remaining;
-    return true;
-  }
-  TC_FN void remove(const tc_worm::coreb::CbOrder& c) {
-    const uint32_t at = slot_of(c.position, c.side, c.tick);
-    if (at == NIL) return;
-#if TC_COLLATERAL
-    co_agg_add(m.agg[m.orders[at].account], c.side, -int64_t(m.orders[at].remaining), c.tick);
-#endif
-    unlink_order(&m, c.side, c.tick, at);
-    merkle::touch_level(kept.trees, c.side, c.tick);
-  }
-  TC_FN void set_remaining(const tc_worm::coreb::CbOrder& c, uint32_t remaining) {
-    const uint32_t at = slot_of(c.position, c.side, c.tick);
-    if (at == NIL) return;
-    if (!remaining) { remove(c); return; }
-#if TC_COLLATERAL
-    co_agg_add(m.agg[m.orders[at].account], c.side, int64_t(remaining) - int64_t(m.orders[at].remaining), c.tick);
-#endif
-    m.orders[at].remaining = remaining;
-    merkle::touch_level(kept.trees, c.side, c.tick);
-  }
-  // Rest at the tail of its level, as tc::do_limit rests a remainder.
-  TC_FN bool append(const tc_worm::coreb::CbOrder& c) {
-    if (m.free_head == NIL || m.live >= ORDERS || c.side > 1 || c.tick >= TICKS || c.account >= ACCOUNTS) return false;
-    const uint32_t at = m.free_head;
-    Order* order = &m.orders[at];
-    m.free_head = order->next;
-    Level* lv = &m.levels[c.side][c.tick];
-    order->position = c.position; order->account = c.account; order->remaining = c.remaining;
-    order->next = NIL; order->prev = lv->tail;
-    if (lv->tail != NIL) m.orders[lv->tail].next = at; else lv->head = at;
-    lv->tail = at;
-    m.live++;
-    if (c.side == BID) { if (m.best_bid == NIL || c.tick > m.best_bid) m.best_bid = c.tick; }
-    else if (m.best_ask == NIL || c.tick < m.best_ask) m.best_ask = c.tick;
-#if TC_COLLATERAL
-    co_agg_add(m.agg[c.account], c.side, int64_t(c.remaining), c.tick);
-#endif
-    merkle::touch_level(kept.trees, c.side, c.tick);
-    return true;
-  }
-};
+#include "worm_vm_market.cuh"
 
 // The v2 event's leaf binds its request id and the bank's manifest head after it (plan, "State needed to resume"):
 // the leaf's request is sha256(pad32("amoeba/tensor/worm-vm-leaf/v2") || request id || manifest head), its head the
@@ -503,6 +412,10 @@ TC_FN void worm_vm_grid_tick(State<R,S,H>& s, const Genesis<R>& genesis, const u
   if (!g.rank()) worm_vm_place_leaves.ready = !*reinterpret_cast<volatile uint32_t*>(&worm_vm_place_leaves.failed);
 }
 
+#if TC_RANGES
+#include "worm_vm_ranges.cuh"
+#endif
+
 // WORM_TICK: one logical tick of this market (coreb tick_prepare / tick_invoke / tick_finish) at the row's position
 // P = executed + 1: tick id P, block hash the state's history before it (the last event's leaf: fixed before the VM
 // runs, the same on every validator, unknown to any worm earlier). With no active worm, or an input outside the v2
@@ -535,7 +448,11 @@ static __device__ __noinline__ Admission apply_worm_vm_tick(State<R,S,H>& s, con
   if (grid) {
     // Prepared, invoked and settled by the walk's grid at this row (worm_vm_grid_tick): commit its work.
     o = tc_worm::coreb::Outcome{worm_vm_prepared.cls, worm_vm_prepared.code};
+#if TC_RANGES
+    if (o.cls == 0) o = worm_range_commit(s.worm_vm, view, worm_vm_grid_work, worm_vm_tick_record, worm_grid_ranges);
+#else
     if (o.cls == 0) o = tc_worm::coreb::tick_commit(s.worm_vm, view, worm_vm_grid_work, worm_vm_tick_record);
+#endif
   } else {
     worm_vm_lock();
     tc_worm::coreb::Work& work = worm_vm_work;
@@ -548,7 +465,11 @@ static __device__ __noinline__ Admission apply_worm_vm_tick(State<R,S,H>& s, con
       worm_vm_time_vm(timed, true, work);
       o = tc_worm::coreb::tick_settle(s.worm_vm, view, work, worm_vm_tick_record);
       worm_vm_time_settled(timed);
+#if TC_RANGES
+      if (o.cls == 0) o = worm_range_commit(s.worm_vm, view, work, worm_vm_tick_record, worm_scalar_ranges);
+#else
       if (o.cls == 0) o = tc_worm::coreb::tick_commit(s.worm_vm, view, work, worm_vm_tick_record);
+#endif
     }
     worm_vm_unlock();
   }
@@ -608,6 +529,7 @@ TC_FN Admission worm_vm_grid_head(State<R,S,H>& s, const Genesis<R>& genesis, Re
   return applied;
 }
 
+#endif  // TC_UNIFIED_WORM_VM
 }  // namespace tc::auth
 
 namespace tc::auth {

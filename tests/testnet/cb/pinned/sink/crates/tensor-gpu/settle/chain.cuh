@@ -25,11 +25,31 @@
 // COMPILER HAZARD (slots/bank.cuh): no inline helper with a local scratch buffer;
 // the fold of format 2's tree goes through the out-of-line wrappers below.
 #pragma once
+#if TC_UNIFIED
+// The unified engine (the unified contract sections 4 and 14.7): its imports are
+// tc::uni::apply_import's (CLOSE, SETTLE, ORACLE_PRICE, CREDIT, ORACLE_OUT, HOUSE_REVENUE, LIST, RETIRE, ROLL, each on
+// a section), so the single market's passes (settle.cuh, commit.cuh: the record, the terms, the payout pass and the
+// phase roots over MarketState) are not compiled; only the ring, the import request and the list stream are.
+#include "../slots/bank.cuh"   // its byte writers and hash helpers only, under TC_UNIFIED
+namespace tc::settle {
+constexpr uint8_t OP_CLOSE = 3, OP_SETTLE = 4;
+constexpr uint8_t MARKET_CLOSED = 14;
+constexpr uint8_t PHASE_OPEN = 0, PHASE_CLOSED = 1, PHASE_FINAL = 2;
+constexpr uint8_t SOURCE_ORACLE = 0, SOURCE_COUNCIL = 1;
+}  // namespace tc::settle
+#else
 #include "commit.cuh"
+#endif
 
 namespace tc::settle {
 // The oracle price import (settlement spec section 6, maker slots spec 2 section 2.3).
 constexpr uint8_t OP_ORACLE_PRICE = 5;
+#if TC_UNIFIED
+// Every import of the unified engine (contract 4; tc/unified.cuh uni::IMP_*): CREDIT 7, ORACLE_OUT 8 and HOUSE_REVENUE 9
+// are each section's own (no TC_CREDIT or TC_ORACLE_CASH: the single market's switches), and LIST, RETIRE and ROLL.
+constexpr uint8_t OP_CREDIT = 7, OP_ORACLE_OUT = 8, OP_HOUSE_REVENUE = 9;
+constexpr uint8_t OP_LIST_SECTION = 20, OP_RETIRE = 21, OP_ROLL = 22;
+#endif
 #if TC_CREDIT
 // The credit import (docs/markets.md): target n = the pool's line number for this market,
 // reserved[0] = the target line L* in cash units, side (source) 0. 6 is the list stream's OP_LIST.
@@ -104,6 +124,37 @@ TC_FN uint32_t row_account(const volatile RingRow& row) {
 TC_FN void set_row_account(RingRow& row, uint32_t account) {
   for (unsigned i = 0; i < 4; ++i) row.reserved[i] = uint8_t(account >> (8 * i));
 }
+#if TC_UNIFIED_INGRESS
+// A unified chain's ring row is the import body, field for field (contract 14.7): market, op, source = side, n =
+// target, value = reserved[0], reserved bytes 0..4 account, 4..8 price, 8..16 nonce, 16..24 reserved[1], 24..32
+// reserved[2], 32..40 zero. The key is (market, op, n); every other field must be equal (MATCH), else MISMATCH.
+TC_FN void unified_row_reserved(const TxVector& tx, uint8_t out[40]) {
+  for (unsigned i = 0; i < 40; ++i) out[i] = 0;
+  for (unsigned i = 0; i < 4; ++i) { out[i] = uint8_t(tx.account >> (8 * i)); out[4 + i] = uint8_t(tx.price >> (8 * i)); }
+  for (unsigned i = 0; i < 8; ++i) {
+    out[8 + i] = uint8_t(tx.nonce >> (8 * i));
+    out[16 + i] = uint8_t(tx.reserved[1] >> (8 * i));
+    out[24 + i] = uint8_t(tx.reserved[2] >> (8 * i));
+  }
+}
+static __device__ __noinline__ RingCheck ring_check_unified(const Ring* ring, const TxVector& tx) {
+  if (!ring) return RING_ABSENT;
+  uint8_t want[40];
+  unified_row_reserved(tx, want);
+  const volatile Ring* r = ring;
+  uint64_t published = r->published;
+  __threadfence();
+  uint64_t first = published > RING_ROWS ? published - RING_ROWS : 0;
+  for (uint64_t i = published; i > first; --i) {  // newest first
+    const volatile RingRow& row = r->rows[(i - 1) % RING_ROWS];
+    if (row.market != tx.market || row.op != tx.op || row.n != tx.target) continue;
+    bool same = row.value == tx.reserved[0] && row.source == tx.side && !row.pad[0] && !row.pad[1];
+    for (unsigned k = 0; k < 40; ++k) same = same && row.reserved[k] == want[k];
+    return same ? RING_MATCH : RING_MISMATCH;
+  }
+  return RING_ABSENT;
+}
+#endif
 static __device__ __noinline__ RingCheck ring_check(const Ring* ring, uint32_t market, uint8_t op, uint64_t n,
                                                     uint64_t value, uint8_t source, uint32_t account) {
   if (!ring) return RING_ABSENT;
@@ -124,8 +175,12 @@ static __device__ __noinline__ RingCheck ring_check(const Ring* ring, uint32_t m
 // root in its phase (section 7). terms: section 3, set at genesis (today by the
 // test that makes the genesis: no genesis field carries them yet).
 struct Chain {
+#if !TC_UNIFIED
+  // (TC_UNIFIED: each section holds its record and terms, tc/unified.cuh Section; none here, so every path that read
+  // the single market's fails to compile until it is ported.)
   Record record;
   Terms terms;
+#endif
 #if TC_FORMAT_B
   // The position of the node this state is built on (auth::set_version, the
   // leader's base_stream): the closed and final roots bind the event root of the
@@ -149,18 +204,28 @@ struct Chain {
   // executes history (leader, followers, replay, catch-up) holds it.
   uint64_t price_n, price_pad;
 #endif
+#if TC_RELIST
+  uint64_t relist_week, relist_expiry;
+#endif
 };
-#if TC_COLLATERAL
+#if TC_UNIFIED
+#elif TC_COLLATERAL
 // Collateral: the rows count cash units with k = CO_K a tick (tc.cuh); a market's
 // terms must say the same k.
 TC_FN bool terms_valid(const Terms& t) {
+#if TC_RELIST
+  return t.value_per_tick && t.k && t.k <= CO_K_MAX &&
+         t.value_per_tick <= (UINT64_MAX - t.lo_value) / uint64_t(CO_TOP);
+#else
   return t.value_per_tick > 0 && t.k == uint64_t(CO_K);
+#endif
 }
 #else
 TC_FN bool terms_valid(const Terms& t) {
   return t.value_per_tick > 0 && t.k >= 1 && t.k <= (uint64_t(1) << 32);
 }
 #endif
+#if !TC_UNIFIED
 // The oracle value as a tick (section 6): floor((value - lo_value) / value_per_tick)
 // held to [0, TICKS - 1], 0 at or below lo_value. Terms must be valid.
 TC_FN uint32_t oracle_tick(const Terms& t, uint64_t value) {
@@ -168,6 +233,7 @@ TC_FN uint32_t oracle_tick(const Terms& t, uint64_t value) {
   uint64_t q = (value - t.lo_value) / t.value_per_tick;
   return q > TICKS - 1 ? TICKS - 1 : uint32_t(q);
 }
+#endif
 
 // ---- The import request -----------------------------------------------------------------
 TC_FN uint32_t le32(const uint8_t* p) { uint32_t v = 0; for (unsigned i = 0; i < 4; ++i) v |= uint32_t(p[i]) << (8 * i); return v; }
@@ -196,6 +262,15 @@ TC_FN bool parse_import(const uint8_t* bytes, uint32_t length, TxVector& tx, uin
   tx.nonce = le64(b + 24); tx.target = le64(b + 32);
   for (unsigned i = 0; i < 3; ++i) tx.reserved[i] = le64(b + 40 + 8 * i);
   bool known = tx.op == OP_CLOSE || tx.op == OP_SETTLE;
+#if TC_UNIFIED_INGRESS
+  // The unified engine's imports (contract 4): its own rules decide each (an op it does not take is UNKNOWN_OP there).
+  known = known || tx.op == OP_ORACLE_PRICE || tx.op == 7 || tx.op == 8 || tx.op == 9 || tx.op == 20 || tx.op == 21 ||
+          tx.op == 22;
+#if TC_UNIFIED_SPOT_HOUSE
+  // The spot house's line and target (contract 21.3): ring rows like every unified import's (14.7).
+  known = known || tx.op == 40 || tx.op == 41;
+#endif
+#endif
 #if TC_MAKER_SLOTS || TC_WORM_GUARD
   // TC_WORM_GUARD: the oracle mark, the worm guard's reference while the book is not two-sided (worm.cuh Mark).
   known = known || tx.op == OP_ORACLE_PRICE;
@@ -212,8 +287,14 @@ TC_FN bool parse_import(const uint8_t* bytes, uint32_t length, TxVector& tx, uin
   return known && tx.market == market;
 }
 // What the ring row says about this import row: value and source as the row carries them.
+#if TC_UNIFIED_INGRESS
+// (Contract 14.7: the body's own reserved[0] and side, whatever the op; ring_check_unified compares the rest.)
+TC_FN uint64_t row_value(const TxVector& tx) { return tx.reserved[0]; }
+TC_FN uint8_t row_source(const TxVector& tx) { return tx.side; }
+#else
 TC_FN uint64_t row_value(const TxVector& tx) { return tx.op == OP_CLOSE ? 0 : tx.reserved[0]; }
 TC_FN uint8_t row_source(const TxVector& tx) { return tx.op == OP_SETTLE ? tx.side : 0; }
+#endif
 
 static __device__ __noinline__ void put_le_bytes(uint8_t* p, uint64_t v, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) p[i] = uint8_t(v >> (8 * i));
@@ -224,14 +305,29 @@ static __device__ __noinline__ uint32_t import_request(uint8_t* out, const uint8
   for (unsigned i = 0; i < 32; ++i) { out[i] = AUTH_DOMAIN[i]; out[32 + i] = genesis[i]; }
   put_le_bytes(out + 64, IMPORT_KIND, 4); put_le_bytes(out + 68, row.market, 4); put_le_bytes(out + 96, 64, 4);
   uint8_t* b = out + 104;
+#if TC_UNIFIED_INGRESS
+  // Contract 14.7: the body is the ring row's fields one to one (the service posts zero where an op uses none).
+  b[0] = VERSION; b[1] = row.op; b[2] = row.source;
+  put_le_bytes(b + 4, row.market, 4);
+  for (unsigned i = 0; i < 8; ++i) {
+    if (i < 4) { b[8 + i] = row.reserved[i]; b[12 + i] = row.reserved[4 + i]; }
+    b[24 + i] = row.reserved[8 + i]; b[48 + i] = row.reserved[16 + i]; b[56 + i] = row.reserved[24 + i];
+  }
+  put_le_bytes(b + 32, row.n, 8);
+  put_le_bytes(b + 40, row.value, 8);
+#else
   b[0] = VERSION; b[1] = row.op; b[2] = row.op == OP_SETTLE ? row.source : 0;
   put_le_bytes(b + 4, row.market, 4);
   put_le_bytes(b + 8, row_account(row), 4);  // an oracle payout's payee; 0 in every other row
   put_le_bytes(b + 32, row.n, 8);
   if (row.op != OP_CLOSE) put_le_bytes(b + 40, row.value, 8);
+#endif
   return IMPORT_BYTES;
 }
 
+#if !TC_UNIFIED
+// (TC_UNIFIED: the credit line, oracle cash, the house revenue, the import rules and the scalar passes are
+// tc::uni::apply_import's, per section.)
 #if TC_CREDIT
 // ---- The credit line (docs/markets.md) --------------------------------------------
 // The line a credit import of target L* sets: L' = max(L*, L - f), f = co_free(owner) = row - k*(lock + reserve), so
@@ -264,27 +360,9 @@ TC_FN uint64_t credit_apply(MarketState& m, uint64_t target) {
   m.credit_limit = next;
   return next;
 }
-// Settlement with credit (section 2.5), after the payout pass: P the owner's row, real = P - L. real >= 0: the owner
-// keeps real, D = 0. real < 0: the owner's row 0, D = -real, R = total - P (everyone else's payouts). The total is the
-// rows' sum again (total - P + the owner's new row, by I2), the line 0. Returns D.
-TC_FN uint64_t credit_settle(MarketState& m) {
-  const uint64_t L = m.credit_limit;
-  m.credit_limit = 0; m.short_d = 0; m.short_r = 0;
-  if (m.credit_owner == CREDIT_NONE || m.credit_owner >= ACCOUNTS) return 0;
-  Balance& o = m.accounts[m.credit_owner];
-  const __int128 P = o.collateral, real = P - (__int128)L;
-  if (real >= 0) {
-    o.collateral = int64_t(real);
-    m.total_collateral -= L;
-    return 0;
-  }
-  const uint64_t R = m.total_collateral - uint64_t(P);
-  o.collateral = 0;
-  m.total_collateral = R;
-  m.short_d = uint64_t(-real);
-  m.short_r = R;
-  return m.short_d;
-}
+#if !TC_RANGES
+#include "credit_settle.cuh"
+#endif
 // finish_event (format B) with an amount in the outcome: `amount` low 32 bits in fills, high 32 bits in filled (a
 // settlement's D, section 2.5; no fill records: the leaf hashes the head only). With amount 0 it is finish_event.
 static __device__ __noinline__ void finish_credit_event(MarketState& m, uint8_t reason, uint32_t rested,
@@ -417,6 +495,14 @@ static __device__ __noinline__ void empty_book_scalar(MarketState& m, uint32_t& 
 #if TC_COLLATERAL
   for (uint32_t a = 0; a < ACCOUNTS; ++a) m.agg[a] = {};  // no resting order: every reserve is 0
 #endif
+#if TC_RANGES
+  // No resting order: no reserved premium. The ranges stay until settlement; `ranged` counts them (settle.cuh empty_book).
+  __builtin_memset(m.order_range, 0, sizeof(m.order_range));
+  uint32_t ranged = 0;
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) { m.prem[a] = 0; ranged += rg_flag(&m, a); }
+  m.ranged = ranged;
+  m.ranged_resting = 0;
+#endif
 }
 // The payout pass, in place: every row its settled amount (Q8), the record written.
 static __device__ __noinline__ void settle_scalar(MarketState& m, Record& r, const Terms& t, uint64_t n, uint8_t source,
@@ -428,10 +514,30 @@ static __device__ __noinline__ void settle_scalar(MarketState& m, Record& r, con
 #elif TC_COLLATERAL
   // Collateral (spec section 3.6): payout = collateral + net_lots * s, paid into
   // the row's collateral; net_lots = 0; the row keeps its 32-byte form.
+#if TC_RANGES
+  // Same per-account credit and final pool debit as the cooperative pass.
+  __int128 sum = 0;
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) {
+    const __int128 credit = range_credit(m.accounts[a], m.claims[a], t.k, s);
+    sum += credit;
+    m.accounts[a].collateral = co_payout_range(m.accounts[a], credit);
+    m.accounts[a].net_lots = 0;
+    for (auto& c : m.claims[a]) c = {};
+    m.prem[a] = 0;
+  }
+#ifndef TC_BREAK_RANGE_SETTLE_NO_POOL
+  credit_pool(m, sum);
+#endif
+  __builtin_memset(m.pool_slope, 0, sizeof(m.pool_slope));
+  m.pool_pay_at_0 = m.pool_e_bound = m.pool_wg_net = 0;
+  m.ranged = 0;
+  m.ranged_resting = 0;
+#else
   for (uint32_t a = 0; a < ACCOUNTS; ++a) {
     m.accounts[a].collateral = co_payout(m.accounts[a], s);
     m.accounts[a].net_lots = 0;
   }
+#endif
 #if TC_CREDIT
   credit_settle(m);  // the line repaid from the owner's payout, or the shortfall D and R (section 2.5)
 #endif
@@ -535,6 +641,7 @@ static __device__ __noinline__ void refuse_closed(MarketState& m, const TxVector
   finish_event(m, tx, reason == OK ? MARKET_CLOSED : reason, 0, 0, out);
 }
 #endif
+#endif  // !TC_UNIFIED
 #if TC_HELD_IMPORT_WORK && !TC_SETTLEMENT
 #error "TC_HELD_IMPORT_WORK needs TC_SETTLEMENT"
 #endif

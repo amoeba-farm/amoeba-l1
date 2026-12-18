@@ -36,6 +36,9 @@ static __device__ void write_end_fields(const uint8_t* leaves, uint64_t* pairs, 
 #if TC_CAN_ACTIVATE_TRANSFER
                                                    ,const activation::Input* activate=nullptr
 #endif
+#if TC_RELIST
+                                                   ,const relist::Record* next_contract=nullptr
+#endif
                                                    ) {
   if (blockIdx.x || threadIdx.x) return;
 #if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING
@@ -44,6 +47,9 @@ static __device__ void write_end_fields(const uint8_t* leaves, uint64_t* pairs, 
   const auto& g = actor_genesis(validator);
   auth::write32(out + 4, local.rows);
   if (!local.rows) return;
+#if TC_RELIST
+  if (next_contract && !relist::may_open(s, *next_contract)) return;
+#endif
   const auto& row = local.results[local.rows - 1];
   const uint8_t* chain = auth::signing_chain(g.id);  // the chain id the next term's opening carries
   uint32_t deprecated = s.deprecated;
@@ -51,6 +57,9 @@ static __device__ void write_end_fields(const uint8_t* leaves, uint64_t* pairs, 
   if (!term_end::opening_digest(s, g, chain, pairs, out + 48, deprecated
 #if TC_CAN_ACTIVATE_TRANSFER
                                 ,activate
+#endif
+#if TC_RELIST
+                                ,next_contract
 #endif
                                 )) return;
   term_end::roots_digest(leaves, out + 80);
@@ -66,6 +75,17 @@ extern "C" __global__ void tc_live_sink_end_fields(const uint8_t* leaves,uint64_
                                                    uint32_t add,uint8_t* out) {
   write_end_fields(leaves,pairs,next,add,out);
 }
+#if TC_RELIST
+extern "C" __global__ void tc_live_sink_relist_end_fields(const uint8_t* leaves, uint64_t* pairs, const uint8_t* next,
+    uint32_t add, uint8_t* out, const relist::Record* contract) {
+  if (!contract) { if (!blockIdx.x && !threadIdx.x) auth::write32(out, 0); return; }
+  write_end_fields(leaves, pairs, next, add, out,
+#if TC_CAN_ACTIVATE_TRANSFER
+                   nullptr,
+#endif
+                   contract);
+}
+#endif
 #if TC_CAN_ACTIVATE_TRANSFER && !TC_MARKET_TRANSFER
 extern "C" __global__ void tc_live_sink_activate_transfer(const uint8_t* leaves,uint64_t* pairs,const uint8_t* next,
     uint32_t add,uint8_t* out,const uint8_t* group,uint64_t size,const uint8_t* proofs,uint64_t bytes) {
@@ -81,6 +101,44 @@ extern "C" __global__ void tc_live_sink_upgrade_transfer(const uint8_t* leaves,u
     uint32_t add,uint8_t* out,const uint8_t* group,uint64_t size) {
   activation::Input input{group,size,nullptr,0};
   write_end_fields(leaves,pairs,next,add,out,&input);
+}
+#endif
+#if TC_SPOT_TERMINAL
+// The spot chain's terminal term end (the unified contract 16.2): the end fields of
+// tc_live_sink_end_fields, then the export hash (bytes 48..80) replaced by the adoption digest A of this state
+// (term_end::adoption_digest, 16.4) over the chain id, this term's genesis, the end position and the deprecated set
+// those fields name, with the spot-form next opening they held as the record's export hash. ok 0 when either digest
+// finds no state's book. No later spot opening can equal A (its domain is opening/s1): the chain's spot terms end here.
+extern "C" __global__ void tc_live_sink_end_terminal(const uint8_t* leaves,uint64_t* pairs,const uint8_t* next,
+                                                     uint32_t add,uint8_t* out) {
+  write_end_fields(leaves,pairs,next,add,out);
+  if (blockIdx.x || threadIdx.x || !auth::read32(out)) return;
+  const auto& s = live_committed(validator);
+  const auto& g = actor_genesis(validator);
+  uint8_t spot_hash[32], chain[32];
+  for (uint32_t i = 0; i < 32; ++i) { spot_hash[i] = out[48 + i]; chain[i] = out[112 + i]; }
+  auth::write32(out, 0);
+  if (!term_end::adoption_digest(s, g, chain, committee.genesis, auth::read64(out + 8), spot_hash,
+                                 auth::read32(out + 176), out + 48)) return;
+  auth::write32(out, 1);
+}
+#endif
+#if TC_UNIFIED
+// An adoption term's record (contract 16.4), handed by the driver after tc_live_sink_init and before the opening
+// check when its manifest carries one: `bytes` must be RECORD_BYTES with one predecessor. out[0]: 0 loaded, 14 not
+// (a record of another form, or a check that already ran). The opening check then wraps the opening's digest with it
+// and checks it against the opening and the proof (reason 14).
+__device__ uint8_t adoption_record[tc::adoption::RECORD_BYTES];
+__device__ uint32_t adoption_loaded;
+extern "C" __global__ void tc_live_sink_adoption(const uint8_t* record, uint64_t bytes, uint64_t* out) {
+  if (blockIdx.x || threadIdx.x) return;
+  out[0] = 14;
+  tc::adoption::Record r{};
+  if (opening_checked || local.error != OPENING_UNCHECKED || local.rows || adoption_loaded ||
+      !tc::adoption::read_record(record, bytes, r)) return;
+  for (uint32_t i = 0; i < tc::adoption::RECORD_BYTES; ++i) adoption_record[i] = record[i];
+  adoption_loaded = 1;
+  out[0] = 0;
 }
 #endif
 // The opening check (after tc_live_sink_init and tc_live_sink_root_leaves, before anything executes). `proof`
@@ -108,10 +166,30 @@ extern "C" __global__ void tc_live_sink_check_opening(const uint8_t* proof, uint
   bool first = true;
   for (uint32_t i = 0; i < 32; ++i) first = first && !opening_chain_field[i];
   first = first || equal(opening_chain_field, committee.genesis, 32);
+#if TC_RELIST
+  // For a successor, the predecessor's signed opening digest selects the phase.
+  if (first && s.settle.relist_week && (s.settle.relist_week != 1 || s.settle.record.phase != settle::PHASE_OPEN))
+    reason = 3;
+#endif
 #if TC_MARKET_TRANSFER
   if (first) reason = 3;  // the permanent chain must already have a certified predecessor
 #endif
   if (!te::opening_digest(s, g, first ? zero : opening_chain_field, pairs, opening, s.deprecated)) reason = 2;
+#if TC_UNIFIED
+  // An adoption term (contract 16.4): its opening hash is the digest wrapped with the record it was handed. It
+  // continues the predecessor's chain, so it is never a chain's first term (3); the record's fields are checked below,
+  // where the proof is read (14).
+  tc::adoption::Record adopted{};
+  if (adoption_loaded) {
+    if (!tc::adoption::read_record(adoption_record, tc::adoption::RECORD_BYTES, adopted)) reason = 14;
+    else if (first) reason = 3;
+    else if (!reason) {
+      uint8_t plain[32];
+      for (uint32_t i = 0; i < 32; ++i) plain[i] = opening[i];
+      tc::adoption::wrap(plain, adoption_record, opening);
+    }
+  }
+#endif
   te::roots_digest(leaves, roots);
   if (!reason && first) {
     // A chain's first term: its genesis is the chain's definition; it must not claim a previous term. Its proof is
@@ -149,6 +227,13 @@ extern "C" __global__ void tc_live_sink_check_opening(const uint8_t* proof, uint
         reason = 3; goto done;
       }
     }
+#if TC_UNIFIED
+    // An adoption's record names this chain, the predecessor term the proof ends, its end position, this market and
+    // roots, and the opening holds exactly the adopted section (contract 16.4).
+    if (adoption_loaded && (!tc::adoption::record_matches(adopted, MARKET, runtime::ROOTS, opening_chain_field,
+                                                          prev_genesis, position) ||
+                            !tc::uni_term::adopted_section_ok(s.market, MARKET))) { reason = 14; goto done; }
+#endif
     // What was signed is what this sink loaded and was given (the opening and the root keys), and what its
     // own genesis commits to (the network field: the previous genesis, the end anchor and this opening).
     if (!equal(signed_opening, opening, 32)) { reason = 5; goto done; }

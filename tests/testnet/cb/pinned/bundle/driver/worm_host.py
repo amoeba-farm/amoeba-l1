@@ -24,6 +24,7 @@ import ctypes
 import json
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -54,6 +55,76 @@ def mailbox_dict(m):
                 bids=[[q.price, q.size] for q in m.quotes[:8]][:levels],
                 asks=[[q.price, q.size] for q in m.quotes[8:16]][:levels],
                 digest=bytes(m.digest).hex())
+
+
+# The one runtime of this process when libworm.so has no worm_create (tensor/worm/worm.cu before 12 December kept the
+# runtime in file-scope variables). On the shared card host (card_host.py) every market's endpoint on a card runs in one
+# process and a library is loaded once, so a second validator's worm_init would replace the first's bank, stream,
+# graph and pacing word; the first's loop would then launch the second's graph, and after the second's endpoint closed,
+# a graph naming its unloaded view kernel and read a pacing word its context had freed.
+_PROCESS_RUNTIME = None
+_PROCESS_LOCK = threading.Lock()
+
+
+class Runtime:
+    """libworm.so's model runtime for one validator: its own (worm_create .. worm_destroy) when the library has them,
+    else the library's single runtime, refused while another validator in this process holds it."""
+    def __init__(self, lib, ctx, models, owners, view_fn, notice, flags):
+        global _PROCESS_RUNTIME
+        self.lib, self.handle, self.legacy = lib, None, not hasattr(lib, 'worm_create')
+        paths = (ctypes.c_char_p * len(models))(*[os.fsencode(m) for m in models])
+        accounts = (ctypes.c_uint32 * len(owners))(*owners)
+        head = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_int, ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        if self.legacy:
+            with _PROCESS_LOCK:
+                if _PROCESS_RUNTIME is not None:
+                    raise RuntimeError('worm: this libworm.so keeps one runtime a process (no worm_create) and another '
+                                       'validator in this process runs it: rebuild libworm.so from tensor/worm/worm.cu')
+                _PROCESS_RUNTIME = self
+            lib.worm_init.argtypes = head
+            lib.worm_mailbox.argtypes = [ctypes.c_int, ctypes.POINTER(Mailbox)]
+            lib.worm_device_mailbox.restype = ctypes.c_void_p
+            rc = lib.worm_init(ctx, paths, len(models), accounts, view_fn, notice, flags)
+            if rc:
+                self.close()
+                raise RuntimeError(f'worm: worm_init refused ({rc})')
+            return
+        lib.worm_create.argtypes = head + [ctypes.POINTER(ctypes.c_int)]
+        lib.worm_create.restype = ctypes.c_void_p
+        lib.worm_tick_of.argtypes = lib.worm_destroy.argtypes = [ctypes.c_void_p]
+        lib.worm_device_mailbox_of.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.worm_device_mailbox_of.restype = ctypes.c_void_p
+        lib.worm_mailbox_of.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(Mailbox)]
+        lib.worm_stats_of.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        status = ctypes.c_int()
+        self.handle = lib.worm_create(ctx, paths, len(models), accounts, view_fn, notice, flags, ctypes.byref(status))
+        if not self.handle:
+            raise RuntimeError(f'worm: worm_create refused ({status.value})')
+
+    def tick(self):
+        return self.lib.worm_tick() if self.legacy else self.lib.worm_tick_of(self.handle)
+
+    def device_mailbox(self, slot):
+        return self.lib.worm_device_mailbox(slot) if self.legacy else self.lib.worm_device_mailbox_of(self.handle, slot)
+
+    def mailbox(self, slot, out):
+        return self.lib.worm_mailbox(slot, out) if self.legacy else self.lib.worm_mailbox_of(self.handle, slot, out)
+
+    def stats(self, buf, n):
+        return self.lib.worm_stats(buf, n) if self.legacy else self.lib.worm_stats_of(self.handle, buf, n)
+
+    def close(self):
+        """The last evaluation finished; with worm_create, everything the runtime made in the context freed."""
+        global _PROCESS_RUNTIME
+        if self.legacy:
+            with _PROCESS_LOCK:
+                if _PROCESS_RUNTIME is self:
+                    self.lib.worm_stop()
+                    _PROCESS_RUNTIME = None
+        elif self.handle:
+            handle, self.handle = self.handle, None
+            self.lib.worm_destroy(handle)
 
 
 LEADER = 0  # a v12 term has one fixed leader, role 0 (term_fixed_authority); a new leader means a new term
@@ -226,26 +297,22 @@ class Worm:
         if len(owners) != len(models):
             raise ValueError('worm: one owner account a model')
         models, owners = [models[s] for s in slots], [owners[s] for s in slots]  # this validator's slots only
-        self.lib = ctypes.CDLL(os.environ['TC_TERM_WORM_LIB'])
-        self.lib.worm_init.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_int,
-                                       ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
-        self.lib.worm_mailbox.argtypes = [ctypes.c_int, ctypes.POINTER(Mailbox)]
-        paths = (ctypes.c_char_p * len(models))(*[os.fsencode(m) for m in models])
-        accounts = (ctypes.c_uint32 * len(owners))(*owners)
         self.owners = owners
         flags = int(os.environ.get('TC_TERM_WORM_FLAT', '0') == '1')
-        rc = self.lib.worm_init(sink.context.value, paths, len(models), accounts, function.value, self.notice, flags)
-        if rc:
-            raise RuntimeError(f'worm: worm_init refused ({rc})')
+        self.runtime = Runtime(ctypes.CDLL(os.environ['TC_TERM_WORM_LIB']), sink.context.value, models, owners,
+                               function.value, self.notice, flags)
+        if getattr(sink, 'endpoint_cleanup', None) is not None:
+            # The shared card host: the process outlives this validator. Its runtime stops (and, with worm_create, frees
+            # what it made) before the endpoint unloads the view kernel and frees the pacing word.
+            sink.endpoint_cleanup.callback(self.close)
         # Slice 4: the ordering module seals each new output of this validator's slots on its votes (TC_WORM_GUARD).
         self.source = live.source
         self.voting = False
         self.sealed_path = os.environ.get('TC_TERM_WORM_SEALED')
         self.sealed_next = 0
         if os.environ.get('TC_TERM_WORM_VOTE', '1') == '1' and self.has(live.source, 'tc_term_worm_source'):
-            self.lib.worm_device_mailbox.restype = ctypes.c_void_p
             for i, (slot, owner) in enumerate(zip(slots, owners)):
-                live.source.run('tc_term_worm_source', U64(self.lib.worm_device_mailbox(i)), U32(slot), U32(owner),
+                live.source.run('tc_term_worm_source', U64(self.runtime.device_mailbox(i)), U32(slot), U32(owner),
                                 live.results)
                 if live.words(1) != [0]:
                     raise RuntimeError(f'worm: the ordering module refused slot {slot} as a vote source')
@@ -285,14 +352,14 @@ class Worm:
                 f.write('\n'.join(lines) + '\n')
 
     def tick(self):
-        self.lib.worm_tick()
+        self.runtime.tick()
         if self.voting and self.sealed_path and time.monotonic() - getattr(self, 'last_sealed', 0.0) > 0.02:
             self.last_sealed = time.monotonic()
             self.copy_sealed()
         if self.mailbox_path and time.monotonic() - self.last_write > 0.02:
             self.last_write = time.monotonic()
             m = Mailbox()
-            if not self.lib.worm_mailbox(0, ctypes.byref(m)) and m.seq and m.seq != self.written:
+            if not self.runtime.mailbox(0, ctypes.byref(m)) and m.seq and m.seq != self.written:
                 self.written = m.seq
                 path = Path(self.mailbox_path)
                 draft = path.with_suffix('.tmp')
@@ -343,7 +410,7 @@ class Worm:
 
     def stats(self):
         buf = ctypes.create_string_buffer(4096)
-        n = self.lib.worm_stats(buf, len(buf))
+        n = self.runtime.stats(buf, len(buf))
         out = json.loads(buf.value[:n].decode())
         out.update(role=self.role, slots=self.slots)
         try:
@@ -351,7 +418,7 @@ class Worm:
         except Exception as e:  # reported, never fatal: the run's own checks stand
             out['view_vs_book'] = dict(error=str(e))
         m = Mailbox()
-        if not self.lib.worm_mailbox(0, ctypes.byref(m)):
+        if not self.runtime.mailbox(0, ctypes.byref(m)):
             out['mailbox0'] = mailbox_dict(m)
         if self.proposed:
             self.sink.run('tc_live_sink_worm_proposed', U32(1), self.live.results)
@@ -359,4 +426,4 @@ class Worm:
         return out
 
     def close(self):
-        self.lib.worm_stop()
+        self.runtime.close()

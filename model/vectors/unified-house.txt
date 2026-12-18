@@ -1,0 +1,162 @@
+# The spot house's line and target (the unified contract section 21: TC_UNIFIED_SPOT_HOUSE).
+# Read by tensor/tests/testnet/cb/traffic/oracle.py (run_unified_case, UnifiedBook(spot_house=True)) through
+# unified_fuzz.py --house, and by tensor/model/tests/unified.rs (Config::spot_house). The format is unified-u1.txt's,
+# with `house=1` on a case (the switch on), the imports house_line (op 40) and house_target (op 41), and the section
+# keys target ref ref_n ref_t frozen. Every expectation is computed by hand in the comments.
+#
+# The design grid throughout: lo 976,000, step 2,000, lot 10^13 (10,000 AMBA): cost(p) = 976,000 + 2,000 p USDC atoms a
+# lot, cost(512) = 2,000,000 ($0.0002 an AMBA). A Meteora price P (USDC atoms a whole AMBA x 10^6) is
+# floor(P x 10^13 / 10^15) = P / 100 USDC atoms a lot. HOUSE_TARGET's fields: t n, r0 price, nonce time (s),
+# a step_bps, p band_bps, r1 window_s.
+# Reasons: 2 BAD_FORMAT 4 UNKNOWN_OP 5 BAD_ACCOUNT 7 BAD_PRICE 14 MARKET_CLOSED 15 COLLATERAL_SHORT 16 CREDIT_OWNER
+# 18 ORACLE_OUT_ORDER.
+
+# ---- the line: binding, the house's quotes, a fill on credit, the AMBA lock, repayment ---------------------------------
+case house-line house=1
+genesis 0 1_000_000
+genesis 1 100_000_000 500_000_000_000_000
+genesis 2 10_000_000
+imp list m=5 side=1 a=none r0=976000 r1=2000 r2=10_000_000_000_000 => 1 0 0 0 0 0 0
+section 5 owner=none credit_limit=0 target=0 ref=0 ref_n=0 ref_t=0 frozen=0
+# a spot LIST naming an owner stays BAD_ACCOUNT (contract 4): an owner comes only by HOUSE_LINE
+imp list m=7 side=1 a=3 r0=976000 r1=2000 r2=10_000_000_000_000 => 0 1 5 0 0 0 0
+# 1 asks 1 @ 600 (2,176,000): it now has a resting order, so it cannot become the house
+req limit m=5 a=1 side=1 p=600 q=1 => 2 0 0 0 0 1 0
+imp house_line m=5 a=1 t=1 r0=5_000_000 => 3 1 5 0 0 0 0
+# account 8 is past ACCOUNTS (8)
+imp house_line m=5 a=8 t=1 r0=5_000_000 => 4 1 5 0 0 0 0
+# 0 is bound with a line of 5 USDC: its row 1,000,000 + 5,000,000; the total 111,000,000 + 5,000,000
+imp house_line m=5 a=0 t=1 r0=5_000_000 => 5 0 0 0 0 0 5000000
+section 5 owner=0 credit_limit=5000000
+row 0 usdc=6_000_000 free_usdc=6_000_000
+engine total_usdc=116_000_000
+# another account names the bound section: BAD_ACCOUNT; a field HOUSE_LINE does not use (side): BAD_FORMAT
+imp house_line m=5 a=1 t=2 r0=5_000_000 => 6 1 5 0 0 0 0
+imp house_line m=5 a=0 t=2 r0=1 side=1 => 7 1 2 0 0 0 0
+# no target yet (0): a house bid costs more than it, CREDIT_OWNER; an ask passes the band and has no AMBA behind it
+req limit m=5 a=0 side=0 p=100 q=1 => 8 1 16 0 0 0 0
+req limit m=5 a=0 side=1 p=700 q=1 => 9 1 15 0 0 0 0
+# the first sample, 2.01 x 10^8 (ref 2,010,000), starts from cost(512) = 2,000,000: dt = min(1000 - 0, 60) = 60, so it
+# may move 2,000,000 x 100 x 60 / (10^4 x 60) = 20,000; 10,000 is less: target 2,010,000, the sample itself
+imp house_target m=5 t=1 r0=201_000_000 a=100 p=2000 nonce=1000 r1=60 => 10 0 0 0 0 0 0
+section 5 target=2_010_000 ref=2_010_000 ref_n=1 ref_t=1000 frozen=0
+# the same number again, an older time, a zero window, a zero price, a price under one atom a lot
+imp house_target m=5 t=1 r0=201_000_000 a=100 p=2000 nonce=1000 r1=60 => 11 1 18 0 0 0 0
+imp house_target m=5 t=2 r0=201_000_000 a=100 p=2000 nonce=999 r1=60 => 12 1 18 0 0 0 0
+imp house_target m=5 t=2 r0=201_000_000 a=100 p=2000 nonce=1000 => 13 1 7 0 0 0 0
+imp house_target m=5 t=2 a=100 p=2000 nonce=1000 r1=60 => 14 1 7 0 0 0 0
+imp house_target m=5 t=2 r0=99 a=100 p=2000 nonce=1000 r1=60 => 15 1 7 0 0 0 0
+section 5 target=2_010_000 ref_n=1
+# target and ref are tick 517 (cost 2,010,000): a bid at 518 (2,012,000) is above min(target, ref), an ask at 516
+# (2,008,000) below max(target, ref)
+req limit m=5 a=0 side=0 p=518 q=1 => 16 1 16 0 0 0 0
+req limit m=5 a=0 side=1 p=516 q=1 => 17 1 16 0 0 0 0
+# 1 asks 1 @ 515 (2,006,000); the house's bid at 515 would cross it: CREDIT_OWNER (the house only makes)
+req limit m=5 a=1 side=1 p=515 q=1 => 18 0 0 0 0 1 0
+req limit m=5 a=0 side=0 p=515 q=1 => 19 1 16 0 0 0 0
+# bids at 514 (2,004,000): 3 lots are 6,012,000 > 6,000,000 free; 2 lots, 4,008,000, rest on 1,000,000 of its own cash
+# and 3,008,000 of the line
+req limit m=5 a=0 side=0 p=514 q=3 => 20 1 15 0 0 0 0
+req limit m=5 a=0 side=0 p=514 q=2 => 21 0 0 0 0 2 0
+row 0 usdc=6_000_000 req_usdc=4_008_000 free_usdc=1_992_000
+# 1 sells 2 @ 514 into it: the house pays 4,008,000 for 2 lots; it has drawn 5,000,000 - 1,992,000 = 3,008,000
+req limit m=5 a=1 side=1 p=514 q=2 => 22 0 0 1 2 0 1028
+fills 21:0:514:2
+row 0 usdc=1_992_000 amba=20_000_000_000_000 req_usdc=0
+row 1 usdc=104_008_000 amba=480_000_000_000_000
+section 5 roll_lots=2 roll_ticks=1028
+# while it has drawn (usdc 1,992,000 < line 5,000,000) no AMBA leaves it, and its USDC free less the line is below 0
+req withdraw m=5 a=0 side=1 r0=10_000_000_000_000 => 23 1 15 0 0 0 0
+req withdraw m=5 a=0 r0=1 => 24 1 15 0 0 0 0
+# nor does any asset move to or from it
+req move m=5 a=0 r0=1 t=3 => 25 1 16 0 0 0 0
+# it offers the 2 lots at 523 (2,022,000 >= max(target, ref))
+req limit m=5 a=0 side=1 p=523 q=2 => 26 0 0 0 0 2 0
+# the pool takes the line down to 0: it keeps what is drawn, max(0, 5,000,000 - 1,992,000) = 3,008,000; the row falls
+# by 1,992,000 to 0; total 116,000,000 - 1,992,000
+imp house_line m=5 a=0 t=2 => 27 0 0 0 0 0 3008000
+row 0 usdc=0
+section 5 credit_limit=3_008_000
+engine total_usdc=114_008_000
+# 2 buys 3 @ 523: 1 lot of 1's at 515, then the house's 2 at 523; the house is repaid: usdc 4,044,000 >= its line
+req limit m=5 a=2 side=0 p=523 q=3 => 28 0 0 2 3 0 1561
+fills 18:1:515:1 26:0:523:2
+row 0 usdc=4_044_000 amba=0
+row 2 usdc=3_950_000 amba=30_000_000_000_000
+# its own cash is 4,044,000 - 3,008,000 = 1,036,000 (its 1,000,000 and the spread, 2 x 18,000)
+req withdraw m=5 a=0 r0=1_036_001 => 29 1 15 0 0 0 0
+req withdraw m=5 a=0 r0=1_036_000 => 30 0 0 0 0 0 1036000
+# the line closes: max(0, 3,008,000 - 3,008,000) = 0
+imp house_line m=5 a=0 t=3 => 31 0 0 0 0 0 0
+row 0 usdc=0 usdc_sent=1_036_000
+section 5 owner=0 credit_limit=0
+engine total_usdc=109_964_000 total_amba=500_000_000_000_000
+# on a futures section both ops are UNKNOWN_OP
+imp list m=6 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp house_line m=6 a=0 t=1 r0=1 => 2 1 4 0 0 0 0
+imp house_target m=6 t=1 r0=1 a=1 p=1 nonce=1 r1=1 => 3 1 4 0 0 0 0
+section 6 target=0 ref=0 ref_n=0 ref_t=0 frozen=0
+
+# ---- the target: bounded steps, the house's quotes outside its bounds removed, the breaker------------------------------
+case house-target house=1
+genesis 0 10_000_000 100_000_000_000_000
+imp list m=5 side=1 a=none r0=976000 r1=2000 r2=10_000_000_000_000 => 1 0 0 0 0 0 0
+imp house_line m=5 a=0 t=1 r0=5_000_000 => 2 0 0 0 0 0 5000000
+# 2 x 10^8 is the centre: the target starts and stays at 2,000,000
+imp house_target m=5 t=1 r0=200_000_000 a=100 p=2000 nonce=1000 r1=60 => 3 0 0 0 0 0 0
+section 5 target=2_000_000 frozen=0
+# bids at 510 (1,996,000), 470 (1,916,000), 450 (1,876,000); asks at 520 (2,016,000), 530 (2,036,000)
+req limit m=5 a=0 side=0 p=510 q=1 => 4 0 0 0 0 1 0
+req limit m=5 a=0 side=0 p=470 q=1 => 5 0 0 0 0 1 0
+req limit m=5 a=0 side=0 p=450 q=1 => 6 0 0 0 0 1 0
+req limit m=5 a=0 side=1 p=520 q=1 => 7 0 0 0 0 1 0
+req limit m=5 a=0 side=1 p=530 q=1 => 8 0 0 0 0 1 0
+# 1.9 x 10^8 (ref 1,900,000) 30 s later: the target moves 2,000,000 x 100 x 30 / 600,000 = 10,000 down, to 1,990,000.
+# A bid may now cost at most min(1,990,000, 1,900,000): the bids at 510 and 470 go (2 orders, 2 lots); an ask at least
+# max(...) = 1,990,000: both stay. Gap 90,000 x 10^4 <= 2,000 x 1,990,000
+imp house_target m=5 t=2 r0=190_000_000 a=100 p=2000 nonce=1030 r1=60 => 9 0 0 0 0 2 2
+section 5 target=1_990_000 ref=1_900_000 frozen=0
+# a bid at 250 (1,476,000)
+req limit m=5 a=0 side=0 p=250 q=1 => 10 0 0 0 0 1 0
+# 1.5 x 10^8 70 s later: dt counts at most one window (60): 1,990,000 x 100 x 60 / 600,000 = 19,900, to 1,970,100;
+# gap 470,100 x 10^4 = 4,701,000,000 > 2,000 x 1,970,100 = 3,940,200,000: the breaker trips. The bid at 450 costs more
+# than min(1,970,100, 1,500,000); the one at 250 goes with the trip: 2 orders, 2 lots
+imp house_target m=5 t=3 r0=150_000_000 a=100 p=2000 nonce=1100 r1=60 => 11 0 0 0 0 2 2
+section 5 target=1_970_100 ref=1_500_000 ref_n=3 ref_t=1100 frozen=1
+book 5 1:520:7:0:1 1:530:8:0:1
+# while it holds the line does not rise: max(min(8,000,000, 5,000,000), 5,000,000 - 15,000,000) = 5,000,000
+imp house_line m=5 a=0 t=2 r0=8_000_000 => 12 0 0 0 0 0 5000000
+# a bid at 480 (1,936,000) is above 1,500,000; at 240 (1,456,000) it takes its own cash only: free 15,000,000 less the
+# line 5,000,000; 7 lots are 10,192,000, 6 lots 8,736,000
+req limit m=5 a=0 side=0 p=480 q=1 => 13 1 16 0 0 0 0
+req limit m=5 a=0 side=0 p=240 q=7 => 14 1 15 0 0 0 0
+req limit m=5 a=0 side=0 p=240 q=6 => 15 0 0 0 0 6 0
+# it may fall: max(min(1,000,000, 5,000,000), 5,000,000 - 6,264,000) = 1,000,000; the row 15,000,000 - 4,000,000
+imp house_line m=5 a=0 t=3 r0=1_000_000 => 16 0 0 0 0 0 1000000
+row 0 usdc=11_000_000 req_usdc=8_736_000
+# 10 s later: 1,970,100 x 100 x 10 / 600,000 = 3,283 (3,283.5 down), to 1,966,817; still beyond the band
+# (4,668,170,000 > 3,933,634,000) but not a trip, so the bid at 240 (inside) stays
+imp house_target m=5 t=4 r0=150_000_000 a=100 p=2000 nonce=1110 r1=60 => 17 0 0 0 0 0 0
+section 5 target=1_966_817 frozen=1
+# 1.98 x 10^8 60 s later: at most 1,966,817 x 100 x 60 / 600,000 = 19,668; 13,183 is less: the target reaches the
+# sample, 1,980,000, and the breaker releases
+imp house_target m=5 t=5 r0=198_000_000 a=100 p=2000 nonce=1170 r1=60 => 18 0 0 0 0 0 0
+section 5 target=1_980_000 ref=1_980_000 ref_n=5 ref_t=1170 frozen=0
+# an ask at 511 (1,998,000 >= 1,980,000) rests; 2.1 x 10^8 60 s later moves the target 19,800 up to 1,999,800 and an
+# ask must now cost at least max(1,999,800, 2,100,000): 511, 520 and 530 go (3 orders, 4 lots)
+req limit m=5 a=0 side=1 p=511 q=2 => 19 0 0 0 0 2 0
+imp house_target m=5 t=6 r0=210_000_000 a=100 p=2000 nonce=1230 r1=60 => 20 0 0 0 0 3 4
+section 5 target=1_999_800 ref=2_100_000 ref_n=6 ref_t=1230 frozen=0 credit_limit=1_000_000
+book 5 0:240:15:0:6
+# with its own cash above the line (11,000,000 >= 1,000,000) AMBA may leave it: all 10 lots are free
+req withdraw m=5 a=0 side=1 r0=10_000_000_000_000 => 21 0 0 0 0 0 10000000000000
+row 0 amba=90_000_000_000_000 req_amba=0
+
+# ---- the switch off: ops 40 and 41 are unknown imports (contract 10, R5: they use no field) -------------------------
+case house-off
+genesis 0 1_000_000
+imp list m=5 side=1 a=none r0=976000 r1=2000 r2=10_000_000_000_000 => 1 0 0 0 0 0 0
+imp house_line m=5 a=0 t=1 r0=5_000_000 => 2 1 2 0 0 0 0
+imp op=40 m=5 => 3 1 4 0 0 0 0
+imp op=41 m=5 => 4 1 4 0 0 0 0
+section 5 owner=none credit_limit=0

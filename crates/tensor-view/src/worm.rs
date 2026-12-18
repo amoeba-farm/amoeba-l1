@@ -655,6 +655,7 @@ mod tests {
                 accounts,
                 book: Vec::new(),
                 order_capacity: 4096,
+                house: None,
             };
             let p = Pair {
                 view,

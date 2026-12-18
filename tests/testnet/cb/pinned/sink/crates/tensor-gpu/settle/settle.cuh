@@ -114,6 +114,32 @@ TC_FN int64_t co_payout(const Balance& b, uint64_t s) {
 #endif
   return (int64_t)payout;
 }
+#if TC_RANGES
+TC_FN __int128 range_credit(const Balance& b, const RangeClaim* slots, uint64_t k, uint64_t s) {
+  __int128 payout = (__int128)b.net_lots * s;
+  for (unsigned i = 0; i < RG_MAX_CLAIMS; ++i) {
+    const RangeClaim c = slots[i];
+    if (!c.range) continue;
+    const uint64_t lo = rg_lo(c.range) * k, hi = rg_hi(c.range) * k;
+    const uint64_t tick = s < lo ? lo : s > hi ? hi : s;
+    payout += (__int128)rg_abs(c.lots) * (c.lots > 0 ? tick - lo : hi - tick);
+  }
+  return payout;
+}
+TC_FN int64_t co_payout_range(const Balance& b, __int128 credit) {
+  __int128 payout = (__int128)b.collateral + credit;
+#ifdef TC_BREAK_CO_SETTLE_OVERPAYS
+  if (payout < (__int128)b.collateral) payout = b.collateral;  // Broken build: the loser's lock is never consumed.
+#endif
+  return (int64_t)payout;
+}
+// The pool's credit: minus the sum of every account's range payout. No pool (rterms.pool outside the table): no
+// range fill was ever admitted (POOL_SHORT), so the sum is 0 and nothing is written.
+TC_FN void credit_pool(MarketState& m, __int128 sum) {
+  const uint64_t pool = uint64_t(m.rterms.pool);
+  if (pool < ACCOUNTS && sum) m.accounts[pool].collateral = (int64_t)((__int128)m.accounts[pool].collateral - sum);
+}
+#endif
 #else
 // settled_amount: cash_ticks * k + net_lots * s, exact (|.| < 2^106).
 TC_FN U128 settled_amount(Balance b, uint64_t k, uint64_t s) {
@@ -125,13 +151,24 @@ TC_FN U128 settled_amount(Balance b, uint64_t k, uint64_t s) {
 // Scratch shared by a block's threads (shared memory, not the stack).
 struct Shared {
   uint8_t leaves[2][64][32];  // ping-pong buffers of a 64-leaf tree (commit.cuh)
+#if TC_RANGES
+  uint8_t roots[4][32];
+#else
   uint8_t roots[3][32];
+#endif
   unsigned long long notional;
   uint32_t rested;
   uint32_t reason, path;
   uint64_t s;
   uint32_t ok;
+#if TC_RANGES
+  uint64_t range_sum[1024][2];  // each thread's partial sum of range payouts (128 bits: low, high)
+  uint32_t ranged;
+#endif
 };
+#if TC_RANGES && !TC_COLLATERAL
+#error "TC_RANGES needs TC_COLLATERAL (the range payout is paid into the collateral row)"
+#endif
 
 // Market::empty_book: count the resting orders and their lots, then leave the
 // book as market_init does (every level empty, every entry free in ascending
@@ -164,9 +201,61 @@ static __device__ __noinline__ void empty_book(MarketState& m, Shared& sh) {
 #if TC_COLLATERAL
   for (uint32_t a = threadIdx.x; a < ACCOUNTS; a += blockDim.x) m.agg[a] = {};
 #endif
+#if TC_RANGES
+  // Closing clears orders and releases premiums. Claims survive until settlement.
+  for (unsigned i = threadIdx.x; i < ORDERS; i += blockDim.x) m.order_range[i] = 0;
+  if (!threadIdx.x) sh.ranged = 0;
+  __syncthreads();
+  uint32_t ranged = 0;
+  for (uint32_t a = threadIdx.x; a < ACCOUNTS; a += blockDim.x) { m.prem[a] = 0; ranged += rg_flag(&m, a); }
+  atomicAdd(&sh.ranged, ranged);
+  __syncthreads();
+  if (!threadIdx.x) { m.ranged = sh.ranged; m.ranged_resting = 0; }
+#endif
   __syncthreads();
 }
 
+#if TC_RANGES
+// The block's sum of the threads' 128-bit partials: each thread's in its own slot (any blockDim up to 1,024), then
+// thread 0 adds them. Once per settlement: nothing here is on a hot path. Every thread enters.
+static __device__ __noinline__ __int128 block_sum128(__int128 mine, Shared& sh) {
+  sh.range_sum[threadIdx.x][0] = uint64_t((unsigned __int128)mine);
+  sh.range_sum[threadIdx.x][1] = uint64_t((unsigned __int128)mine >> 64);
+  __syncthreads();
+  unsigned __int128 sum = 0;
+  if (!threadIdx.x)
+    for (uint32_t t = 0; t < blockDim.x; ++t) sum += ((unsigned __int128)sh.range_sum[t][1] << 64) | sh.range_sum[t][0];
+  __syncthreads();
+  return (__int128)sum;  // thread 0's is the sum; every other thread's is 0
+}
+#endif
+
+#if TC_RANGES
+// Pay the whole-grid lots and zero-floor claims, then debit the pool for
+// the sum of payouts before the credit line is repaid.
+static __device__ __noinline__ void settle_rows(MarketState& m, uint64_t k, uint64_t s, Shared& sh) {
+  __int128 sum = 0;
+  for (uint32_t a = threadIdx.x; a < ACCOUNTS; a += blockDim.x) {
+    const __int128 credit = range_credit(m.accounts[a], m.claims[a], k, s);
+    sum += credit;
+    m.accounts[a].collateral = co_payout_range(m.accounts[a], credit);
+    m.accounts[a].net_lots = 0;
+    for (auto& c : m.claims[a]) c = {};
+    m.prem[a] = 0;
+  }
+  for (unsigned t = threadIdx.x; t < TICKS; t += blockDim.x) m.pool_slope[t] = 0;
+  sum = block_sum128(sum, sh);
+  if (!threadIdx.x) {
+#ifndef TC_BREAK_RANGE_SETTLE_NO_POOL
+    credit_pool(m, sum);
+#endif
+    m.pool_pay_at_0 = m.pool_e_bound = m.pool_wg_net = 0;
+    m.ranged = 0;
+    m.ranged_resting = 0;
+  }
+  __syncthreads();
+}
+#else
 // settle_rows: one thread an account, each row on its own, written in place.
 static __device__ __noinline__ void settle_rows(MarketState& m, uint64_t k, uint64_t s) {
   for (uint32_t a = threadIdx.x; a < ACCOUNTS; a += blockDim.x) {
@@ -185,6 +274,11 @@ static __device__ __noinline__ void settle_rows(MarketState& m, uint64_t k, uint
   }
   __syncthreads();
 }
+#endif
+
+#if TC_RANGES && TC_CREDIT
+#include "credit_settle.cuh"
+#endif
 
 // Market::settle after its phase check: empty the book, s, every row, the record.
 static __device__ __noinline__ void settle_pass(MarketState& m, Record& r, const Terms& t, uint64_t n,
@@ -193,8 +287,15 @@ static __device__ __noinline__ void settle_pass(MarketState& m, Record& r, const
   if (!threadIdx.x) sh.s = per_lot(t, value);
   __syncthreads();
   uint64_t s = sh.s;
+#if TC_RANGES
+  settle_rows(m, t.k, s, sh);
+#else
   settle_rows(m, t.k, s);
+#endif
   if (!threadIdx.x) {
+#if TC_RANGES && TC_CREDIT
+    credit_settle(m);
+#endif
     r.n = n; r.value = value; r.k = t.k; r.s = s;
     r.phase = PHASE_FINAL; r.source = source;
     for (int i = 0; i < 6; ++i) r.pad[i] = 0;

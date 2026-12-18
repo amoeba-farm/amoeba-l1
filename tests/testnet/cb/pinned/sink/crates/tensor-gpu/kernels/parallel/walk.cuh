@@ -55,7 +55,12 @@ namespace tc::parallel {
 // Fills of one window: a fill either empties a resting order or ends its taker,
 // so a window of `count` trades writes at most ORDERS + count of them.
 template<uint32_t Tile> struct WalkWork {
+#if TC_UNIFIED
+  // The unified engine: a window's trades may empty every live section's book (uni::WINDOW_FILL_BOOKS; contract 19).
+  FillRecord fills[uni::WINDOW_FILL_BOOKS*ORDERS+Tile];
+#else
   FillRecord fills[ORDERS+Tile];
+#endif
   Outcome outcomes[Tile];
   uint32_t fill_start[Tile],fill_count,error;
 #if TC_CB_INERT_FULL_MARKET && TC_COLLATERAL && !TC_MAKER_SLOTS && TC_ENGINE
@@ -69,9 +74,15 @@ template<uint32_t Tile> struct WalkWork {
   engine::Work<Tile> engine;  // the engine's scratch (16-byte aligned; not state)
 #endif
 };
+#if !TC_UNIFIED
 // tc::do_limit with each fill written to fills[k++] instead of hashed; the
 // book and balance writes are tc's, in tc's order.
 static __device__ __noinline__ uint8_t walk_limit(MarketState* m,const TxVector* tx,Outcome* o,FillRecord* fills,uint32_t& k) {
+#if TC_RANGES
+  const uint8_t reason = do_limit(m, tx, o, nullptr, nullptr, fills + k);
+  k += o->fills;
+  return reason;
+#else
 #if TC_COLLATERAL
   // Collateral (tc::do_limit; docs/markets.md): the
   // order is admitted against its owner's free collateral first, so a refused one writes no fill.
@@ -111,7 +122,7 @@ static __device__ __noinline__ uint8_t walk_limit(MarketState* m,const TxVector*
     co_agg_add(m->agg[maker_order->account],opp,-(int64_t)take,best);
 #elif TC_COLLATERAL
     // k * q * p of collateral from buyer to seller; the maker's resting lots leave its sums.
-    int64_t cash=lots*(int64_t)best*CO_K;
+    int64_t cash=lots*(int64_t)best*market_k(*m);
 #ifndef TC_BREAK_CO_FILL_KEEPS_RESERVE
     co_agg_add(m->agg[maker_order->account],opp,-(int64_t)take,best);
 #endif
@@ -169,6 +180,7 @@ static __device__ __noinline__ uint8_t walk_limit(MarketState* m,const TxVector*
     if(m->best_ask==NIL||tx->price<m->best_ask)m->best_ask=tx->price;
   }
   return OK;
+#endif
 }
 // tc::apply_event (format B) without the hash: the outcome's first 32 bytes
 // and the market, at stream position `position`.
@@ -377,6 +389,43 @@ static __device__ __noinline__ void walk_slots_after(slots::SlotMarket& s,const 
 #endif  // broken build TC_BREAK_WALK_SLOTS_KEEP_QUOTE (M8 prediction W2): emptied slot quotes keep their records
 }
 #endif
+#endif  // !TC_UNIFIED
+#if TC_UNIFIED
+// The unified engine's walk (the unified contract; slice U1b): lane 0 applies the window's
+// trades and cash requests to the engine one after another, each at its stream position (the engine's count, the
+// chain's position, set to position - 1 before it: the window's other events took the positions between), its section
+// by its market field, by uni::apply_request with the leaf deferred; its fill records are handed out into work.fills
+// (uni::fills_out: fill_start and fill_count as the market walk's, for the row proofs). Then every lane hashes the
+// window's event leaves (uni::event_leaf over each event's fill records: the bytes apply_request's inline leaf hashes),
+// as the market walk's leaf pass (walk_leaf) does: lane 0 alone hashed them until 11 December, two or three SHA-256
+// blocks a request, serially (card run 12110400). `marks`: the state's run of marks (auth::unified_marks: null when the
+// kept trees no longer follow, then rebuilt whole at the next root). The engine's lanes, a section a lane, are U3's.
+template<uint32_t Tile,typename Group,typename IdleWork=NoIdleWork>
+__device__ __noinline__ bool walk_window(uni::Engine& m,const TxVector* trades,const uint8_t (*requests)[32],
+    const uint64_t* positions,uint32_t count,WalkWork<Tile>& work,Group group,uni::Touched* marks) {
+  if(!group.rank()) {
+    work.error=count>Tile;
+    uni::fills_out.records=work.fills; uni::fills_out.count=0; uni::fills_out.capacity=uni::WINDOW_FILL_BOOKS*ORDERS+Tile;
+    uni::fills_out.overflow=0;
+    if(!work.error)for(unsigned i=0;i<count;++i) {
+      work.fill_start[i]=uni::fills_out.count;
+      m.executed=positions[i]-1;
+      uni::apply_request(&m,&trades[i],&work.outcomes[i],requests[i],marks,false);
+    }
+    work.fill_count=uni::fills_out.count;
+    if(uni::fills_out.overflow)work.error=1;   // (at most WINDOW_FILL_BOOKS x ORDERS + count fills: never)
+    uni::fills_out.records=nullptr;
+  }
+  group.sync();
+  if(work.error)return false;
+  for(unsigned i=group.task_rank();i<count;i+=group.size()) {
+    const uint32_t end=i+1<count?work.fill_start[i+1]:work.fill_count;
+    uni::event_leaf(requests[i],work.fills+work.fill_start[i],end-work.fill_start[i],&work.outcomes[i]);
+  }
+  group.sync();
+  return true;
+}
+#else
 // The walk of `count` trades on `m`, in order (lane 0), then their leaves (all
 // lanes), into work.outcomes. All lanes of the group enter.
 template<uint32_t Tile,typename Group,typename IdleWork=NoIdleWork>
@@ -435,4 +484,5 @@ __device__ __noinline__ bool walk_window(MarketState& m,const TxVector* trades,c
 #endif
   return true;
 }
+#endif  // TC_UNIFIED
 } // namespace tc::parallel

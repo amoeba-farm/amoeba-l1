@@ -35,10 +35,14 @@ constexpr uint32_t PROOF_MORE_FILLS=(rp::PAYLOAD-rp::HEAD)/rp::FILL;
 // entry then names 0 records; the head keeps its fills.
 #if TC_CREDIT
 #define TC_PROOF_RECORDS(r) ((r).kind == settle::IMPORT_KIND || (r).kind == auth::CASH ? 0u : (r).trade.fills)
+#elif TC_UNIFIED_WORM_VM
+// A unified chain's applied v2 row (kinds 19-22, stage 3): the engine's leaf binds its bound request and its head as it
+// is, no fill records (tc/unified_worm.cuh worm_close), while a TICK's head counts its batch's fills: no records.
+#define TC_PROOF_RECORDS(r) (auth::worm_vm_leaf_kind((r).kind) && !(r).control ? 0u : (r).trade.fills)
 #else
 #define TC_PROOF_RECORDS(r) ((r).trade.fills)
 #endif
-#if TC_CREDIT
+#if TC_CREDIT || TC_UNIFIED_WORM_VM
 // The row's event leaf as its client remakes it: merkle::b::event_leaf over its `nf` fill records and the head, except an
 // amount row (no records while the head's fills holds D or x), whose leaf binds its head as it is, H(event-leaf/b1 ||
 // request id || head): the leaf its execution formed (settle/chain.cuh finish_credit_event; tc.cuh apply_event's

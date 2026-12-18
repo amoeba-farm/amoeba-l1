@@ -52,6 +52,24 @@ TC_FN void capture_fields(Result& out, auth::Admission admission, const auth::Re
   out.filled=result.trade.filled;
   out.rested=result.trade.rested;
   out.notional=result.trade.notional;
+#if TC_UNIFIED
+  // The unified engine (contract 14.1): `position` is the chain's; a TRADE, CASH or IMPORT row's section position (the
+  // outcome's: a resting order's id, what a CANCEL names) is control | pad << 32. So is a deposit's (kinds 12 and 23:
+  // BRIDGE_IN on the first live section, whose position its leaf binds; contract 20.5), so its client can prove it.
+  if (result.kind==auth::TRADE || result.kind==auth::CASH || result.kind==7u /* settle::IMPORT_KIND */ ||
+      result.kind==12u /* bridge_chain::DEPOSIT_KIND */ || result.kind==23u /* bridge_chain::FUND_KIND */) {
+    out.control=uint32_t(result.trade.position); out.pad=uint32_t(result.trade.position>>32);
+  }
+#if TC_UNIFIED_WORM_VM
+  // The engine's worm (docs/worm.md 6.8, stage 3): an applied v2 row (kinds 19-22, control 0:
+  // not a paired root's AWAITING_BACKUP) is the engine's event too, its leaf over the bank section's position (the
+  // outcome's), so its reply carries that position as the rows above do; its head's status is the engine's (0), not
+  // a control head's, which tells the two apart (service/row_proofs.py proven_leaf).
+  else if (result.kind>=19u && result.kind<=22u && !result.control) {
+    out.control=uint32_t(result.trade.position); out.pad=uint32_t(result.trade.position>>32);
+  }
+#endif
+#endif
 }
 TC_FN void capture(Result& out, const auth::Request& request, auth::Admission admission,
                    const auth::Result& result) {

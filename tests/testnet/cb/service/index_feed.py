@@ -42,6 +42,8 @@ FETCH KINDS (a board source's `fetch`):
 """
 import calendar
 import html
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -215,7 +217,66 @@ def fetch_fixed(f, _pages):
     return atoms(f['value']), 0
 
 
-FETCHERS = {'cfm': fetch_cfm, 'file': fetch_file, 'fixed': fetch_fixed}
+def spot_window(batches, end_ms, window_s, start_ms=None):
+    """Newest first, across term boundaries. A tile is [start, end). If empty, step back
+    by whole tiles to the last one with distinct owners. Accumulate before rounding."""
+    width = window_s * 1000
+    if width <= 0:
+        raise ValueError('a positive spot window is required')
+    start = end_ms - width if start_ms is None else start_ms
+    if start >= end_ms or start < end_ms - width:
+        raise ValueError('spot start must be inside the requested window')
+    bucket, quote, lots = None, 0, 0
+    for batch in batches:
+        for f in batch:
+            t = f['ms']
+            if t >= end_ms:
+                continue
+            # Historical holds use the fixed Friday-08:00 tile grid. Moving
+            # the clock through an empty stretch must not change the held VWAP.
+            anchor = 115_200_000
+            tile = 0 if t >= start else 1 + (start - 1 - anchor) // width - (t - anchor) // width
+            if bucket is not None and tile > bucket:
+                return quote, lots
+            if f['taker'] == f['maker'] or (f.get('takerKey') and f['takerKey'] == f.get('makerKey')):
+                continue
+            bucket = tile
+            lots += f['qty']
+            quote += f['cost'] * f['qty']
+    return quote, lots
+
+
+def local_spot(f, gateway, **bounds):
+    """Read only our gateway. Direct loopback HTTP, with no proxy or redirects."""
+    u = urllib.parse.urlsplit(f.get('gateway') or gateway)
+    if (u.scheme != 'http' or u.path not in ('', '/') or u.username or u.password or u.query or u.fragment
+            or not (u.hostname == 'localhost' or ipaddress.ip_address(u.hostname).is_loopback)):
+        raise ValueError('l1-spot needs a loopback HTTP gateway')
+    symbol = urllib.parse.quote(str(f.get('market', 5)), safe='')
+    query = urllib.parse.urlencode(dict(window_s=int(f.get('window_s', 17280)), **bounds))
+    conn = http.client.HTTPConnection(u.hostname, u.port)
+    try:
+        conn.request('GET', f'/v1/markets/{symbol}/spot-window?{query}')
+        reply = conn.getresponse()
+        if reply.status != 200:
+            raise ValueError(f'spot gateway returned HTTP {reply.status}')
+        return json.load(reply)
+    finally:
+        conn.close()
+
+
+def spot_sample(row):
+    lots = row['lots']
+    # Spot and futures both specify 10,000 AMBA per lot. One cost unit is
+    # one USDC atom per lot, already the board source's six-decimal scale.
+    return ((2 * row['quote'] + lots) // (2 * lots), row['ts']) if lots else None
+
+
+def fetch_l1_spot(f, pages):
+    return spot_sample(local_spot(f, getattr(pages, 'gateway', 'http://127.0.0.1:4500')))
+
+
+FETCHERS = {'l1-spot': fetch_l1_spot, 'cfm': fetch_cfm, 'file': fetch_file, 'fixed': fetch_fixed}
 
 
 class BoardSource:
@@ -322,8 +383,12 @@ class Reporter:
             if not getattr(o, 'board', None):
                 o.feed_value(None)        # a heartbeat: no definition, nothing to read for it
                 continue
-            values = self.src.read_market(o.board, log=self.log)
             try:
+                if getattr(c, 'weekly', False):
+                    import weekly
+                    values = weekly.observation(c, self.src, self.log)
+                else:
+                    values = self.src.read_market(o.board, log=self.log)
                 o.feed_values(values)
             except Exception as error:  # noqa: BLE001
                 self.log('index-feed-error', market=c.symbol, error=repr(error)[:200])

@@ -199,10 +199,19 @@ export PINNED_ORDERING_DEFINES SINK_EXTRA_FLAGS
 # tc_live_sink_checkpoint_*: background checkpoints (docs/runtime.md).
 export SINK_EXTRA_ENTRIES=tc_live_sink_checkpoint_size,tc_live_sink_checkpoint_attach,tc_live_sink_checkpoint_stats,tc_live_sink_checkpoint_layout,tc_live_sink_checkpoint_committed,tc_live_sink_authority,tc_live_sink_open_sessions,tc_live_sink_root_leaves,tc_live_sink_end_fields,tc_live_sink_check_opening,tc_live_sink_opened_check,tc_live_sink_result_board,tc_live_sink_result_fault,tc_live_sink_bridge_config,tc_live_sink_bridge_turn,tc_live_sink_bridge_opened,tc_live_sink_bridge_pending,tc_live_copy_ahead_stats,tc_live_follower_exec_mode,tc_live_retry_facts,tc_live_kept_slot_stats,tc_live_refusal_equivalence_stats$extra_entries
 if [[ ${TC_MARKET_TRANSFER:-0} == 0 && ${TC_TEST_FAUCET:-0} == 0 &&
-      " $SINK_EXTRA_FLAGS " == *' -DTC_SERVICE_OPENING=1 '* && " $SINK_EXTRA_FLAGS " != *' -DTC_SPOT=1 '* ]]; then
-  # (A spot sink has no shared USDC registry to activate: core_b_live_sink.cu leaves the kernel out under TC_SPOT.)
+      " $SINK_EXTRA_FLAGS " == *' -DTC_SERVICE_OPENING=1 '* && " $SINK_EXTRA_FLAGS " != *' -DTC_SPOT=1 '* &&
+      " $SINK_EXTRA_FLAGS " != *' -DTC_UNIFIED=1 '* ]]; then
+  # (A spot sink has no shared USDC registry to activate: core_b_live_sink.cu leaves the kernel out under TC_SPOT; a
+  # unified sink has none either: one chain, one balance an account.)
   SINK_EXTRA_ENTRIES+=,tc_live_sink_activate_transfer
 fi
+# The adoption (the unified contract 16): a spot sink built for its chain's last term
+# (TC_SPOT_TERMINAL) ends it terminal; a unified sink takes an adoption term's record before its opening check.
+if [[ " $SINK_EXTRA_FLAGS " == *' -DTC_SPOT_TERMINAL=1 '* ]]; then SINK_EXTRA_ENTRIES+=,tc_live_sink_end_terminal; fi
+if [[ " $SINK_EXTRA_FLAGS " == *' -DTC_UNIFIED=1 '* ]]; then SINK_EXTRA_ENTRIES+=,tc_live_sink_adoption; fi
+# The engine's worm on a unified chain (-DTC_UNIFIED_WORM_VM=1, docs/worm.md 6.8): where its
+# worm work is, read by the host's stall check (worm_vm_host.py Stall). Only that sink defines it.
+if [[ " $SINK_EXTRA_FLAGS " == *' -DTC_UNIFIED_WORM_VM=1 '* ]]; then SINK_EXTRA_ENTRIES+=,tc_live_sink_worm_vm_trace; fi
 export PINNED_PROFILE_OVERLAY="$cb/traffic/arrival-mixed-profile.json"
 if [[ $strict == 1 ]]; then
   overlay=$(mktemp)

@@ -20,8 +20,7 @@ class LiveReceipts:
     def __init__(self, bodies, args, gpu, image):
         self.bodies, self.source = bodies, gpu
         self.client = copy.copy(gpu)  # Distinct module in the keyless client's existing context.
-        self.client.module = Handle()
-        gpu.load(ctypes.byref(self.client.module), os.fsencode(image))
+        self.client.module = gpu.claim_module(image)
         self.client.check_stack()
 
         self.output = gpu.alloc(12 * 8)

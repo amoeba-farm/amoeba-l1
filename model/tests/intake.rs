@@ -305,6 +305,11 @@ mod four {
 
     impl Four {
         fn new() -> Self {
+            Self::with_bases([0; 4])
+        }
+
+        /// Validator v's service with price base `bases[v]` (`Pipe::price_base`, the gateway's `--price-base`).
+        fn with_bases(bases: [u64; 4]) -> Self {
             let log = live_log();
             let g = PipeGenesis {
                 chain: CHAIN,
@@ -325,6 +330,7 @@ mod four {
                 .map(|v| {
                     let mut p = Pipe::new(g.clone(), v, &log.genesis).unwrap();
                     p.prices = true;
+                    p.price_base = bases[v];
                     p
                 })
                 .collect();
@@ -477,5 +483,82 @@ mod four {
             f.feed(t, None);
         }
         assert_eq!(f.prices(0).len(), before);
+    }
+
+    /// The feed of the test above: a listing value, heartbeats, the same value printed again, a new value.
+    fn run_feed(f: &mut Four) {
+        let mut t = T0 + 120;
+        for value in [Some(100_000_000), Some(100_000_000), Some(103_000_000)] {
+            f.feed(t, value);
+            for _ in 0..3 {
+                t += 60;
+                f.feed(t, None);
+            }
+            t += 60;
+        }
+    }
+
+    /// A re-anchored chain's base (the carried mark index + 1): every price row is the unbased chain's with n moved
+    /// up by the base, the same at all four services, and the leader's imports of them agree everywhere. So the card
+    /// takes the first one (n above the carried index) and the ring checks match as before.
+    #[test]
+    fn a_base_moves_every_price_row_n_by_the_base_at_every_service() {
+        const BASE: u64 = 5730; // RAMX carried worm_vm_mark_n 5729 on 11 December
+        let mut plain = Four::new();
+        run_feed(&mut plain);
+        let mut based = Four::with_bases([BASE; 4]);
+        run_feed(&mut based);
+        let want: Vec<Row> = plain
+            .prices(0)
+            .iter()
+            .map(|r| Row {
+                n: r.n + BASE,
+                ..*r
+            })
+            .collect();
+        assert!(want.len() >= 3, "{want:?}");
+        assert!(
+            want.iter().all(|r| r.n > BASE - 1),
+            "every n above the carried index"
+        );
+        for v in 0..4 {
+            assert_eq!(based.prices(v), want, "validator {v}'s ring");
+        }
+        let imported: Vec<Row> = based.pipes[3]
+            .imports
+            .iter()
+            .map(|(_, r)| *r)
+            .filter(|r| r.op == OP_ORACLE_PRICE)
+            .collect();
+        assert_eq!(imported, want, "the leader imported each, base included");
+        for v in 0..4 {
+            assert!(
+                imported.iter().all(|r| based.pipes[v].agrees(r)),
+                "validator {v} agrees"
+            );
+        }
+        // The rows' order and the leader's newest-only rule see the same order: n only grows.
+        assert!(want.windows(2).all(|w| w[0].n < w[1].n));
+    }
+
+    /// The risk the gateway must exclude: one service on another base derives other rows. The leader's imports are then
+    /// rows that service never derived (its card's ring lacks them: refused there while the others take them).
+    #[test]
+    fn a_service_on_another_base_disagrees_with_every_price_import() {
+        let mut f = Four::with_bases([5730, 5730, 5730, 0]);
+        run_feed(&mut f);
+        let imported: Vec<Row> = f.pipes[0]
+            .imports
+            .iter()
+            .map(|(_, r)| *r)
+            .filter(|r| r.op == OP_ORACLE_PRICE)
+            .collect();
+        assert!(!imported.is_empty());
+        assert!(imported.iter().all(|r| f.pipes[1].agrees(r)));
+        assert!(
+            imported.iter().all(|r| !f.pipes[3].agrees(r)),
+            "validator 3's rows are numbered from 0"
+        );
+        assert_ne!(f.prices(3), f.prices(0));
     }
 }

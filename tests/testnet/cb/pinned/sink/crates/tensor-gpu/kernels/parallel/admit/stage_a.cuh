@@ -193,8 +193,15 @@ TC_FN bool control_boundary(const auth::Request& rq, const auth::Genesis<R>& gen
 #endif
   if (rq.length < auth::HEADER_BYTES || !control_kind(auth::read32(rq.bytes + 64))) return false;
   auth::Parsed p;
+#if TC_UNIFIED
+  // The unified engine: a request's market names a section, not the chain (apply_with checks no market; contract 14.1).
+  (void)market;
+  return auth::parse(rq.bytes, rq.length, p) && control_kind(p.kind) && p.account < R &&
+         auth::equal(rq.bytes + 32, auth::signing_chain(genesis.id), 32);
+#else
   return auth::parse(rq.bytes, rq.length, p) && control_kind(p.kind) && p.account < R && p.market == market &&
          auth::equal(rq.bytes + 32, auth::signing_chain(genesis.id), 32);
+#endif
 }
 
 #if TC_CB_REFUSED_CONTROLS
@@ -279,8 +286,9 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
     else refuse(refused);
     return;
   }
-#if TC_SPOT
-  // Kind 23 on a spot market (bridge_chain.cuh deposit_refusal takes it): as kind 12.
+#if TC_SPOT || TC_UNIFIED
+  // Kind 23 on a spot market (bridge_chain.cuh deposit_refusal takes it): as kind 12. The unified engine's too (its
+  // rows' amba).
   if (tc::bridge_chain::is_fund(rq->bytes, rq->length)) {
     const auto refused = auth::deposit_refusal(*s, *genesis, rq->bytes, rq->length, *scratch);
     if (refused == auth::APPLIED || refused == auth::CORRUPT_STATE) a->key[i] = BARRIER;
@@ -288,7 +296,7 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
     return;
   }
 #endif
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
   // Kind 23 WORM_FUND (worm/worm_vm_fund.cuh), as kind 12: one its admission refuses is a static refusal, else a barrier
   // (its bank rules run in the scalar walk).
   if (tc::bridge_chain::is_fund(rq->bytes, rq->length)) {
@@ -327,7 +335,9 @@ static __device__ __noinline__ void admit_static(const auth::State<R,S,H>* s, co
 #endif
   if (!auth::parse(rq->bytes, rq->length, p)) { refuse(auth::MALFORMED); return; }
   if (!auth::equal(rq->bytes + 32, auth::signing_chain(genesis->id), 32)) { refuse(auth::WRONG_GENESIS); return; }
+#if !TC_UNIFIED
   if (p.market != s->market.market) { refuse(auth::WRONG_MARKET); return; }
+#endif
   if (p.account >= R) { refuse(auth::UNKNOWN_ACCOUNT); return; }
 #if TC_MAKER_SLOTS
   const bool root = !auth::session_kind(p.kind);

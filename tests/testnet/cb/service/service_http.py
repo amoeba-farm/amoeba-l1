@@ -10,11 +10,21 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 from service_api import expiry_of, GRID, owner_of
+import range_book as RB
 import fixture as F
 import genesis as G
 import bridge as B
 import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the validators
 import shared_usdc as USDC
+import public_views as PV  # what the public reads show (Handler.private)
+
+# A request from the machine itself (or an operator's tunnel to it) with no proxy in between: peer and Host loopback, no
+# forwarding header. Every public path adds at least one: a CDN's CF-Connecting-IP, the web VM's nginx
+# X-Forwarded-For (and Host its upstream's name), Next's rewrite proxy (the path without nginx) X-Forwarded-Host, -Proto
+# and -Port. Anything else is public.
+LOOPBACK = frozenset({'127.0.0.1', '::1', '::ffff:127.0.0.1', 'localhost'})
+FORWARDED = ('CF-Connecting-IP', 'True-Client-IP', 'X-Forwarded-For', 'X-Real-IP', 'Forwarded', 'X-Forwarded-Host',
+             'X-Forwarded-Proto', 'X-Forwarded-Port', 'Via')
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -35,6 +45,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return value.split(',')[0].strip()[:64]
         return self.client_address[0]
 
+    def private(self):
+        """Whether this request may read the full views (public_views.py): on the admin socket, or from a loopback
+        peer that named a loopback Host and came through no proxy. The site's visitors reach the public port through
+        nginx and a tunnel (their peer is 127.0.0.1 too), so the headers decide; a missing Host is public."""
+        if self.admin:
+            return True
+        peer, headers = getattr(self, 'client_address', ('',)), getattr(self, 'headers', None) or {}
+        if peer[0] not in LOOPBACK or any(headers.get(h) for h in FORWARDED):
+            return False
+        host = (headers.get('Host') or '').strip().lower()
+        host = host[1:host.index(']')] if host.startswith('[') and ']' in host else host.rsplit(':', 1)[0]
+        return host in LOOPBACK
+
     def send(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -45,8 +68,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):  # noqa: N802
-        if self.admin:
-            return self.send(404, {"error": "the admin socket serves POST /v1/l1/admin/ only"})
+        # The admin socket serves the same reads, always in full (Handler.private).
         api = self.api
         url = urlparse(self.path)
         q = {k: v[-1] for k, v in parse_qs(url.query).items()}
@@ -54,6 +76,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if seg[:3] == ['v1','l1','usdc']:
                 return self.send(*api.usdc(seg[3:]))
+            if len(seg) == 4 and seg[:2] == ['v1', 'markets'] and seg[3] == 'spot-window':
+                c = api.hub.chain(seg[2])
+                if c is None:
+                    return self.send(404, dict(error='unknown market'))
+                return self.send(200, api.spot_window(c, q))
             bridge = api.hub.bridge
             if seg == ['v1', 'l1', 'bridge'] and bridge is not None:
                 def about_bridge():
@@ -94,12 +121,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (KeyError, ValueError) as error:
             return self.send(400, {"error": str(error)})
         except Exception as error:
-            return self.send(500, {"error": str(error)})
+            # The text of an unexpected failure is the server's (paths, Solana's replies): local callers only.
+            return self.send(500, {"error": str(error) if self.private() else "internal error"})
         if body is None:
             return self.send(404, {"error": "not served by the L1 service"})
         self.send(*body)
 
     def route(self, seg, q):
+        """A GET route's (status, body); the full views trimmed to public_views' for a public caller."""
+        body = self.route_full(seg, q)
+        if body is None or self.private():
+            return body
+        trim = {('v1', 'config'): PV.config, ('v1', 'l1', 'status'): PV.status, ('v1', 'stake'): PV.stake}.get(tuple(seg))
+        if trim is None and seg == ['v1', 'carryover'] and not q.get('owner'):
+            trim = PV.carryover
+        return body if trim is None or body[0] != 200 else (body[0], trim(body[1]))
+
+    def route_full(self, seg, q):
         api, hub = self.api, self.api.hub
         if seg == ['health']:
             return 200, {"ok": True, "service": True, "chainTime": int(time.time())}
@@ -147,7 +185,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return 404, {"error": "unknown account"}
             return 200, {"account": owner_of(account), "assets": hub.bridge.account_view(account)}
         if seg == ['v1', 'markets']:
-            return 200, {"markets": [api.market_view(c) for c in hub.chains]}
+            return 200, {"markets": [api.market_view(c) for c in hub.markets()]}
         if seg[:2] == ['v1', 'markets'] and len(seg) >= 3:
             c = hub.chain(seg[2])
             if c is None:
@@ -159,8 +197,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return 200, api.book(c)
             if rest == ['depth']:
                 lo, hi = int(q.get('lo', 0)), int(q.get('hi', GRID))
-                if not 0 <= lo < hi <= GRID:
-                    return 400, {"error": "0 <= lo < hi <= grid"}
+                RB.range_pad(lo, hi)
                 return 200, api.depth(c, lo, hi)
             if rest == ['trades']:
                 limit = max(1, min(1000, int(q.get('limit', 100))))
@@ -184,7 +221,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not tail:
                 return 200, api.account(owner)
             if tail == ['stake']:
-                return 200, api.account_stake(owner)     # the account's AMBA in the credit pool (none: zero)
+                # the account's AMBA in the credit pool (none: zero); ?market= the market its slot is on
+                return 200, api.account_stake(owner, q.get('market'))
             empty = {"history": {"owner": owner, "items": []},
                      "portfolio": {"owner": owner, "now": None, "points": []}}
             if tail == ['earn']:
@@ -216,7 +254,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not isinstance(body,dict):
                     return self.send(400,dict(error='expected a JSON object',code='malformed'))
                 return self.send(*api.usdc(seg[3:],body))
-            if seg in (['v1', 'l1', 'account'], ['v1', 'l1', 'orders'], ['v1', 'l1', 'cancel']) and not api.hub.legacy_signing:
+            if seg in (['v1', 'l1', 'account'], ['v1', 'l1', 'orders'], ['v1', 'l1', 'cancel'],
+                       ['v1', 'l1', 'worm', 'stake']) and not api.hub.legacy_signing:
                 return self.send(404, {"error": "this gateway signs for no one: send your signed request to /v1/l1/submit"})
             if seg == ['v1', 'l1', 'account']:
                 return self.send(200, {"account": owner_of(api.hub.account_for(str(body['owner'])))})
@@ -224,6 +263,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(*api.place(body))
             if seg == ['v1', 'l1', 'cancel']:
                 return self.send(*api.cancel(body))
+            if seg == ['v1', 'l1', 'worm', 'stake']:
+                return self.send(*api.worm_stake(body))
             if seg == ['v1', 'l1', 'submit']:
                 return self.send(*api.relay(body))
             if seg == ['v1', 'l1', 'oracle', 'encode']:
@@ -247,6 +288,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # price and test AMBA, only on a TEST pool (--credit-test).
                 if seg == ['v1', 'stake']:
                     return self.send(*api.stake(body))
+                if seg == ['v1', 'stake', 'deposit']:
+                    return self.send(*api.hub.credit.deposit_check(body))
                 if seg == ['v1', 'stake', 'price']:
                     return self.send(*api.hub.credit.test_event('price', body))
                 if seg == ['v1', 'stake', 'test-amba']:
@@ -299,6 +342,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 add = c.request_deprecation(sum(1 << F.SCHEMES[x] for x in set(schemes)))
                 return self.send(202, {"status": "deprecation requested for the next term", "market": c.key,
                                        "add": add, "then": "POST /v1/l1/admin/rollover"})
+            if seg in (['v1', 'l1', 'admin', 'list'], ['v1', 'l1', 'admin', 'retire']):
+                # A unified chain's sections (service_unified.SectionFeed; contract 4, 14.7): LIST a new market into
+                # the chain {market: the chain, id, symbol, kind spot|futures, words [3] (spot lo, step, lot; futures
+                # lo_value, value_per_tick, k), owner?, product?, expiry?}, or RETIRE a Final section {market, id}.
+                c = api.chain_of(body)
+                if getattr(c, 'sections', None) is None:
+                    return self.send(400, {"error": f"{c.key} is not a unified chain"})
+                if seg[-1] == 'list':
+                    kind = {'futures': 0, 'spot': 1}[str(body.get('kind', 'spot'))]
+                    owner = int(body.get('owner', 0xFFFFFFFF))
+                    roots = c.term.market.roots if c.term is not None else 0
+                    if owner != 0xFFFFFFFF and not 0 <= owner < roots:
+                        # The card refuses a credit owner past the roots (contract 19): no opening could carry it.
+                        return self.send(400, {"error": f"owner: an account below {roots}, or none"})
+                    pend = c.sections.list(int(body['id']), str(body['symbol']).upper(), kind,
+                                           [int(w) for w in body['words']], owner,
+                                           int(body.get('product', 0)), int(body.get('expiry', 0)))
+                else:
+                    pend = c.sections.retire(int(body['id']))
+                reply = pend.reply if pend is not None else None
+                done = reply and reply['admission'] == 0 and (reply.get('outcome') or {}).get('status') == 0
+                return self.send(200 if done else 409,
+                                 {"admission": reply and reply['admission'], "position": reply and reply['position'],
+                                  "outcome": reply and reply.get('outcome')})
             if seg == ['v1', 'l1', 'admin', 'rollover']:
                 chains = [api.chain_of(body)] if body.get('market') else api.hub.chains
                 for c in chains:
@@ -359,7 +426,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 class AdminHandler(Handler):
     """The admin socket: POST /v1/l1/admin/... (rollover; and outside a named profile the TEST routes fake-deposit and
-    submit-raw). Bound to its own local address, which the site's proxy and the VM's tunnel do not forward."""
+    submit-raw), and every GET route with its full view (public_views.py). Bound to its own local address, which the
+    site's proxy and the VM's tunnel do not forward."""
     admin = True
 
 

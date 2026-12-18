@@ -34,13 +34,13 @@
 //! - The tape (the snapshot's eight trades) holds the newest v2 batch fills. Continuous
 //!   fills are not recorded in it yet (see the Slice 2 report).
 use super::registry::{
-    Bank, Funded, Owned, Worm, CO_K, CO_TOP, MAX_WORM_ORDERS, TICK_MAX, TICK_MIN,
+    Bank, Funded, Kind, Owned, Worm, CO_K, CO_TOP, MAX_WORM_ORDERS, TICK_MAX, TICK_MIN,
 };
 use crate::{
     abi::{OrderIntent, Side, TradeEntry, WormAccountView, WormHeader},
     tick::{
         transition_with, Account, Disposition, Embedding, Fill, IntentOutcome, MarketInput, Order,
-        Priority, Registry,
+        Priority, Registry, POST_ONLY,
     },
     Hash,
 };
@@ -68,6 +68,17 @@ pub struct CbMarket {
     pub book: Vec<CbOrder>,
     /// The order pool's size (`tc.cuh` ORDERS).
     pub order_capacity: usize,
+    /// A spot section's house and its committed bounds (contract 21.4); none on futures.
+    pub house: Option<House>,
+}
+
+/// The spot house's bounds, in quote atoms a lot: its bids at most `bid_max` (min(target,
+/// ref)), its asks at least `ask_min` (max(target, ref)); it only makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct House {
+    pub account: u32,
+    pub bid_max: i64,
+    pub ask_min: i64,
 }
 
 /// Core B's per-account resting sums (`tc.cuh` CoAgg), in wide integers.
@@ -184,6 +195,9 @@ fn ordinary(slot: u32) -> Account {
 }
 
 struct CoreB<'a> {
+    kind: Kind,
+    /// The house's VM account and bounds (a spot section's), if it runs a worm.
+    house: Option<(Account, i64, i64)>,
     rows: &'a BTreeMap<Account, Funded>,
     order_capacity: usize,
     /// Distinct quote levels per side each worm's stake allows (`StakeParams::levels`).
@@ -191,10 +205,22 @@ struct CoreB<'a> {
 }
 impl Embedding for CoreB<'_> {
     fn admit(&self, book: &[Order], replaced: Option<usize>, c: &Order) -> bool {
-        if c.price % CO_K != 0 {
+        let Some(tick) = self.kind.tick_of(c.price) else {
             return false;
+        };
+        if let Some((house, bid_max, ask_min)) = self.house {
+            // The house only makes, inside its committed bounds (contract 21.4).
+            if c.account == house
+                && (c.flags & POST_ONLY == 0
+                    || if c.side == Side::Bid {
+                        c.price > bid_max
+                    } else {
+                        c.price < ask_min
+                    })
+            {
+                return false;
+            }
         }
-        let tick = c.price / CO_K;
         if !(i64::from(TICK_MIN)..=i64::from(TICK_MAX)).contains(&tick)
             || c.size > i64::from(u32::MAX)
         {
@@ -216,7 +242,8 @@ impl Embedding for CoreB<'_> {
             if o.side == c.side {
                 prices.insert(o.price);
             }
-            g.add(o.side as u8, i128::from(o.size), i128::from(o.price / CO_K));
+            let t = self.kind.tick_of(o.price).unwrap_or(0);
+            g.add(o.side as u8, i128::from(o.size), i128::from(t));
         }
         if own > MAX_WORM_ORDERS
             || prices.len() as u64 > u64::from(self.levels.get(&c.account).copied().unwrap_or(0))
@@ -225,7 +252,7 @@ impl Embedding for CoreB<'_> {
         }
         g.add(c.side as u8, i128::from(c.size), i128::from(tick));
         let row = self.rows[&c.account];
-        g.fits_i64() && co_free(row.net_lots, row.collateral, &g) >= 0
+        g.fits_i64() && self.kind.funds(row, &g)
     }
 }
 
@@ -298,6 +325,7 @@ pub fn apply_tick(
             .iter()
             .any(|o| !in_domain(o.tick) || o.remaining == 0)
         || !(1..=10_000).contains(&input.initial_margin_bps)
+        || matches!(bank.kind, Kind::Spot { .. }) && input.initial_margin_bps != 10_000
     {
         return Err(TickRefusal::InvalidInput);
     }
@@ -321,7 +349,8 @@ pub fn apply_tick(
     let mut m = market.clone();
     b.release(epoch);
     let position = m.executed + 1;
-    let mark_atoms = i64::from(mark) * CO_K;
+    let kind = bank.kind;
+    let mark_atoms = kind.price(mark);
 
     // 2. Continuous fills of worm orders since the last tick (at each order's own tick).
     let by_position: BTreeMap<u64, &CbOrder> = m.book.iter().map(|o| (o.position, o)).collect();
@@ -342,10 +371,7 @@ pub fn apply_tick(
                 }
                 (filled > 0).then(|| {
                     let lots = i64::from(filled);
-                    (
-                        if o.side == BID { lots } else { -lots },
-                        i64::from(o.tick) * CO_K,
-                    )
+                    (if o.side == BID { lots } else { -lots }, kind.price(o.tick))
                 })
             })
             .collect();
@@ -356,9 +382,10 @@ pub fn apply_tick(
             basis_fill(w, lots, price);
         }
         let row = m.accounts.get(&w.sub_account).copied().unwrap_or_default();
-        if w.basis_lots != row.net_lots {
-            w.basis_lots = row.net_lots;
-            w.basis_cost = i128::from(row.net_lots) * i128::from(mark_atoms);
+        let held = kind.position_lots(row);
+        if w.basis_lots != held {
+            w.basis_lots = held;
+            w.basis_cost = i128::from(held) * i128::from(mark_atoms);
         }
     }
 
@@ -396,7 +423,7 @@ pub fn apply_tick(
             client_id,
             side: if o.side == BID { Side::Bid } else { Side::Ask },
             flags,
-            price: i64::from(o.tick) * CO_K,
+            price: kind.price(o.tick),
             size: i64::from(o.remaining),
             priority: Priority::Opening(o.position),
         });
@@ -421,18 +448,20 @@ pub fn apply_tick(
     let ledger = rows
         .iter()
         .map(|(&account, row)| {
+            let position_lots = kind.position_lots(*row);
             let entry_price = match account {
-                Account::Worm(id) if row.net_lots != 0 => b.worms[&id].entry_price(),
+                Account::Worm(id) if position_lots != 0 => b.worms[&id].entry_price(),
                 _ => 0,
             };
-            let equity =
-                i128::from(row.collateral) + i128::from(row.net_lots) * i128::from(mark_atoms);
-            let equity = i64::try_from(equity).map_err(|_| TickRefusal::Overflow)?;
+            let equity = kind.equity(*row, Some(mark)).ok_or(TickRefusal::Overflow)?;
+            let collateral = kind
+                .view_collateral(*row, Some(mark))
+                .ok_or(TickRefusal::Overflow)?;
             Ok((
                 account,
                 WormAccountView {
-                    collateral: row.collateral,
-                    position_lots: row.net_lots,
+                    collateral,
+                    position_lots,
                     entry_price,
                     equity,
                     open_orders: counts.get(&account).copied().unwrap_or(0),
@@ -471,6 +500,12 @@ pub fn apply_tick(
         })
         .collect();
     let embedding = CoreB {
+        kind,
+        // A house's bounds are a spot section's (contract 21.4): none on futures, as in CUDA.
+        house: m
+            .house
+            .filter(|_| matches!(kind, Kind::Spot { .. }))
+            .map(|h| (account_of(h.account), h.bid_max, h.ask_min)),
         rows: &rows,
         order_capacity: m.order_capacity,
         levels: &levels,
@@ -571,7 +606,9 @@ pub fn apply_tick(
         }
     }
     // Fills at the one clearing price.
-    let clearing_tick = result.clearing_price.map(|p| (p / CO_K) as u16);
+    let clearing_tick = result
+        .clearing_price
+        .map(|p| kind.tick_of(p).expect("a clearing price on the grid") as u16);
     let mut fills = Vec::new();
     for f in &result.fills {
         let Fill {
@@ -585,10 +622,7 @@ pub fn apply_tick(
         for (account, dl, dc) in [(*buyer, lots, -cash), (*seller, -lots, cash)] {
             let slot = slot_of(account);
             let row = m.accounts.entry(slot).or_default();
-            let n = i128::from(row.net_lots) + i128::from(dl);
-            let c = i128::from(row.collateral) + dc;
-            row.net_lots = i64::try_from(n).map_err(|_| TickRefusal::Overflow)?;
-            row.collateral = i64::try_from(c).map_err(|_| TickRefusal::Overflow)?;
+            *row = kind.fill(*row, dl, dc).ok_or(TickRefusal::Overflow)?;
             if let Account::Worm(id) = account {
                 basis_fill(b.worms.get_mut(&id).unwrap(), dl, trade.price);
             }
@@ -610,7 +644,7 @@ pub fn apply_tick(
             client_id: o.client_id,
             side: o.side as u8,
             flags: o.flags,
-            tick: (o.price / CO_K) as u16,
+            tick: kind.tick_of(o.price).expect("a placed price on the grid") as u16,
             size: o.size as u32,
             position: m.executed,
         });
@@ -662,7 +696,7 @@ pub fn apply_tick(
     // Core B; this is the published state's invariant).
     for (&slot, row) in &m.accounts {
         let g = agg_of(&m.book, slot);
-        if co_free(row.net_lots, row.collateral, &g) < 0 && sub_of.contains_key(&slot) {
+        if !kind.funds(*row, &g) && sub_of.contains_key(&slot) {
             return Err(TickRefusal::Overflow);
         }
     }

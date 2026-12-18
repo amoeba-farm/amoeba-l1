@@ -1,0 +1,875 @@
+# The unified engine's hand vectors (the unified contract, slice U0).
+# Read by tensor/tests/testnet/cb/traffic/oracle.py (check_unified, UnifiedBook) and tensor/model/tests/unified.rs
+# (model/src/unified.rs). Every expectation is computed by hand in the comments; nothing here was generated.
+#
+# Lines (`#` to the end of a line is a comment):
+#   case NAME [accounts=8] [orders=24] [sections=8] [directory=256] [faucet=1]   a fresh engine (the defaults shown)
+#   genesis ACCOUNT USDC [AMBA]                       a genesis row (counters 0; the totals their sums)
+#   req|imp OP [FIELD=VALUE ...] => POSITION STATUS REASON FILLS FILLED RESTED NOTIONAL
+#   place [FIELD=VALUE ...] => ...                    the harness's PLACE (contract section 5)
+#       OP: limit cancel deposit withdraw bridge_in oracle_in move (requests); close settle oracle_price credit
+#       oracle_out house_revenue list retire roll (imports); or op=N. FIELDs (TxVector, 0 when absent): v version,
+#       side, f flags, m market, a account, p price, q qty, pad, nonce, t target, r0 r1 r2 reserved.
+#   fills [POSITION:ACCOUNT:PRICE:QTY ...]            the last event's fill records, exactly, in order
+#   row ACCOUNT KEY=VALUE ...                         usdc amba usdc_received usdc_sent amba_received amba_sent
+#                                                     req_usdc req_amba free_usdc free_amba
+#   section MARKET KEY=VALUE ...                      kind executed live phase product expiry lo_value vpt k lo step
+#                                                     lot roll_lots roll_ticks rolls n value rk (the record's k) s
+#                                                     source owner credit_limit short_d short_r oracle_in oracle_out
+#                                                     net.ACCOUNT agg.ACCOUNT=B,SB,A,SA
+#   book MARKET [SIDE:PRICE:POSITION:ACCOUNT:REMAINING ...]   the section's whole book in book order
+#   dir MARKET KEY=VALUE ...                          kind state (1 live, 2 retired) slot
+#   engine KEY=VALUE ...                              executed total_usdc total_amba sections directory
+# VALUEs: decimal, 0x hex, `none` (0xFFFFFFFF, CREDIT_NONE), 2^N, 2^N+K, 2^N-K; `_` separators allowed.
+# Reasons: 1 BAD_VERSION 2 BAD_FORMAT 3 BAD_MARKET 4 UNKNOWN_OP 5 BAD_ACCOUNT 6 BAD_SIDE 7 BAD_PRICE 8 BAD_QTY
+# 9 NOT_FOUND 10 NOT_OWNER 11 REMAINDER_DROPPED 12 ARITHMETIC_OVERFLOW 14 MARKET_CLOSED 15 COLLATERAL_SHORT
+# 16 CREDIT_OWNER 18 ORACLE_OUT_ORDER 24 SECTION_FULL 25 SECTION_BUSY 26 ROLL_MISMATCH. T = 1,023 throughout.
+
+# ---- positions (contract section 2) ----------------------------------------------------------------------------------
+case positions
+genesis 0 100000
+genesis 1 100000
+# no section 1 yet: BAD_MARKET at position 0 (the engine still counts it)
+req limit m=1 a=0 side=0 p=10 q=1 => 0 1 3 0 0 0 0
+# futures section 1 (lo 0, 1 a tick, k 2): position 1 of the new section
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+# the id again: BAD_MARKET and no position, though it names a live section (which stays at 1)
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 0 1 3 0 0 0 0
+section 1 executed=1 kind=0 phase=0 owner=none lo_value=0 vpt=1 k=2
+# spot section 2: tick p costs 100 + 10 p USDC a lot of 1,000 AMBA; product 7, expiry 99
+imp list m=2 side=1 a=none r0=100 r1=10 r2=1000 p=7 nonce=99 => 1 0 0 0 0 0 0
+section 2 executed=1 kind=1 product=7 expiry=99 lo=100 step=10 lot=1000 owner=none
+# 0 bids 1 @ 10 in section 1 (its position 2, where it rests): reserve = -(T x 0 - 10) = 10, k 2: 20 held
+req limit m=1 a=0 side=0 p=10 q=1 => 2 0 0 0 0 1 0
+row 0 usdc=100000 req_usdc=20 free_usdc=99980
+# 1 bids 2 @ tick 5 in section 2 (its position 2): 2 x 150 = 300 held
+req limit m=2 a=1 side=0 p=5 q=2 => 2 0 0 0 0 2 0
+row 1 req_usdc=300 free_usdc=99700
+# 1 sells 1 @ 10 in section 1 (position 3) into 0's bid (position 2): 0 pays 2 x 10 = 20 to 1; 1 is short 1, which
+# holds 2 x 1,023 = 2,046, plus its spot bid's 300
+req limit m=1 a=1 side=1 p=10 q=1 => 3 0 0 1 1 0 10
+fills 2:0:10:1
+row 0 usdc=99980 req_usdc=0 free_usdc=99980
+row 1 usdc=100020 req_usdc=2346 free_usdc=97674
+section 1 executed=3 live=0 net.0=1 net.1=-1
+section 2 executed=2 live=1
+book 2 0:5:2:1:2
+book 1
+# a refusal naming a live section takes its position: account 9 is past ACCOUNTS (8), position 4
+req limit m=1 a=9 side=0 p=1 q=1 => 4 1 5 0 0 0 0
+# so does BAD_VERSION (position 5)
+req limit m=1 v=1 a=0 side=0 p=1 q=1 => 5 1 1 0 0 0 0
+# another's order: NOT_OWNER at section 2's position 3
+req cancel m=2 a=0 side=0 p=5 t=2 => 3 1 10 0 0 0 0
+# an import naming no live section: position 0
+imp settle m=3 t=1 r0=5 => 0 1 3 0 0 0 0
+# its owner's cancel: section 2 position 4, 2 lots back; 1 now holds only its short's 2,046
+req cancel m=2 a=1 side=0 p=5 t=2 => 4 0 0 0 0 2 0
+row 1 req_usdc=2046 free_usdc=97974
+section 1 executed=5
+section 2 executed=4 live=0
+dir 1 state=1 kind=0 slot=0
+dir 2 state=1 kind=1 slot=1
+# 12 events, two live sections, 200,000 USDC (fills move it, nothing enters or leaves)
+engine executed=12 sections=2 directory=2 total_usdc=200000 total_amba=0
+
+# ---- the request form, in contract 3.1's order -------------------------------------------------------------------------
+case request-form faucet=0
+genesis 0 1000 1000
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=2 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0
+# each event naming section 1 takes its next position, 2 onwards, refused or not
+req limit m=1 v=1 f=1 a=0 side=0 p=1 q=1 => 2 1 1 0 0 0 0            # the version first
+req limit m=99 f=1 a=0 side=0 p=1 q=1 => 0 1 2 0 0 0 0               # BAD_FORMAT before BAD_MARKET (no position)
+req limit m=1 pad=1 a=0 side=0 p=1 q=1 => 3 1 2 0 0 0 0
+req limit m=1 a=0 side=0 p=1 q=1 r0=1 => 4 1 2 0 0 0 0               # reserved[0] on LIMIT
+req cancel m=1 a=0 side=0 p=1 t=1 r0=1 => 5 1 2 0 0 0 0              # and on CANCEL
+req limit m=1 a=0 side=0 p=1 q=1 r1=1 => 6 1 2 0 0 0 0               # reserved[1] on an op but WITHDRAW and MOVE
+req bridge_in m=1 a=0 side=0 r0=1 r1=1 => 7 1 2 0 0 0 0
+# WITHDRAW carries both (its destination, not read): 1 USDC out of 1,000
+req withdraw m=1 a=0 side=0 r0=1 r1=5 r2=1 => 8 0 0 0 0 0 1
+req move m=1 a=0 side=0 t=1 r0=1 r2=1 => 9 1 2 0 0 0 0               # reserved[2] on MOVE
+req withdraw m=1 a=0 side=0 p=1 r0=1 => 10 1 2 0 0 0 0               # a cash op's price
+req withdraw m=1 a=0 side=0 q=1 r0=1 => 11 1 2 0 0 0 0               # its qty
+req bridge_in m=1 a=0 side=0 t=1 r0=1 => 12 1 2 0 0 0 0              # a target on a cash op but MOVE
+req oracle_in m=1 a=0 side=1 r0=1 => 13 1 2 0 0 0 0                  # ORACLE_IN's side
+req move m=1 a=0 side=0 t=2^32 r0=1 => 14 1 2 0 0 0 0                # MOVE's target past u32
+req move m=1 a=0 side=0 t=1 r0=1 r1=2 => 15 1 2 0 0 0 0              # an open tag whose low 3 bits are not 1
+req op=3 m=1 a=0 r1=1 => 16 1 2 0 0 0 0                              # an unknown op with reserved[1]
+# an unknown op's reserved[0] is a form error (ruling R9, today's validate): BAD_FORMAT; its price, qty and target are
+# not: UNKNOWN_OP
+req op=3 m=1 a=0 r0=1 p=5 q=5 t=5 => 17 1 2 0 0 0 0
+req op=3 m=1 a=0 p=5 q=5 t=5 => 18 1 4 0 0 0 0
+req limit m=99 a=99 side=9 p=5000 => 0 1 3 0 0 0 0                   # BAD_MARKET before the rest
+req op=3 m=1 a=99 => 19 1 4 0 0 0 0                                  # UNKNOWN_OP before BAD_ACCOUNT
+req op=12 m=1 a=0 => 20 1 4 0 0 0 0
+req oracle_in m=2 a=0 r0=1 => 2 1 4 0 0 0 0                          # ORACLE_IN naming a spot section (its position 2)
+req deposit m=2 a=99 side=0 r0=1 => 3 1 5 0 0 0 0                    # the form before the faucet's UNKNOWN_OP
+req deposit m=2 a=0 side=0 r0=1 => 4 1 4 0 0 0 0                     # no faucet: UNKNOWN_OP
+req limit m=1 a=8 side=2 p=1024 => 21 1 5 0 0 0 0                    # BAD_ACCOUNT (ACCOUNTS 8) before the side
+req limit m=1 a=0 side=2 p=1024 => 22 1 6 0 0 0 0                    # BAD_SIDE before the price
+req withdraw m=1 a=0 side=2 r0=1 => 23 1 6 0 0 0 0                   # a cash op's asset past 1
+req limit m=1 a=0 side=0 p=1024 => 24 1 7 0 0 0 0                    # BAD_PRICE before a qty of 0
+req cancel m=1 a=0 side=1 p=1024 t=1 => 25 1 7 0 0 0 0
+req limit m=1 a=0 side=0 p=1023 => 26 1 8 0 0 0 0                    # qty 0
+req cancel m=1 a=0 side=0 p=5 t=999 q=5 => 27 1 9 0 0 0 0            # a cancel's qty is not read: NOT_FOUND
+# a LIMIT's nonce and target are not read: 1 @ 1 rests, k x 1 = 2 held
+req limit m=1 a=0 side=0 p=1 q=1 nonce=77 t=5 => 28 0 0 0 0 1 0
+row 0 usdc=999 amba=1000 usdc_sent=1 req_usdc=2 free_usdc=997
+# 2 LISTs and 32 requests
+engine executed=34 total_usdc=999 total_amba=1000
+section 1 executed=28
+section 2 executed=4
+
+# ---- the import form (contract section 4) ------------------------------------------------------------------------------
+case import-form
+genesis 0 1000
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=2 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0
+imp close m=1 v=1 side=1 => 2 1 1 0 0 0 0                            # the version first
+imp close m=1 f=1 => 3 1 2 0 0 0 0
+imp close m=1 q=1 => 4 1 2 0 0 0 0
+imp close m=1 pad=1 => 5 1 2 0 0 0 0
+imp close m=1 side=1 => 6 1 2 0 0 0 0                                # CLOSE uses no side
+imp close m=1 r0=1 => 7 1 2 0 0 0 0
+imp close m=1 nonce=1 => 8 1 2 0 0 0 0
+imp settle m=1 a=1 => 9 1 2 0 0 0 0
+imp settle m=1 p=1 => 10 1 2 0 0 0 0
+imp settle m=1 r1=1 => 11 1 2 0 0 0 0
+imp settle m=1 side=2 => 12 1 6 0 0 0 0                              # SETTLE's side is its source: BAD_SIDE
+imp oracle_price m=1 side=1 => 13 1 6 0 0 0 0
+imp oracle_price m=1 a=1 => 14 1 2 0 0 0 0
+imp credit m=1 side=1 => 15 1 6 0 0 0 0
+imp credit m=1 r2=1 => 16 1 2 0 0 0 0
+imp oracle_out m=1 p=1 a=0 t=1 r0=1 => 17 1 2 0 0 0 0                # ORACLE_OUT has no price
+imp oracle_out m=1 side=1 a=0 t=1 r0=1 => 18 1 6 0 0 0 0
+imp house_revenue m=1 nonce=1 => 19 1 2 0 0 0 0
+imp house_revenue m=1 side=1 => 20 1 6 0 0 0 0
+imp retire m=1 t=1 => 21 1 2 0 0 0 0                                 # RETIRE uses only its market
+imp retire m=1 a=1 => 22 1 2 0 0 0 0
+imp roll m=2 side=1 => 2 1 2 0 0 0 0                                 # ROLL: market and target only (the ruling of
+imp roll m=2 a=1 => 3 1 2 0 0 0 0                                    # 10 December: the engine computes the grid)
+imp roll m=2 p=1 => 4 1 2 0 0 0 0
+imp roll m=2 nonce=1 => 5 1 2 0 0 0 0
+imp roll m=2 t=1 r0=1 => 6 1 2 0 0 0 0
+imp roll m=2 t=1 r1=1 => 7 1 2 0 0 0 0
+imp roll m=2 t=1 r2=1 => 8 1 2 0 0 0 0
+imp op=6 m=1 => 23 1 4 0 0 0 0                                       # an op no import has: UNKNOWN_OP
+imp op=6 m=99 => 0 1 3 0 0 0 0
+imp op=6 m=1 t=1 => 24 1 2 0 0 0 0                                   # reading: an unknown op uses no field
+imp close m=99 side=1 => 0 1 2 0 0 0 0                               # BAD_FORMAT before BAD_MARKET
+imp close m=99 => 0 1 3 0 0 0 0
+imp roll m=1 t=1 => 25 1 4 0 0 0 0                                   # futures take no ROLL
+imp close m=2 => 9 1 4 0 0 0 0                                       # spot takes none of these
+imp settle m=2 => 10 1 4 0 0 0 0
+imp oracle_price m=2 => 11 1 4 0 0 0 0
+imp credit m=2 => 12 1 4 0 0 0 0
+imp oracle_out m=2 a=0 t=1 r0=1 => 13 1 4 0 0 0 0
+imp house_revenue m=2 a=0 t=1 r0=1 => 14 1 4 0 0 0 0
+imp retire m=2 => 15 1 4 0 0 0 0
+imp list m=3 t=1 side=0 a=none r0=0 r1=1 r2=2 => 0 1 2 0 0 0 0       # LIST uses no target
+imp list m=1 t=1 => 0 1 2 0 0 0 0                                    # reading: the form before BAD_MARKET
+imp list m=3 q=1 side=0 a=none r0=0 r1=1 r2=2 => 0 1 2 0 0 0 0
+imp oracle_price m=1 t=4 r0=500 => 26 0 0 0 0 0 0                    # admitted: nothing moves
+imp credit m=1 t=1 r0=5 => 27 1 5 0 0 0 0                            # no credit owner: BAD_ACCOUNT
+imp house_revenue m=1 a=0 t=1 r0=1 => 28 1 5 0 0 0 0                 # no owner
+imp close m=1 t=5 => 29 0 0 0 0 0 0                                  # an empty book: nothing rests
+section 1 phase=1 n=5
+imp close m=1 t=6 => 30 1 14 0 0 0 0                                 # Closed: MARKET_CLOSED
+imp oracle_price m=1 t=7 r0=1 => 31 1 14 0 0 0 0                     # not Open
+# settled at 2^64 - 1 with source 1: (2^64 - 1 - 0) x 2 / 1 is past the cap: s = T k = 2,046
+imp settle m=1 t=8 r0=2^64-1 side=1 => 32 0 0 0 0 0 0
+section 1 phase=2 n=8 value=2^64-1 rk=2 s=2046 source=1
+imp settle m=1 t=9 r0=1 => 33 1 14 0 0 0 0                           # Final: MARKET_CLOSED
+imp credit m=1 t=1 r0=1 => 34 1 14 0 0 0 0                           # Final before BAD_ACCOUNT
+imp oracle_price m=1 side=1 => 35 1 6 0 0 0 0                        # BAD_SIDE before the phase
+row 0 usdc=1000
+
+# ---- cross-section margin: summed, never netted (contract 1.4) ----------------------------------------------------------
+case margin
+genesis 0 10000
+genesis 1 1000000
+genesis 2 2000
+genesis 3 1000000
+imp list m=10 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0          # "Q4", k 2
+imp list m=11 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0          # "Q1", k 2
+# 0 at its limit in section 10: bid 5 @ 1,000 reserves 5,000 ticks, k 2: 10,000, its whole row
+req limit m=10 a=0 side=0 p=1000 q=5 => 2 0 0 0 0 5 0
+row 0 req_usdc=10000 free_usdc=0
+# so in section 11: a bid of 1 @ 1 needs 2 more: short
+req limit m=11 a=0 side=0 p=1 q=1 => 2 1 15 0 0 0 0
+# an ask of 1 @ 1,022: ask_gain = 1,022 - 1,023 = -1, reserve 1, 2 held: short
+req limit m=11 a=0 side=1 p=1022 q=1 => 3 1 15 0 0 0 0
+# an ask at the cap risks nothing (ask_gain 1,023 - 1,023 = 0): it rests, nothing held
+req limit m=11 a=0 side=1 p=1023 q=1 => 4 0 0 0 0 1 0
+row 0 req_usdc=10000 free_usdc=0
+req withdraw m=11 a=0 side=0 r0=1 => 5 1 15 0 0 0 0
+# the bid cancelled (section 10 position 3): 10,000 free again
+req cancel m=10 a=0 side=0 p=1000 t=2 => 3 0 0 0 0 5 0
+row 0 free_usdc=10000 req_usdc=0
+# 3 quotes both: an ask of 1 @ 600 in section 10 (ask_gain 600 - 1,023 = -423: 846 held) and a bid of 1 @ 600 in
+# section 11 (bid_gain -600: 1,200 held)
+req limit m=10 a=3 side=1 p=600 q=1 => 4 0 0 0 0 1 0
+req limit m=11 a=3 side=0 p=600 q=1 => 6 0 0 0 0 1 0
+row 3 req_usdc=2046
+# 2 (2,000) buys 1 @ 600 in section 10: pays 2 x 600 = 1,200; a long of 1 holds nothing more
+req limit m=10 a=2 side=0 p=600 q=1 => 5 0 0 1 1 0 600
+fills 4:3:600:1
+row 2 usdc=800 req_usdc=0 free_usdc=800
+# then sells 1 @ 600 in section 11: it would get 1,200 back (2,000) but its short holds 2 x 1,023 = 2,046 there:
+# free -46. Netted against its long in section 10 it would hold about nothing; summed, it is refused.
+req limit m=11 a=2 side=1 p=600 q=1 => 7 1 15 0 0 0 0
+row 2 usdc=800 free_usdc=800
+# 46 more (the bridge) and it is admitted exactly: 846 + 1,200 = 2,046 = k T
+req bridge_in m=11 a=2 side=0 r0=46 => 8 0 0 0 0 0 46
+req limit m=11 a=2 side=1 p=600 q=1 => 9 0 0 1 1 0 600
+fills 6:3:600:1
+row 2 usdc=2046 usdc_received=46 req_usdc=2046 free_usdc=0
+# 3 is short 1 in section 10 (2,046) and long 1 in section 11 (0): the two do not offset either
+row 3 usdc=1000000 req_usdc=2046 free_usdc=997954
+section 10 net.2=1 net.3=-1
+section 11 net.2=-1 net.3=1 net.0=0
+book 11 1:1023:4:0:1
+engine total_usdc=2012046
+
+# ---- a spot bid draws on the USDC a futures order holds ----------------------------------------------------------------
+case spot-and-futures
+genesis 0 5000
+genesis 1 0 10000
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=2 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0     # cost(p) = 100 + 10 p a lot of 1,000 AMBA
+# a futures bid of 2 @ 1,000: 2 x 2,000 = 4,000 held, 1,000 free
+req limit m=1 a=0 side=0 p=1000 q=2 => 2 0 0 0 0 2 0
+row 0 req_usdc=4000 free_usdc=1000
+# a spot bid of 6 @ 9 (cost 190): 1,140 > 1,000: short
+req limit m=2 a=0 side=0 p=9 q=6 => 2 1 15 0 0 0 0
+# 5 @ 9 = 950: rests; 50 free
+req limit m=2 a=0 side=0 p=9 q=5 => 3 0 0 0 0 5 0
+row 0 req_usdc=4950 free_usdc=50
+# and the futures side has 50 left: a bid of 1 @ 26 (2 x 26 = 52) is short, 1 @ 25 (50) fits exactly
+req limit m=1 a=0 side=0 p=26 q=1 => 3 1 15 0 0 0 0
+req limit m=1 a=0 side=0 p=25 q=1 => 4 0 0 0 0 1 0
+row 0 req_usdc=5000 free_usdc=0
+req withdraw m=2 a=0 side=0 r0=1 => 4 1 15 0 0 0 0
+# 1 sells 3 lots (3,000 AMBA of its 10,000) @ 0 into the spot bid @ 9: 0 pays 3 x 190 = 570 (what those lots held)
+# and gets 3,000 AMBA; its last 2 @ 9 hold 380, its futures bids 4,050: 4,430, all it has
+req limit m=2 a=1 side=1 p=0 q=3 => 5 0 0 1 3 0 27
+fills 3:0:9:3
+row 0 usdc=4430 amba=3000 req_usdc=4430 free_usdc=0 free_amba=3000 req_amba=0
+row 1 usdc=570 amba=7000 req_amba=0 free_amba=7000
+section 2 roll_lots=3 roll_ticks=27
+# 1 asks 7 @ 20: 7,000 AMBA held, none free
+req limit m=2 a=1 side=1 p=20 q=7 => 6 0 0 0 0 7 0
+row 1 req_amba=7000 free_amba=0
+req withdraw m=1 a=1 side=1 r0=1 => 5 1 15 0 0 0 0
+req move m=1 a=1 side=1 t=2 r0=1 => 6 1 15 0 0 0 0
+# 0's AMBA asks: 3 @ 30 hold its 3,000
+req limit m=2 a=0 side=1 p=30 q=3 => 7 0 0 0 0 3 0
+row 0 req_amba=3000 free_amba=0
+book 2 0:9:3:0:2 1:20:6:1:7 1:30:7:0:3
+engine total_usdc=5000 total_amba=10000
+
+# ---- k per section ---------------------------------------------------------------------------------------------------
+case k-per-section
+genesis 0 7160
+genesis 1 1000
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0           # k 2
+imp list m=2 side=0 a=none r0=10 r1=3 r2=5 => 1 0 0 0 0 0 0          # k 5, lo_value 10, 3 a tick
+# bids at 0 hold nothing (bid_gain = 0 - 0)
+req limit m=1 a=1 side=0 p=0 q=1 => 2 0 0 0 0 1 0
+req limit m=2 a=1 side=0 p=0 q=1 => 2 0 0 0 0 1 0
+row 1 req_usdc=0
+# 0 sells 1 @ 0 in section 1: short 1 at k 2 holds 2 x 1,023 = 2,046
+req limit m=1 a=0 side=1 p=0 q=1 => 3 0 0 1 1 0 0
+fills 2:1:0:1
+row 0 usdc=7160 req_usdc=2046 free_usdc=5114
+# the same in section 2 holds 5 x 1,023 = 5,115 > 5,114: short
+req limit m=2 a=0 side=1 p=0 q=1 => 3 1 15 0 0 0 0
+req bridge_in m=2 a=0 side=0 r0=1 => 4 0 0 0 0 0 1
+# now exactly: 2,046 + 5,115 = 7,161
+req limit m=2 a=0 side=1 p=0 q=1 => 5 0 0 1 1 0 0
+fills 2:1:0:1
+row 0 usdc=7161 req_usdc=7161 free_usdc=0
+imp close m=1 t=7 => 4 0 0 0 0 0 0
+section 1 phase=1 n=7
+# a Closed section's positions still hold: 0's 2,046 there
+row 0 req_usdc=7161
+# section 1 settles at 100: s = min(100 x 2 / 1, 2 x 1,023) = 200: 0 pays 200, 1 gets 200
+imp settle m=1 t=8 r0=100 side=0 => 5 0 0 0 0 0 0
+row 0 usdc=6961 req_usdc=5115 free_usdc=1846
+row 1 usdc=1200
+section 1 phase=2 n=8 value=100 rk=2 s=200 source=0 net.0=0 net.1=0
+# section 2 settles at 100: s = (100 - 10) x 5 / 3 = 150: 0 pays 150, 1 gets 150
+imp settle m=2 t=1 r0=100 side=1 => 6 0 0 0 0 0 0
+row 0 usdc=6811 req_usdc=0 free_usdc=6811
+row 1 usdc=1350
+section 2 phase=2 value=100 rk=5 s=150 source=1 net.0=0
+# at or below lo_value nothing is paid: a third section (lo 10) settled at 10
+imp list m=3 side=0 a=none r0=10 r1=3 r2=5 => 1 0 0 0 0 0 0
+imp settle m=3 t=1 r0=10 => 2 0 0 0 0 0 0
+section 3 s=0 rk=5
+engine total_usdc=8161
+
+# ---- the house rules (design 2.3, contract 3.2-3.4) -------------------------------------------------------------------
+case house
+genesis 0 1000
+genesis 1 100000
+genesis 2 100000
+imp list m=1 side=0 a=0 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0              # account 0 is section 1's house
+imp list m=2 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=3 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0
+section 1 owner=0 credit_limit=0
+section 2 owner=none
+section 3 owner=none
+# a second house row for 0: BAD_ACCOUNT
+imp list m=4 side=0 a=0 r0=0 r1=1 r2=2 => 0 1 5 0 0 0 0
+# with no line it rests in its own section: 1 @ 100 holds 200
+req limit m=1 a=0 side=0 p=100 q=1 => 2 0 0 0 0 1 0
+row 0 req_usdc=200 free_usdc=800
+# elsewhere, futures or spot, any line: CREDIT_OWNER
+req limit m=2 a=0 side=0 p=100 q=1 => 2 1 16 0 0 0 0
+req limit m=3 a=0 side=0 p=1 q=1 => 2 1 16 0 0 0 0
+# its cancel passes
+req cancel m=1 a=0 side=0 p=100 t=2 => 3 0 0 0 0 1 0
+# the line: free 1,000, L' = max(5,000, 0 - 1,000) = 5,000: its row 6,000, the total 206,000
+imp credit m=1 t=1 r0=5000 => 4 0 0 0 0 0 5000
+row 0 usdc=6000 free_usdc=6000
+section 1 credit_limit=5000
+engine total_usdc=206000
+# the line open: its own LIMIT too; a cancel still passes the rule (nothing there: NOT_FOUND)
+req limit m=1 a=0 side=0 p=100 q=1 => 5 1 16 0 0 0 0
+req cancel m=1 a=0 side=0 p=100 t=2 => 6 1 9 0 0 0 0
+# a withdraw takes at most free less the line: 6,000 - 5,000 = 1,000 (named section 2, then 3: a row op)
+req withdraw m=2 a=0 side=0 r0=1001 => 3 1 15 0 0 0 0
+req withdraw m=3 a=0 side=0 r0=1000 => 3 0 0 0 0 0 1000
+row 0 usdc=5000 usdc_sent=1000
+# MOVE from or to a house row: CREDIT_OWNER, before the free; between two others it moves
+req move m=2 a=0 side=0 t=1 r0=1 => 4 1 16 0 0 0 0
+req move m=2 a=1 side=0 t=0 r0=1 => 5 1 16 0 0 0 0
+req move m=2 a=1 side=0 t=2 r0=1 => 6 0 0 0 0 0 1
+# ORACLE_IN by a house, here in another section: CREDIT_OWNER
+req oracle_in m=2 a=0 r0=1 => 7 1 16 0 0 0 0
+# the house's quote (PLACE, as a worm's), section 1 position 7: a bid of 4 @ 500 holds 2 x 2,000 = 4,000
+place m=1 a=0 side=0 p=500 q=4 => 7 0 0 0 0 4 0
+row 0 req_usdc=4000 free_usdc=1000
+# its withdraw bound is free - L = 1,000 - 5,000 < 0: even 1 is refused
+req withdraw m=1 a=0 side=0 r0=1 => 8 1 15 0 0 0 0
+# 1 sells 4 @ 500 into it: the house pays 2 x 4 x 500 = 4,000 out of its row; 1 (99,999) is short 4 and gets 4,000;
+# its short holds 2 x 4 x 1,023 = 8,184
+req limit m=1 a=1 side=1 p=500 q=4 => 9 0 0 1 4 0 2000
+fills 7:0:500:4
+row 0 usdc=1000 req_usdc=0 free_usdc=1000
+row 1 usdc=103999 req_usdc=8184 free_usdc=95815
+row 2 usdc=100001
+section 1 net.0=4 net.1=-4
+# the line lowered, clamped at exposure: free 1,000, L' = max(1,000, 5,000 - 1,000) = 4,000: row 0, total 204,000
+imp credit m=1 t=2 r0=1000 => 10 0 0 0 0 0 4000
+row 0 usdc=0 free_usdc=0
+section 1 credit_limit=4000
+engine total_usdc=204000
+# a CREDIT past 2^62: L' = 2^62 + 1
+imp credit m=1 t=3 r0=2^62+1 => 11 1 15 0 0 0 0
+# the total past 2^62: L' = 2^62 - 1, total 204,000 + 2^62 - 1 - 4,000 > 2^62
+imp credit m=1 t=3 r0=2^62-1 => 12 1 15 0 0 0 0
+# exactly to 2^62: L' - 4,000 = 2^62 - 204,000, L' = 2^62 - 200,000 = 4,611,686,018,427,187,904
+imp credit m=1 t=3 r0=4611686018427187904 => 13 0 0 0 0 0 4611686018427187904
+engine total_usdc=2^62
+row 0 usdc=4611686018427183904
+
+# ---- settlement into rows, with a short (D in fills) ------------------------------------------------------------------
+case settle-short
+genesis 0 1000
+genesis 1 100000
+genesis 2 100000
+imp list m=1 side=0 a=0 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=2 side=0 a=none r0=0 r1=1 r2=100 => 1 0 0 0 0 0 0         # k 100
+# the line: L' = max(4,000, 0 - 1,000) = 4,000: row 5,000
+imp credit m=1 t=1 r0=4000 => 2 0 0 0 0 0 4000
+row 0 usdc=5000
+# the house's bid 4 @ 500 (PLACE) holds 4,000; 1 sells into it: the house pays 4,000, 1 is short 4 (8,184 held)
+place m=1 a=0 side=0 p=500 q=4 => 3 0 0 0 0 4 0
+req limit m=1 a=1 side=1 p=500 q=4 => 4 0 0 1 4 0 2000
+fills 3:0:500:4
+row 0 usdc=1000 free_usdc=1000
+row 1 usdc=104000 req_usdc=8184 free_usdc=95816
+engine total_usdc=205000
+# 1 bids 1 @ 1,000 in section 2 (k 100): 100,000 held > 95,816 free
+req limit m=2 a=1 side=0 p=1000 q=1 => 2 1 15 0 0 0 0
+# settled at 100: s = 200. The house: P = 1,000 + 4 x 200 = 1,800, real = 1,800 - 4,000 = -2,200: its row 0,
+# D = 2,200 (fills 2,200, filled 0), the total 205,000 - 1,800 = 203,200 = R. Account 1: 104,000 - 4 x 200 = 103,200.
+imp settle m=1 t=5 r0=100 side=0 => 5 0 0 2200 0 0 0
+row 0 usdc=0
+row 1 usdc=103200 req_usdc=0 free_usdc=103200
+section 1 phase=2 credit_limit=0 short_d=2200 short_r=203200 s=200 net.1=0 net.0=0
+engine total_usdc=203200
+# its cash is usable in section 2 at once: the 100,000 bid now rests
+req limit m=2 a=1 side=0 p=1000 q=1 => 3 0 0 0 0 1 0
+row 1 req_usdc=100000 free_usdc=3200
+# no haircut (open question O1): 3,200 out whole; one more is refused
+req withdraw m=1 a=1 side=0 r0=3201 => 6 1 15 0 0 0 0
+req withdraw m=1 a=1 side=0 r0=3200 => 7 0 0 0 0 0 3200
+# a section that settled short never retires (short_d != 0); no revenue either (the house row is 0)
+imp retire m=1 => 8 1 25 0 0 0 0
+imp house_revenue m=1 a=0 t=1 r0=1 => 9 1 18 0 0 0 0
+
+# ---- settlement with credit, no shortfall -----------------------------------------------------------------------------
+case settle-whole
+genesis 0 1000
+genesis 1 100000
+genesis 2 100000
+imp list m=1 side=0 a=0 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp credit m=1 t=1 r0=4000 => 2 0 0 0 0 0 4000
+place m=1 a=0 side=0 p=500 q=4 => 3 0 0 0 0 4 0
+req limit m=1 a=1 side=1 p=500 q=4 => 4 0 0 1 4 0 2000
+fills 3:0:500:4
+# settled at 700: s = 1,400. The house: P = 1,000 + 4 x 1,400 = 6,600, real = 2,600: its row 2,600; the total
+# 205,000 - 4,000 = 201,000. Account 1: 104,000 - 5,600 = 98,400.
+imp settle m=1 t=2 r0=700 side=0 => 5 0 0 0 0 0 0
+row 0 usdc=2600 free_usdc=2600
+row 1 usdc=98400
+section 1 credit_limit=0 short_d=0 short_r=0 s=1400
+engine total_usdc=201000
+# the line is 0: the house withdraws its whole free
+req withdraw m=1 a=0 side=0 r0=2600 => 6 0 0 0 0 0 2600
+
+# ---- D past 32 bits -----------------------------------------------------------------------------------------------------
+case settle-d-past-32-bits
+genesis 1 20000000000000
+# k 2,000, value = tick. The house 0 (cash 0) borrows 10^13 and its bid of 5,000,000 @ 1,000 is filled by 1:
+# 2,000 x 1,000 x 5 x 10^6 = 10^13 from the house to 1 (2 x 10^13, then 3 x 10^13; its short holds
+# 2,000 x 1,023 x 5 x 10^6 = 1.023 x 10^13)
+imp list m=1 side=0 a=0 r0=0 r1=1 r2=2000 => 1 0 0 0 0 0 0
+imp credit m=1 t=1 r0=10000000000000 => 2 0 0 0 0 0 10000000000000
+place m=1 a=0 side=0 p=1000 q=5000000 => 3 0 0 0 0 5000000 0
+req limit m=1 a=1 side=1 p=1000 q=5000000 => 4 0 0 1 5000000 0 5000000000
+fills 3:0:1000:5000000
+row 0 usdc=0
+row 1 usdc=30000000000000 req_usdc=10230000000000
+# settled at 0: P = 0, D = 10^13 = 2,328 x 2^32 + 1,316,134,912; R = 3 x 10^13
+imp settle m=1 t=1 r0=0 => 5 0 0 1316134912 2328 0 0
+section 1 short_d=10000000000000 short_r=30000000000000
+row 1 usdc=30000000000000 req_usdc=0
+engine total_usdc=30000000000000
+
+# ---- the house's revenue into another section's oracle ---------------------------------------------------------------
+case house-revenue
+genesis 1 100000
+imp list m=1 side=0 a=0 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0              # "Q4", the house 0
+imp list m=2 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0           # "Q1"
+imp list m=3 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0     # spot
+# the house brings 1,000 through the bridge (received 1,000), and borrows 5,000: row 6,000
+req bridge_in m=1 a=0 side=0 r0=1000 => 2 0 0 0 0 0 1000
+imp credit m=1 t=1 r0=5000 => 3 0 0 0 0 0 5000
+row 0 usdc=6000 usdc_received=1000
+# users' oracle cash in section 2: 300
+req oracle_in m=2 a=1 r0=300 => 2 0 0 0 0 0 300
+section 2 oracle_in=300
+# Open: no revenue to move (6,000 - 5,000 - 1,000 = 0 anyway)
+imp house_revenue m=1 a=0 t=310 r0=10 p=2 => 4 1 18 0 0 0 0
+# its quote of 10 @ 100 (2,000 held), filled by 1: the house pays 2 x 10 x 100 = 2,000: row 4,000
+place m=1 a=0 side=0 p=100 q=10 => 5 0 0 0 0 10 0
+req limit m=1 a=1 side=1 p=100 q=10 => 6 0 0 1 10 0 1000
+fills 5:0:100:10
+row 0 usdc=4000
+row 1 usdc=101700
+imp close m=1 t=2 => 7 0 0 0 0 0 0
+imp house_revenue m=1 a=0 t=310 r0=10 p=2 => 8 1 18 0 0 0 0         # Closed: not yet
+# settled at 400: s = 800. The house: 4,000 + 10 x 800 = 12,000, less the line 5,000: 7,000; its revenue
+# 7,000 - 1,000 (its bridge funding) = 6,000. Account 1: 101,700 - 8,000 = 93,700.
+imp settle m=1 t=3 r0=400 side=0 => 9 0 0 0 0 0 0
+row 0 usdc=7000
+row 1 usdc=93700
+imp house_revenue m=1 a=1 t=6300 r0=6000 p=2 => 10 1 5 0 0 0 0      # not the house
+imp house_revenue m=1 a=0 t=300 r0=0 p=2 => 11 1 8 0 0 0 0          # nothing
+imp house_revenue m=1 a=0 t=6300 r0=6000 p=99 => 12 1 3 0 0 0 0     # no section 99
+imp house_revenue m=1 a=0 t=6000 r0=6000 p=3 => 13 1 3 0 0 0 0      # spot holds no oracle cash
+imp house_revenue m=1 a=0 t=6299 r0=5999 p=2 => 14 1 18 0 0 0 0     # less than its revenue
+imp house_revenue m=1 a=0 t=6301 r0=6001 p=2 => 15 1 18 0 0 0 0     # more
+imp house_revenue m=1 a=0 t=6000 r0=6000 p=2 => 16 1 18 0 0 0 0     # n not section 2's oracle_in after it
+imp house_revenue m=1 a=0 t=5999 r0=6000 p=0 => 17 1 18 0 0 0 0     # into its own (price 0): n is 0 + 6,000, not 5,999
+# exactly its revenue into section 2's oracle: its row 1,000, the total down 6,000, oracle_in 6,300
+imp house_revenue m=1 a=0 t=6300 r0=6000 p=2 => 18 0 0 0 0 0 6000
+row 0 usdc=1000
+section 2 oracle_in=6300 oracle_out=0
+section 1 oracle_in=0
+# again: nothing left
+imp house_revenue m=1 a=0 t=12300 r0=6000 p=2 => 19 1 18 0 0 0 0
+# section 2 pays its oracle cash out: 1 gets its 300 back
+imp oracle_out m=2 a=1 t=300 r0=300 => 3 0 0 0 0 0 300
+row 1 usdc=94000
+# 100,000 + 1,000 (bridge) is the rows (1,000 + 94,000) and section 2's oracle (6,300 - 300)
+engine total_usdc=95000
+
+# ---- oracle cash per section --------------------------------------------------------------------------------------------
+case oracle-cash
+genesis 1 10000
+genesis 2 10000
+genesis 3 5000
+imp list m=1 side=0 a=3 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=2 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+req oracle_in m=1 a=1 r0=0 => 2 1 8 0 0 0 0                          # nothing
+req oracle_in m=1 a=1 r0=10001 => 3 1 15 0 0 0 0                     # past its free
+req oracle_in m=1 a=3 r0=10 => 4 1 16 0 0 0 0                        # the house moves none
+req oracle_in m=1 a=9 r0=10 => 5 1 5 0 0 0 0                         # no such account (the form)
+req oracle_in m=1 a=1 r0=3000 => 6 0 0 0 0 0 3000
+req oracle_in m=2 a=2 r0=1000 => 2 0 0 0 0 0 1000
+row 1 usdc=7000 usdc_received=0 usdc_sent=0
+section 1 oracle_in=3000
+section 2 oracle_in=1000
+engine total_usdc=21000
+# 2 bids 2 @ 1,000 in section 2: 4,000 of its 9,000; 5,001 more into the oracle is short
+req limit m=2 a=2 side=0 p=1000 q=2 => 3 0 0 0 0 2 0
+req oracle_in m=1 a=2 r0=5001 => 7 1 15 0 0 0 0
+# payouts per section: section 2 holds 1,000, so 1,500 out of it is refused though section 1 holds 3,000
+imp oracle_out m=2 a=2 t=1500 r0=1500 => 4 1 18 0 0 0 0
+imp oracle_out m=2 a=2 t=1000 r0=1000 => 5 0 0 0 0 0 1000
+imp oracle_out m=1 a=2 t=500 r0=600 => 8 1 18 0 0 0 0                # n < amount
+imp oracle_out m=1 a=2 t=600 r0=500 => 9 1 18 0 0 0 0                # 600 - 500 != 0: a gap
+imp oracle_out m=1 a=2 t=500 r0=0 => 10 1 8 0 0 0 0                  # nothing
+imp oracle_out m=1 a=2 t=500 r0=500 => 11 0 0 0 0 0 500
+imp oracle_out m=1 a=2 t=500 r0=500 => 12 1 18 0 0 0 0               # a replay
+imp oracle_out m=1 a=8 t=1000 r0=500 => 13 1 5 0 0 0 0               # payee past ACCOUNTS
+imp oracle_out m=1 a=1 t=3001 r0=2501 => 14 1 18 0 0 0 0             # more out than ever came in
+imp oracle_out m=1 a=1 t=3000 r0=2500 => 15 0 0 0 0 0 2500
+row 1 usdc=9500
+row 2 usdc=10500 req_usdc=4000
+section 1 oracle_in=3000 oracle_out=3000
+section 2 oracle_in=1000 oracle_out=1000
+engine total_usdc=25000
+# Closed: no ORACLE_IN, but a payout may come in any phase (none due here: n 3,001 > 3,000)
+imp close m=2 t=1 => 6 0 0 0 0 1 2
+req oracle_in m=2 a=1 r0=1 => 7 1 14 0 0 0 0
+imp oracle_out m=2 a=1 t=1001 r0=1 => 8 1 18 0 0 0 0
+
+# ---- row ops name any live section, whatever its phase (contract section 9) -------------------------------------------
+case closed-deposit
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp close m=1 t=1 => 2 0 0 0 0 0 0
+# a deposit naming a Closed section credits the row (today: MARKET_CLOSED)
+req bridge_in m=1 a=0 side=0 r0=500 => 3 0 0 0 0 0 500
+req deposit m=1 a=0 side=1 r0=70 => 4 0 0 0 0 0 70                   # the faucet's, AMBA
+req withdraw m=1 a=0 side=0 r0=100 => 5 0 0 0 0 0 100
+req move m=1 a=0 side=0 t=1 r0=100 => 6 0 0 0 0 0 100
+req limit m=1 a=0 side=0 p=1 q=1 => 7 1 14 0 0 0 0                   # but trades: MARKET_CLOSED
+req cancel m=1 a=0 side=0 p=1 t=1 => 8 1 14 0 0 0 0
+req oracle_in m=1 a=0 r0=1 => 9 1 14 0 0 0 0
+imp settle m=1 t=2 r0=5 => 10 0 0 0 0 0 0
+# Final: the bridge still credits total - received = 100
+req bridge_in m=1 a=0 side=0 r0=600 => 11 0 0 0 0 0 100
+req bridge_in m=1 a=0 side=0 r0=600 => 12 0 0 0 0 0 0                # resent: nothing
+req bridge_in m=1 a=0 side=0 r0=550 => 13 0 0 0 0 0 0                # stale: nothing, received stays 600
+row 0 usdc=400 amba=70 usdc_received=600 usdc_sent=100 amba_received=70 amba_sent=0
+row 1 usdc=100
+engine total_usdc=500 total_amba=70
+# sent 100: a withdraw of 2^64 - 1 would take it past u64: ARITHMETIC_OVERFLOW before the free
+req withdraw m=1 a=0 side=0 r0=2^64-1 => 14 1 12 0 0 0 0
+req withdraw m=1 a=0 side=0 r0=2^64-101 => 15 1 15 0 0 0 0           # sent + amount = 2^64 - 1: only short
+req withdraw m=1 a=0 side=1 r0=0 => 16 1 8 0 0 0 0
+# the totals' bound: 2^62 - 500 more USDC brings it to 2^62 exactly; one more unit is refused
+req bridge_in m=1 a=2 side=0 r0=2^62-500 => 17 0 0 0 0 0 4611686018427387404
+engine total_usdc=2^62
+req bridge_in m=1 a=3 side=0 r0=1 => 18 1 15 0 0 0 0
+req bridge_in m=1 a=2 side=0 r0=2^62-500 => 19 0 0 0 0 0 0           # a resend at the bound credits 0: admitted
+req bridge_in m=1 a=3 side=1 r0=2^62-70 => 20 0 0 0 0 0 4611686018427387834
+req deposit m=1 a=3 side=1 r0=2^62 => 21 1 15 0 0 0 0                # 70 more AMBA: past 2^62
+engine total_amba=2^62
+
+# ---- MOVE (contract 3.3) --------------------------------------------------------------------------------------------------
+case move
+genesis 0 3000000 50
+imp list m=1 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0
+req move m=1 a=0 side=0 t=1 r0=0 => 2 1 8 0 0 0 0                    # nothing
+req move m=1 a=0 side=0 t=0 r0=5 => 3 1 5 0 0 0 0                    # to itself
+req move m=1 a=0 side=0 t=8 r0=5 => 4 1 5 0 0 0 0                    # past ACCOUNTS
+req move m=1 a=0 side=0 t=0 r0=5 r1=1 => 5 1 5 0 0 0 0               # the destination before the tag's rules
+req move m=1 a=0 side=1 t=1 r0=5 r1=1 => 6 1 6 0 0 0 0               # a tagged move of AMBA (side before the minimum)
+req move m=1 a=0 side=0 t=1 r0=999999 r1=9 => 7 1 8 0 0 0 0          # tagged, under OPEN_TRANSFER_MIN
+req move m=1 a=0 side=0 t=1 r0=1000000 r1=9 => 8 0 0 0 0 0 1000000   # tagged, exactly the minimum
+req move m=1 a=0 side=1 t=1 r0=50 => 9 0 0 0 0 0 50                  # AMBA, no tag
+req move m=1 a=0 side=1 t=1 r0=1 => 10 1 15 0 0 0 0                  # no AMBA left
+req move m=1 a=0 side=0 t=1 r0=2000001 => 11 1 15 0 0 0 0
+row 0 usdc=2000000 amba=0
+row 1 usdc=1000000 amba=50 usdc_received=0 amba_received=0
+engine total_usdc=3000000 total_amba=50
+# 1 bids 2 @ 0 (cost 100): 200 held; it may move 999,800 and no more
+req limit m=1 a=1 side=0 p=0 q=2 => 12 0 0 0 0 2 0
+req move m=1 a=1 side=0 t=2 r0=999801 => 13 1 15 0 0 0 0
+req move m=1 a=1 side=0 t=2 r0=999800 => 14 0 0 0 0 0 999800
+row 1 usdc=200 free_usdc=0
+row 2 usdc=999800
+
+# ---- LIST ------------------------------------------------------------------------------------------------------------------
+case list sections=4 directory=6
+genesis 0 100000
+genesis 1 100000
+genesis 2 100000
+imp list m=0 side=0 a=none r0=0 r1=1 r2=2 => 0 1 3 0 0 0 0           # id 0
+imp list m=1 side=2 a=none r0=0 r1=1 r2=2 => 0 1 6 0 0 0 0           # kind 2
+imp list m=1 side=0 a=none r0=0 r1=0 r2=2 => 0 1 7 0 0 0 0           # value_per_tick 0
+imp list m=1 side=0 a=none r0=0 r1=1 r2=0 => 0 1 7 0 0 0 0           # k 0
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2^32+1 => 0 1 7 0 0 0 0      # k past 2^32
+imp list m=1 side=0 a=8 r0=0 r1=1 r2=2 => 0 1 5 0 0 0 0              # an owner past ACCOUNTS
+# k 2^32 is the most; lo_value is anything; product 3, expiry 2^64 - 1
+imp list m=1 side=0 a=none r0=5 r1=1 r2=2^32 p=3 nonce=2^64-1 => 1 0 0 0 0 0 0
+section 1 kind=0 lo_value=5 vpt=1 k=2^32 product=3 expiry=2^64-1 phase=0 executed=1
+dir 1 slot=0 state=1 kind=0
+imp list m=2 side=1 a=none r0=0 r1=0 r2=1 => 0 1 7 0 0 0 0           # spot step 0
+imp list m=2 side=1 a=none r0=0 r1=1 r2=0 => 0 1 7 0 0 0 0           # lot 0
+imp list m=2 side=1 a=none r0=0 r1=1 r2=2^62+1 => 0 1 7 0 0 0 0      # lot past 2^62
+imp list m=2 side=1 a=none r0=2^62+1 r1=1 r2=1 => 0 1 7 0 0 0 0      # lo past 2^62
+# 2^62 = 1,023 x 4,508,001,973,047,300 + 4: with lo 5, tick 1,023 costs 2^62 + 1
+imp list m=2 side=1 a=none r0=5 r1=4508001973047300 r2=1 => 0 1 7 0 0 0 0
+imp list m=2 side=1 a=0 r0=4 r1=4508001973047300 r2=1 => 0 1 5 0 0 0 0      # an owner on a spot section
+# lo 4: tick 1,023 costs exactly 2^62, and a lot of 2^62: the widest grid
+imp list m=2 side=1 a=none r0=4 r1=4508001973047300 r2=2^62 => 1 0 0 0 0 0 0
+section 2 kind=1 lo=4 step=4508001973047300 lot=2^62 owner=none
+imp list m=3 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp list m=4 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+engine sections=4 directory=4
+# no free slot: SECTION_FULL; the form, the id and the kind come first, the terms after
+imp list m=5 side=0 a=none r0=0 r1=0 r2=2 => 0 1 24 0 0 0 0
+imp list m=5 side=2 a=none r0=0 r1=1 r2=2 => 0 1 6 0 0 0 0
+imp list m=4 side=0 a=none r0=0 r1=1 r2=2 => 0 1 3 0 0 0 0
+imp list m=5 side=0 a=none r0=0 r1=1 r2=2 t=1 => 0 1 2 0 0 0 0
+# section 3: 0 bids 1 @ 10, 1 sells into it (both hold a position), 0 bids 1 @ 5 more
+req limit m=3 a=0 side=0 p=10 q=1 => 2 0 0 0 0 1 0
+req limit m=3 a=1 side=1 p=10 q=1 => 3 0 0 1 1 0 10
+fills 2:0:10:1
+req limit m=3 a=0 side=0 p=5 q=1 => 4 0 0 0 0 1 0
+# section 4 settles empty and retires: slot 3 is free, the id stays taken
+imp settle m=4 t=1 r0=0 => 2 0 0 0 0 0 0
+imp retire m=4 => 3 0 0 0 0 0 0
+dir 4 state=2 slot=3
+engine sections=3 directory=4
+imp list m=4 side=0 a=none r0=0 r1=1 r2=2 => 0 1 3 0 0 0 0           # retired: never listed again
+# owners with a footprint in a live section: 0 (a position and a resting order), 1 (a position)
+imp list m=5 side=0 a=0 r0=0 r1=1 r2=2 => 0 1 5 0 0 0 0
+imp list m=5 side=0 a=1 r0=0 r1=1 r2=2 => 0 1 5 0 0 0 0
+# 2 has none: section 5, in the lowest free slot (3)
+imp list m=5 side=0 a=2 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+dir 5 state=1 slot=3 kind=0
+section 5 owner=2
+# section 1 retires: slot 0 free. 2 is section 5's house already: a second line is refused
+imp settle m=1 t=1 r0=0 => 2 0 0 0 0 0 0
+imp retire m=1 => 3 0 0 0 0 0 0
+imp list m=6 side=0 a=2 r0=0 r1=1 r2=2 => 0 1 5 0 0 0 0
+imp list m=6 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+dir 6 slot=0 state=1
+dir 1 slot=0 state=2
+engine sections=4 directory=6
+# section 6 retires: slot 0 is free, but the directory holds its 6 entries: SECTION_FULL
+imp settle m=6 t=1 r0=0 => 2 0 0 0 0 0 0
+imp retire m=6 => 3 0 0 0 0 0 0
+engine sections=3 directory=6
+imp list m=7 side=0 a=none r0=0 r1=1 r2=2 => 0 1 24 0 0 0 0
+# account 2, house of section 5, rests only there: CREDIT_OWNER in section 3
+req limit m=3 a=2 side=0 p=1 q=1 => 5 1 16 0 0 0 0
+req limit m=5 a=2 side=0 p=1 q=1 => 2 0 0 0 0 1 0
+
+# ---- RETIRE -----------------------------------------------------------------------------------------------------------
+case retire
+genesis 0 1000
+genesis 1 100000
+imp list m=5 side=0 a=0 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0              # house 0
+imp list m=6 side=1 a=none r0=100 r1=10 r2=1000 => 1 0 0 0 0 0 0
+imp retire m=6 => 2 1 4 0 0 0 0                                      # a spot section never retires: UNKNOWN_OP
+imp retire m=5 => 2 1 25 0 0 0 0                                     # Open
+req oracle_in m=5 a=1 r0=300 => 3 0 0 0 0 0 300
+req limit m=5 a=1 side=0 p=10 q=1 => 4 0 0 0 0 1 0
+# the house borrows 50 (free 1,000: L' = 50)
+imp credit m=5 t=1 r0=50 => 5 0 0 0 0 0 50
+row 0 usdc=1050
+imp close m=5 t=1 => 6 0 0 0 0 1 1                                   # 1's bid goes: 1 order, 1 lot
+imp retire m=5 => 7 1 25 0 0 0 0                                     # Closed
+# settled at 0: the house gives back its line: P = 1,050, real 1,000
+imp settle m=5 t=2 r0=0 => 8 0 0 0 0 0 0
+row 0 usdc=1000
+section 5 credit_limit=0 short_d=0 phase=2
+imp retire m=5 => 9 1 25 0 0 0 0                                     # oracle_in 300 != oracle_out 0
+imp oracle_out m=5 a=1 t=200 r0=200 => 10 0 0 0 0 0 200
+imp retire m=5 => 11 1 25 0 0 0 0                                    # 300 != 200
+imp oracle_out m=5 a=1 t=300 r0=100 => 12 0 0 0 0 0 100
+# Final, empty, its oracle paid out, no line, no shortfall: retired; its outcome holds its last position (13)
+imp retire m=5 => 13 0 0 0 0 0 0
+dir 5 state=2 slot=0 kind=0
+engine sections=1 directory=2
+row 1 usdc=100000
+# its id names no live section: everything is BAD_MARKET at position 0, a row op too, and it never lists again
+req limit m=5 a=1 side=0 p=10 q=1 => 0 1 3 0 0 0 0
+imp retire m=5 => 0 1 3 0 0 0 0
+imp oracle_out m=5 a=1 t=400 r0=100 => 0 1 3 0 0 0 0
+req bridge_in m=5 a=1 side=0 r0=1 => 0 1 3 0 0 0 0
+imp list m=5 side=0 a=none r0=0 r1=1 r2=2 => 0 1 3 0 0 0 0
+# 0 is no longer a house: it trades spot (1 @ 0 holds 100)
+req limit m=6 a=0 side=0 p=0 q=1 => 3 0 0 0 0 1 0
+row 0 req_usdc=100 free_usdc=900
+# a resting order is a footprint: no house row for it until it goes
+imp list m=7 side=0 a=0 r0=0 r1=1 r2=2 => 0 1 5 0 0 0 0
+req cancel m=6 a=0 side=0 p=0 t=3 => 4 0 0 0 0 1 0
+imp list m=7 side=0 a=0 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+dir 7 slot=0 state=1
+engine sections=2 directory=3
+
+# ---- ROLL (contract section 4, spot_state.roll) --------------------------------------------------------------------------
+case roll
+genesis 0 1000000
+genesis 1 0 100
+# grid lo 5,000, step 10, lot 1: cost(p) = 5,000 + 10 p, at most 15,230: never twice the step's reference
+# (10 x 1,000 = 10,000; 20,000), never under half of it (5,000): only re-centring moves it
+imp list m=1 side=1 a=none r0=5000 r1=10 r2=1 => 1 0 0 0 0 0 0
+imp list m=2 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+# 0 bids 2 @ 300 (cost 8,000: 16,000 held) and 1 @ 400 (9,000); 1 asks 3 @ 950 and 1 @ 1,000 (4 AMBA held)
+req limit m=1 a=0 side=0 p=300 q=2 => 2 0 0 0 0 2 0
+req limit m=1 a=0 side=0 p=400 q=1 => 3 0 0 0 0 1 0
+req limit m=1 a=1 side=1 p=950 q=3 => 4 0 0 0 0 3 0
+req limit m=1 a=1 side=1 p=1000 q=1 => 5 0 0 0 0 1 0
+# a fill between two accounts at 900: 1 asks 1 @ 900, 0 buys it (cost 14,000)
+req limit m=1 a=1 side=1 p=900 q=1 => 6 0 0 0 0 1 0
+req limit m=1 a=0 side=0 p=900 q=1 => 7 0 0 1 1 0 900
+fills 6:1:900:1
+row 0 usdc=986000 amba=1 req_usdc=25000 free_usdc=961000
+row 1 usdc=14000 amba=99 req_amba=4 free_amba=95
+section 1 roll_lots=1 roll_ticks=900 rolls=0
+# a self fill counts for nothing: 0 asks 1 @ 920 (its 1 AMBA), then bids 1 @ 920 (the best ask is its own)
+req limit m=1 a=0 side=1 p=920 q=1 => 8 0 0 0 0 1 0
+req limit m=1 a=0 side=0 p=920 q=1 => 9 0 0 1 1 0 920
+fills 8:0:920:1
+row 0 usdc=986000 amba=1
+section 1 roll_lots=1 roll_ticks=900
+# The rule: tick (2 x 900 + 1) / 2 = 900, cost 14,000; the step stays (14,000 <= 20,000, 28,000 >= 10,000) and
+# 900 > 767: re-centred, 14,000 on tick 512 (14,000 / 10 = 1,400 > 512): lo = 14,000 - 5,120 = 8,880.
+# An order at tick p costs 5,000 + 10 p = 8,880 + 10 (p - 388): it moves to p - 388, or goes when p < 388.
+# The import names the section and the roll's number only (the ruling of 10 December); the engine applies the rule.
+imp roll m=1 t=2 => 10 1 26 0 0 0 0                                  # the first roll is number 1
+imp roll m=1 t=1 r0=8880 r1=10 r2=1 => 11 1 2 0 0 0 0                 # a grid in the import: BAD_FORMAT
+imp roll m=1 t=1 r1=10 => 12 1 2 0 0 0 0
+# the bid 2 @ 300 goes (its 16,000 come back: rested 1, notional 2); 400 -> 12, 950 -> 562, 1,000 -> 612
+imp roll m=1 t=1 => 13 0 0 0 0 1 2
+section 1 lo=8880 step=10 lot=1 rolls=1 roll_lots=0 roll_ticks=0 live=3
+book 1 0:12:3:0:1 1:562:4:1:3 1:612:5:1:1
+row 0 req_usdc=9000 free_usdc=977000
+row 1 req_amba=4
+# no input since: the rule's grid is this one; admitted, it only resets the input (rolls 2)
+imp roll m=1 t=2 => 14 0 0 0 0 0 0
+section 1 rolls=2 lo=8880
+# a fill inside 256..767 at the same step moves nothing either: 0 buys 1 @ 562 (cost 14,500)
+req limit m=1 a=0 side=0 p=562 q=1 => 15 0 0 1 1 0 562
+fills 4:1:562:1
+section 1 roll_lots=1 roll_ticks=562
+imp roll m=1 t=4 => 16 1 26 0 0 0 0                                  # not the next number
+imp roll m=1 t=3 => 17 0 0 0 0 0 0                                   # the rule keeps the grid (562 in 256..767)
+section 1 rolls=3 roll_lots=0 roll_ticks=0
+book 1 0:12:3:0:1 1:562:4:1:2 1:612:5:1:1
+row 0 usdc=971500 amba=2
+row 1 usdc=28500 amba=98
+imp roll m=2 t=1 => 2 1 4 0 0 0 0                                    # futures: UNKNOWN_OP
+# A step that halves: grid lo 0, step 4, lot 1 (reference 4,000). Resting: 0 bids 1 @ 40 (160) and 3 @ 100 (400
+# each); 1 asks 2 @ 600 and 1 @ 500; then a fill at 300 (cost 1,200).
+imp list m=3 side=1 a=none r0=0 r1=4 r2=1 => 1 0 0 0 0 0 0
+req limit m=3 a=0 side=0 p=40 q=1 => 2 0 0 0 0 1 0
+req limit m=3 a=1 side=1 p=600 q=2 => 3 0 0 0 0 2 0
+req limit m=3 a=1 side=1 p=500 q=1 => 4 0 0 0 0 1 0
+req limit m=3 a=0 side=0 p=100 q=3 => 5 0 0 0 0 3 0
+req limit m=3 a=1 side=1 p=300 q=1 => 6 0 0 0 0 1 0
+req limit m=3 a=0 side=0 p=300 q=1 => 7 0 0 1 1 0 300
+fills 6:1:300:1
+# The rule: tick 300, cost 1,200 < 4,000 / 2: the step halves to 2; re-centred, 1,200 on 512 (1,200 / 2 = 600 > 512):
+# lo = 1,200 - 1,024 = 176. Tick p (cost 4 p) moves to (4 p - 176) / 2 = 2 p - 88, kept when 44 <= p <= 555:
+# 40 goes (1 lot), 600 goes (2 lots); 100 -> 112, 500 -> 912
+imp roll m=3 t=2 => 8 1 26 0 0 0 0
+imp roll m=3 t=1 => 9 0 0 0 0 2 3
+section 3 lo=176 step=2 lot=1 rolls=1 live=2
+book 3 0:112:5:0:3 1:912:4:1:1
+# 0: 971,500 - 1,200 = 970,300, holds 9,000 (section 1) + 3 x 400 (section 3) = 10,200
+# 1: 98 - 1 = 97 AMBA, holds 2 + 1 (section 1) + 1 (section 3) = 4
+row 0 usdc=970300 amba=3 req_usdc=10200 free_usdc=960100
+row 1 usdc=29700 amba=97 req_amba=4 free_amba=93
+engine total_usdc=1000000 total_amba=100
+
+# ---- fills: self fills, a full book, a walk ----------------------------------------------------------------------------
+case fills orders=3
+genesis 0 100000
+genesis 1 100000
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+# 0 asks 2 @ 100: ask_gain = 200 - 1,023 x 2 = -1,846, 3,692 held
+req limit m=1 a=0 side=1 p=100 q=2 => 2 0 0 0 0 2 0
+row 0 req_usdc=3692
+# then bids 3 @ 100: a self fill takes its own ask (2 lots, nothing moves), 1 rests as a bid (100 x 2 = 200 held)
+req limit m=1 a=0 side=0 p=100 q=3 => 3 0 0 1 2 1 200
+fills 2:0:100:2
+row 0 usdc=100000 req_usdc=200 free_usdc=99800
+section 1 net.0=0 agg.0=1,100,0,0
+book 1 0:100:3:0:1
+# two asks of 1 fill the book (3 orders)
+req limit m=1 a=1 side=1 p=200 q=1 => 4 0 0 0 0 1 0
+req limit m=1 a=1 side=1 p=300 q=1 => 5 0 0 0 0 1 0
+# a remainder with no slot is dropped: accepted, REMAINDER_DROPPED (11) with status 0
+req limit m=1 a=0 side=0 p=50 q=1 => 6 0 11 0 0 0 0
+# a remainder after a fill takes the slot the fill emptied: 0 buys 2 @ 200: 1 fills (1's ask), 1 rests @ 200
+req limit m=1 a=0 side=0 p=200 q=2 => 7 0 0 1 1 1 200
+fills 4:1:200:1
+# 0: 100,000 - 400 = 99,600, long 1; bids 1 @ 100 and 1 @ 200: bid_gain = T min(2, 0) - 300: 600 held
+# 1: 100,400, short 1 (1,023) and an ask 1 @ 300 (ask_gain = 300 - T max(0, 1 - 0) = -723): 2 x 1,746 = 3,492
+row 0 usdc=99600 req_usdc=600 free_usdc=99000
+row 1 usdc=100400 req_usdc=3492 free_usdc=96908
+book 1 0:100:3:0:1 0:200:7:0:1 1:300:5:1:1
+# 1 sells 3 @ 100: fills 200 then 100 (best price first), 1 rests @ 100 (3 - 2 freed < 3 slots)
+req limit m=1 a=1 side=1 p=100 q=3 => 8 0 0 2 2 1 300
+fills 7:0:200:1 3:0:100:1
+# 1: 100,400 + 2 x (200 + 100) = 101,000, short 3 (3,069) and asks 1 @ 100 and 1 @ 300 (ask_gain = 400 - 2,046):
+# 2 x (3,069 + 1,646) = 9,430. 0: 99,600 - 600 = 99,000, long 3, nothing resting.
+row 1 usdc=101000 req_usdc=9430 free_usdc=91570
+row 0 usdc=99000 req_usdc=0 free_usdc=99000
+section 1 net.0=3 net.1=-3 agg.1=0,0,2,400 agg.0=0,0,0,0
+book 1 1:100:8:1:1 1:300:5:1:1
+
+# ---- ARITHMETIC_OVERFLOW -------------------------------------------------------------------------------------------------
+case overflow
+genesis 0 1000
+genesis 1 1000
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2^32 => 1 0 0 0 0 0 0
+# an ask at the cap holds nothing, whatever its size
+req limit m=1 a=1 side=1 p=1023 q=4294967295 => 2 0 0 0 0 4294967295 0
+row 1 req_usdc=0
+# buying all of it: 2^32 x (2^32 - 1) x 1,023 leaves i64
+req limit m=1 a=0 side=0 p=1023 q=4294967295 => 3 1 12 0 0 0 0
+# 1 lot: 1,000 - 2^32 x 1,023 fits i64 but is short
+req limit m=1 a=0 side=0 p=1023 q=1 => 4 1 15 0 0 0 0
+book 1 1:1023:2:1:4294967295
+
+# ---- the oracle counters' bounds ---------------------------------------------------------------------------------------
+case oracle-bound
+# x = 2^62 - 8 = 4,611,686,018,427,387,896; 2x = 9,223,372,036,854,775,792; 3x = 13,835,058,055,282,163,688;
+# 4x = 18,446,744,073,709,551,584 = 2^64 - 32
+genesis 0 4611686018427387896
+genesis 3 8
+imp list m=1 side=0 a=none r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+req oracle_in m=1 a=0 r0=4611686018427387896 => 2 0 0 0 0 0 4611686018427387896
+imp oracle_out m=1 a=0 t=4611686018427387896 r0=4611686018427387896 => 3 0 0 0 0 0 4611686018427387896
+req oracle_in m=1 a=0 r0=4611686018427387896 => 4 0 0 0 0 0 4611686018427387896
+imp oracle_out m=1 a=0 t=9223372036854775792 r0=4611686018427387896 => 5 0 0 0 0 0 4611686018427387896
+req oracle_in m=1 a=0 r0=4611686018427387896 => 6 0 0 0 0 0 4611686018427387896
+imp oracle_out m=1 a=0 t=13835058055282163688 r0=4611686018427387896 => 7 0 0 0 0 0 4611686018427387896
+req oracle_in m=1 a=0 r0=4611686018427387896 => 8 0 0 0 0 0 4611686018427387896
+imp oracle_out m=1 a=0 t=18446744073709551584 r0=4611686018427387896 => 9 0 0 0 0 0 4611686018427387896
+section 1 oracle_in=18446744073709551584 oracle_out=18446744073709551584
+# 32 more would take oracle_in to 2^64: COLLATERAL_SHORT; 31 reach 2^64 - 1
+req oracle_in m=1 a=0 r0=32 => 10 1 15 0 0 0 0
+req oracle_in m=1 a=0 r0=31 => 11 0 0 0 0 0 31
+section 1 oracle_in=2^64-1
+# rows: x - 31 and 8, total 2^62 - 31. One more unit in through the bridge: paying the 31 out would pass 2^62
+req bridge_in m=1 a=1 side=0 r0=1 => 12 0 0 0 0 0 1
+imp oracle_out m=1 a=2 t=2^64-1 r0=31 => 13 1 15 0 0 0 0
+req withdraw m=1 a=1 side=0 r0=1 => 14 0 0 0 0 0 1
+imp oracle_out m=1 a=2 t=2^64-1 r0=31 => 15 0 0 0 0 0 31
+engine total_usdc=2^62
+row 2 usdc=31
+# 3 is the house of section 2 (no line, nothing bridged): settled, its revenue is its 8. Into section 1, whose
+# oracle_in is 2^64 - 1: oracle_in + 8 overflows (a wrapped sum would be 7): ORACLE_OUT_ORDER
+imp list m=2 side=0 a=3 r0=0 r1=1 r2=2 => 1 0 0 0 0 0 0
+imp settle m=2 t=1 r0=0 => 2 0 0 0 0 0 0
+imp house_revenue m=2 a=3 t=7 r0=8 p=1 => 3 1 18 0 0 0 0
+imp house_revenue m=2 a=3 t=8 r0=8 p=0 => 4 0 0 0 0 0 8              # into its own section (price 0)
+section 2 oracle_in=8
+row 3 usdc=0
+engine total_usdc=4611686018427387896

@@ -607,6 +607,7 @@ fn formats_match_the_pipeline() {
         n: 191,
         value: 954_349,
         account: 0,
+        ..Default::default()
     };
     let r = pipe::import_request(&CHAIN, &row);
     assert_eq!(r.len(), pipe::IMPORT_BYTES);
@@ -626,6 +627,7 @@ fn formats_match_the_pipeline() {
         n: 5,
         value: 0,
         account: 0,
+        ..Default::default()
     };
     assert_eq!(
         pipe::import_row(&pipe::import_request(&CHAIN, &close)),
@@ -774,6 +776,7 @@ fn the_card_model_answers_the_tail_as_the_card_did() {
         n: 190,
         value: 0,
         account: 0,
+        ..Default::default()
     };
     let settle = Row {
         market: 7,
@@ -782,6 +785,7 @@ fn the_card_model_answers_the_tail_as_the_card_did() {
         n: 191,
         value: 954_349,
         account: 0,
+        ..Default::default()
     };
     let limit = |a: u32, side: u8, price: u32, qty: u32| {
         pipe::request(

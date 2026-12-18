@@ -40,6 +40,15 @@ TC_FN uint32_t refusal(const uint8_t* request, uint32_t bytes, ::tc::TxVector& t
   if (!::tc::settle::parse_import(request, bytes, tx, market)) return 1;
   const ::tc::settle::Ring* r = *reinterpret_cast<const ::tc::settle::Ring* const volatile*>(&ring);  // set by its kernel
   if (!r) return 2;
+#if TC_UNIFIED_INGRESS
+  // The unified chain (contract 14.7): every import's ring row is its body field for field; HOUSE_REVENUE (9) is
+  // ringless (the sink checks its amount against its section).
+  if (tx.op != 9) {
+    const auto check = ::tc::settle::ring_check_unified(r, tx);
+    if (check == ::tc::settle::RING_ABSENT) return 3;
+    if (check != ::tc::settle::RING_MATCH) return 4;
+  }
+#else
 #if TC_CREDIT && TC_ORACLE_CASH
   // The house's revenue (settle/chain.cuh OP_HOUSE_REVENUE): no ring row; the sink checks its amount against the
   // market's state. Placed once per (market, op, n) as any import.
@@ -52,6 +61,7 @@ TC_FN uint32_t refusal(const uint8_t* request, uint32_t bytes, ::tc::TxVector& t
 #if TC_CREDIT && TC_ORACLE_CASH
   }
 #endif
+#endif  // TC_UNIFIED_INGRESS
   const uint32_t known = done_count < DONE ? done_count : DONE;
   for (uint32_t i = 0; i < known; ++i)
     if (done_market[i] == market && done_op[i] == tx.op && done_n[i] == tx.target) return 5;

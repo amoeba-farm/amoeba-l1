@@ -177,6 +177,58 @@ def transaction(instructions, payer, signers, blockhash):
     return compact(len(signatures)) + b''.join(signatures) + message
 
 
+# What a wallet may add to a Deposit while it signs: Phantom's guards (the Lighthouse program's assertions, which only
+# check accounts and fail the transaction) and the compute price and limit. The wallet pays its own fee.
+LIGHTHOUSE_PROGRAM = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95'
+COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111'
+
+
+def parse_message(message):
+    """A legacy or v0 message without lookup tables: (signers, keys, writable keys, [(program, accounts, data)]).
+    ValueError for anything else, trailing bytes included."""
+    at = 0
+
+    def take(n):
+        nonlocal at
+        part = message[at:at + n]
+        if len(part) != n:
+            raise ValueError('short message')
+        at += n
+        return part
+
+    def length():
+        out = shift = 0
+        while True:
+            b = take(1)[0]
+            out |= (b & 127) << shift
+            if not b & 128:
+                return out
+            shift += 7
+            if shift > 14:
+                raise ValueError('long length')
+    versioned = bool(message) and bool(message[0] & 128)
+    if versioned and take(1)[0] != 128:
+        raise ValueError('unknown message version')
+    signers, read_signers, read_others = take(3)
+    keys = [take(32) for _ in range(length())]
+    take(32)                                   # the blockhash
+    out = []
+    for _ in range(length()):
+        program = take(1)[0]
+        accounts = take(length())
+        data = take(length())
+        if program >= len(keys) or any(a >= len(keys) for a in accounts):
+            raise ValueError('account out of range')
+        out.append((keys[program], [keys[a] for a in accounts], data))
+    if versioned and length():
+        raise ValueError('lookup tables')
+    if at != len(message):
+        raise ValueError('trailing bytes')
+    writable = {k for i, k in enumerate(keys)
+                if (i < signers - read_signers if i < signers else i < len(keys) - read_others)}
+    return signers, keys, writable, out
+
+
 def ed25519_instruction(public, signature, message):
     """The native Ed25519 program's data with one signature, everything inside this instruction."""
     own = 0xffff
@@ -344,6 +396,26 @@ class DevnetSolana:
                 if len(data) >= LEDGER_CARRY_LEN and data[0] == KIND_LEDGER and data[2:34] == mint \
                         and data[34:66] == who:
                     out[who] = struct.unpack_from('<QQ', data, 82)
+        return out
+
+    def ledger_free(self, asset, recipients):
+        """recipient -> (free, slot): its ledger's `deposited - staked` (carryover v2's 98-byte form; an 82-byte ledger
+        has no staked part) as of this reader's commitment, and the slot the read was at. Only ledgers that exist and
+        whose staked is not above deposited (NOT_A_LEDGER otherwise). getMultipleAccounts calls of at most 100."""
+        mint, recipients, out = self.assets[asset]['mint'], list(recipients), {}
+        for at in range(0, len(recipients), 100):
+            batch = recipients[at:at + 100]
+            reply = self.rpc.call('getMultipleAccounts', [b58encode(self.ledger(asset, w)) for w in batch],
+                                  dict(encoding='base64', commitment=self.commitment))
+            slot = int((reply.get('context') or {}).get('slot') or 0)
+            for who, row in zip(batch, reply['value']):
+                data = base64.b64decode(row['data'][0]) if row else b''
+                if len(data) < LEDGER_LEN or data[0] != KIND_LEDGER or data[2:34] != mint or data[34:66] != who:
+                    continue
+                deposited = struct.unpack_from('<Q', data, 66)[0]
+                staked = struct.unpack_from('<Q', data, 82)[0] if len(data) >= LEDGER_CARRY_LEN else 0
+                if staked <= deposited:
+                    out[who] = (deposited - staked, slot)
         return out
 
     def carry(self):
@@ -598,12 +670,9 @@ class DevnetSolana:
 
     def prepare_deposit(self, asset, wallet, who, amount):
         """An unsigned Deposit for a browser wallet (it pays the fee and a new ledger's rent): the transaction with
-        an empty signature, base64. The message is remembered so that only it is sent on (`submit`)."""
+        an empty signature, base64. `submit` sends it on once signed."""
         owner = key(wallet)
-        a = self.assets[asset]
-        accounts = [(owner, True, True), (ata(owner, a['mint'], a['token_program']), False, True), (a['mint'], False, False),
-                    (self.mint_state(asset), False, True), (self.vault(asset), False, True),
-                    (self.ledger(asset, who), False, True), (a['token_program'], False, False), (SYSTEM, False, False)]
+        accounts = self.deposit_accounts(asset, owner, who)
         data = bytes([2]) + who + struct.pack('<Q', amount)
         blockhash = key(self.rpc.call('getLatestBlockhash', dict(commitment='confirmed'))['value']['blockhash'])
 
@@ -613,17 +682,43 @@ class DevnetSolana:
             @staticmethod
             def sign(_):
                 return bytes(64)
-        tx = transaction([(self.program_id, accounts, data)], Unsigned, [Unsigned], blockhash)
-        self.prepared = getattr(self, 'prepared', [])
-        self.prepared.append(tx[65:])
-        del self.prepared[:-1000]
-        return base64.b64encode(tx).decode()
+        return base64.b64encode(transaction([(self.program_id, accounts, data)], Unsigned, [Unsigned], blockhash)).decode()
+
+    def deposit_accounts(self, asset, owner, who):
+        """The bridge program's Deposit accounts, in order: [(account, signer, writable)]."""
+        a = self.assets[asset]
+        return [(owner, True, True), (ata(owner, a['mint'], a['token_program']), False, True), (a['mint'], False, False),
+                (self.mint_state(asset), False, True), (self.vault(asset), False, True),
+                (self.ledger(asset, who), False, True), (a['token_program'], False, False), (SYSTEM, False, False)]
+
+    def is_deposit(self, message):
+        """Whether a signed message is one Deposit as `prepare_deposit` makes it, whatever the wallet added to guard it
+        (LIGHTHOUSE_PROGRAM, COMPUTE_BUDGET_PROGRAM) and however it ordered the accounts. Judged by what it does, not by
+        remembering it: until 13 December only the exact bytes prepared since the last restart passed, so a wallet that
+        adds its guards (Phantom) and a deposit signed before a restart were refused."""
+        try:
+            signers, keys, writable, instructions = parse_message(message)
+        except ValueError:
+            return False
+        guards = {key(LIGHTHOUSE_PROGRAM), key(COMPUTE_BUDGET_PROGRAM)}
+        deposits = [i for i in instructions if i[0] not in guards]
+        if signers != 1 or len(deposits) != 1:
+            return False
+        program, accounts, data = deposits[0]
+        if program != self.program_id or len(data) != 41 or data[0] != 2 or not struct.unpack_from('<Q', data, 33)[0]:
+            return False
+        for asset in self.assets:
+            expected = self.deposit_accounts(asset, keys[0], data[1:33])
+            if accounts == [k for k, _, _ in expected]:
+                # Only the Deposit's own accounts may be written, whatever was added.
+                return writable == {k for k, _, w in expected if w}
+        return False
 
     def submit(self, signed_b64):
-        """Send a browser-signed transaction, only when its message is one `prepare_deposit` made."""
+        """Send a browser-signed transaction, only when it is a Deposit into this bridge (`is_deposit`)."""
         tx = base64.b64decode(signed_b64)
-        if not tx or tx[0] != 1 or tx[65:] not in getattr(self, 'prepared', []):
-            raise B.Refused('not a transaction this gateway prepared')
+        if len(tx) < 66 or tx[0] != 1 or not self.is_deposit(tx[65:]):
+            raise B.Refused('Your wallet changed the deposit. Try again, or use another wallet.')
         signature = self.rpc.call('sendTransaction', base64.b64encode(tx).decode(),
                                   dict(encoding='base64', preflightCommitment='confirmed'))
         for _ in range(60):
@@ -663,6 +758,7 @@ class ClaimsReader:
     ledger = DevnetSolana.ledger
     ledgers = DevnetSolana.ledgers
     ledger_carry = DevnetSolana.ledger_carry
+    ledger_free = DevnetSolana.ledger_free
     stakes = DevnetSolana.stakes
     carry = DevnetSolana.carry
     entry = DevnetSolana.entry

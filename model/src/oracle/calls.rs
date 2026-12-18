@@ -281,6 +281,12 @@ pub enum Call {
         product: [u8; 32],
         amount: u64,
     },
+    /// A Forming weekly period. Appended to preserve the existing Borsh tags.
+    CreateWeeklyPeriod {
+        product: [u8; 32],
+        planned_listing_ts: u64,
+        expiry_ts: u64,
+    },
     // ------------------------- AMBA boards (`records::Currency`)
     /// The operator (at genesis, or a passed proposal): `product`'s board
     /// takes and pays AMBA, not USDC. Only on a board no money has touched.
@@ -464,6 +470,14 @@ pub(crate) fn run(o: &mut Oracle<'_>, ctx: &Ctx, call: &Call, stake: &dyn StakeV
         } => {
             operator(o, ctx)?;
             contracts::create_quarter_period(o, product, *planned_listing_ts, *expiry_ts)
+        }
+        Call::CreateWeeklyPeriod {
+            product,
+            planned_listing_ts,
+            expiry_ts,
+        } => {
+            operator(o, ctx)?;
+            contracts::create_weekly_period(o, product, *planned_listing_ts, *expiry_ts)
         }
         Call::ListContract {
             product,

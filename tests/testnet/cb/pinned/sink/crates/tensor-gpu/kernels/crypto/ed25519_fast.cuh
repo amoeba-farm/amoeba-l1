@@ -394,9 +394,15 @@ static __device__ __noinline__ bool verify_fixed_radix_point(
     ref10::ge_p2* projection = nullptr) {
   if (malformed(32, signature, signature_len)) return false;
   challenge<true, true>(key, message, message_len, signature, s);
+#if TC_COMPACT_STACK
+  signed char* h = s.radix.digits;
+  auto& mult = s.radix.multiples;
+  digits(s.digest, h);
+#else
   signed char* h = digit_space(s);
   digits(s.digest, h);
   ge_cached mult[8];
+#endif
   ge_p3 acc = neg_point;
   ref10::ge_p3_to_cached(&mult[0], &acc);
   for (unsigned m = 1; m < 8; ++m) {

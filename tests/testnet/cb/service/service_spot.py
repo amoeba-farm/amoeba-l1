@@ -24,6 +24,7 @@ Prices for people: tick p costs cost(p) = lo + p * step USDC units a lot of 10,0
 cost(p) / 10,000 / 10^6 (spot_state.usdc_per_amba), an amount in AMBA is lots x 10,000.
 """
 from bisect import insort
+import hashlib
 import struct
 
 import fixture as F
@@ -163,6 +164,7 @@ class SpotMarket(Market):
         roots = len(manifest['collateral'])
         s = manifest['spot']
         self.grid = [int(x) for x in s['grid']]
+        self.genesis_keys = ()
         self.previous_mark = mark
         self.terms = list(manifest.get('terms') or ())
         self.faucet = bool(manifest.get('test_faucet'))
@@ -291,9 +293,14 @@ class SpotMarket(Market):
         else:
             raise RuntimeError(f'trade op {op} is not one this reader knows')
         self.check_position(position)
+        # A repaired reply can arrive before an earlier position is known. Its
+        # fills became committed to this tape only after that position.
+        if book.fills and self.fills:
+            ms = max(ms, self.fills[-1]['ms'])
         for n, (maker_position, maker, fill_price, take) in enumerate(book.fills):
             self.fills.append(dict(n=n, taker_position=position, maker_position=maker_position, taker=account,
-                                   maker=maker, side=side, price=fill_price, qty=take, ms=ms,
+                                   maker=maker, takerKey=self.fill_key(account), makerKey=self.fill_key(maker),
+                                   side=side, price=fill_price, qty=take, ms=ms,
                                    cost=SP.cost(self.grid, fill_price)))
         if op == F.OP_LIMIT and out[0] == 0 and out[4]:
             self.placed[position] = ms
@@ -320,8 +327,20 @@ class SpotMarket(Market):
     def mark(self):
         return self.fills[-1]['price'] if self.fills else None
 
+    def fill_key(self, slot):
+        public = self.authority.root_public(slot)
+        if public is None and slot < len(self.genesis_keys):
+            public = self.genesis_keys[slot]
+        return hashlib.sha256(public).hexdigest() if public and any(public) else None
+
     def last_cost(self):
         return self.book.last
+
+    def best(self, side):
+        return self.book.best(side)
+
+    def live_orders(self):
+        return self.book.orders
 
     def state_words(self, accounts):
         """The replay's state in the spot export's layout (spot_state.words), padded to `accounts` market rows."""
@@ -366,6 +385,7 @@ def trade_json(c, f, signature, lot=SP.LOT):
     return dict({"signature": signature, "eventIndex": f['n'], "slot": f['taker_position'], "ts": f['ms'] // 1000,
                  "tsMs": f['ms'], "side": "buy" if f['side'] == 0 else "sell", "taker": f"l1-account-{f['taker']}",
                  "maker": f"l1-account-{f['maker']}", "makerSlot": f['maker_position'], "final": True,
+                 "takerKey": f.get("takerKey"), "makerKey": f.get("makerKey"),
                  "genesis": f['genesis'], "market": c.key, "quote": str(f['qty'] * f['cost']),
                  "tick": f['price'], "cost": str(f['cost']), "price": SP.usdc_per_amba(f['cost'], lot)},
                 **amount_fields(f['qty'], lot))
@@ -400,6 +420,17 @@ def book_view(c):
             "orders": [order_json(c, r) for r in rest]}
 
 
+def newest_grid(c):
+    """The grid of the chain's newest opening (between terms): a spot chain's `spot` entry, a unified chain's own
+    section's words."""
+    m = c.newest_manifest() or {}
+    if m.get('unified'):
+        sec = next((s for s in m['unified'].get('sections') or () if s['market'] == c.market_id and s['kind'] == 1),
+                   None)
+        return list(sec['words']) if sec else None
+    return m.get('spot', {}).get('grid')
+
+
 def market_view(api, c):
     """GET /v1/markets/<AMBA>: the spot market as people read it (USDC per AMBA, amounts in AMBA)."""
     import time
@@ -407,11 +438,15 @@ def market_view(api, c):
     m = term.market if term else None
     fills = api.fills(c)
     now = int(time.time() * 1000)
+    clock = getattr(c.hub, 'spot_clock', {})
+    if clock.get('clock', 'host') != 'host':
+        import oracle_gateway as OG
+        now = 1000 * OG.log_time(clock)
     day_ago = now - 86_400_000
     last = fills[-1] if fills else None
-    grid = m.grid if m else (c.newest_manifest() or {}).get('spot', {}).get('grid')
-    best_bid = m.book.best(0) if m else None
-    best_ask = m.book.best(1) if m else None
+    grid = m.grid if m else newest_grid(c)
+    best_bid = m.best(0) if m else None
+    best_ask = m.best(1) if m else None
     # 24 hours: the last fill against the last one before then (else the first since), in USDC per AMBA and percent.
     change = change_pct = None
     if last:
@@ -426,7 +461,7 @@ def market_view(api, c):
         "retired": False, "expiryTs": None,
         "grid": grid_view(grid) if grid else None,
         "lastPrice": SP.usdc_per_amba(last['cost'], grid[2]) if last and grid else (
-            SP.usdc_per_amba(m.book.last, grid[2]) if m and m.book.last and grid else None),
+            SP.usdc_per_amba(m.last_cost(), grid[2]) if m and m.last_cost() and grid else None),
         "lastTradeTs": last['ms'] // 1000 if last else None,
         "bestBid": price_fields(grid, best_bid) if best_bid is not None else None,
         "bestAsk": price_fields(grid, best_ask) if best_ask is not None else None,
@@ -435,21 +470,58 @@ def market_view(api, c):
         "volume24hLots": sum(f['qty'] for f in fills if f['ms'] >= day_ago),
         "change24h": change, "change24hPct": change_pct,
         "liquidity": liquidity(m) if m else None,
-        "totals": {"amba": str(m.book.total_base) if m else "0", "usdc": str(m.book.total_quote) if m else "0"},
+        "totals": {"amba": str(m.total('AMBA')) if m else "0", "usdc": str(m.total('USDC')) if m else "0"},
         "droppedAtRoll": m.dropped_at_roll if m else [],
+        # The grid roll's input (spot_state.roll_tick): the fills between two accounts since the last roll (a spot
+        # chain's: this term's; a unified chain's: since the section's last ROLL import).
+        "rollInput": roll_input(m) if m else None,
         "slot": m.position if m else 0, "chainTime": now // 1000,
         "l1": {"viewOnly": False, "service": True, "genesis": term.manifest['genesis'] if term else None,
                "marketId": c.market_id, "term": term.number if term else None,
                "chainId": term.chain.hex() if term else None, "committedPosition": m.position if m else 0,
-               "liveOrders": m.book.orders if m else 0, "verified": term is not None and term.error is None},
+               "liveOrders": m.live_orders() if m else 0, "verified": term is not None and term.error is None},
+        # The operator's market maker (a unified chain's spot house, spot_house.py; contract 21): what the chain holds
+        # for it, as its bot quotes from it. None on any other market.
+        "house": house_view(api, c, grid),
+        # The engine's worm on a unified chain's spot section (docs/worm.md 6.8; the futures
+        # markets' `wormVm`, service_api.Api.worm_vm): the bank as this gateway's replies show it, with its section and
+        # each owner's AMBA held for it. None on any other market.
+        "wormVm": api.worm_vm(c) if getattr(c, 'unified', False) else None,
     }
+
+
+def house_view(api, c, grid):
+    """The spot house as its bot reads it (house_maker.py --reference chain): its account, the committed target and
+    sample (USDC atoms a lot, and USDC per AMBA), their bounds (bids at most min, asks at least max), the sample's
+    number and time, the breaker, the line, what is drawn and the house's own cash. None without one."""
+    credit = getattr(getattr(api, 'hub', None), 'credit', None)
+    house = credit.houses.get(c.market_id) if credit is not None else None
+    if house is None or grid is None:
+        return None
+    chain = house.view().get('chain')
+    if not chain or not chain['bound']:
+        return dict(account=house.account, bound=False)
+    target, ref, lot = int(chain['target']), int(chain['ref']), grid[2]
+    return dict(account=house.account, bound=True, target=str(target), ref=str(ref),
+                targetPrice=SP.usdc_per_amba(target, lot) if target else None,
+                refPrice=SP.usdc_per_amba(ref, lot) if ref else None,
+                bidAtMost=str(min(target, ref)), askAtLeast=str(max(target, ref)), refN=chain['refN'],
+                refT=chain['refT'], frozen=chain['frozen'], line=chain['line'], drawn=chain['drawn'],
+                cash=chain['cash'], usdc=chain['usdc'], amba=chain['amba'], freeUsdc=chain['freeUsdc'],
+                freeAmba=chain['freeAmba'], settings=house.view()['settings'])
+
+
+def roll_input(m):
+    lots, ticks = (int(x) for x in m.roll_input()) if hasattr(m, 'roll_input') else (int(x) for x in m.book.roll)
+    return {"lots": lots, "lotTicks": str(ticks), "tick": SP.roll_tick((lots, ticks)),
+            "rolls": getattr(m, 'rolls', lambda: None)()}
 
 
 def liquidity(m, near_bps=200):
     """What the book holds: every bid's USDC (lots x its cost) and every ask's AMBA (lots x LOT), and the part within
     `near_bps` of the mid (between the best bid and ask; 2% by default), in base units."""
     lo, step, lot = m.grid
-    bid, ask = m.book.best(0), m.book.best(1)
+    bid, ask = m.best(0), m.best(1)
     mid = (SP.cost(m.grid, bid) + SP.cost(m.grid, ask)) / 2 if bid is not None and ask is not None else None
     out = dict(bidsUsdc=0, asksAmba=0, bidsUsdcNear=0, asksAmbaNear=0)
     for r in m.resting():
@@ -468,13 +540,14 @@ def liquidity(m, near_bps=200):
 def account_view(c, account):
     """One account's spot balances and orders (both assets: held, free, received, sent)."""
     m = c.term.market
-    row = m.book.rows[account]
     rest = [r for r in m.resting() if r['account'] == account]
+
+    def asset(name):
+        received, sent = m.counters(account, name)
+        return {"held": str(m.held(account, name)), "free": str(m.free(account, name)), "received": str(received),
+                "sent": str(sent)}
     return {"market": c.key, "symbol": c.symbol, "kind": "spot", "tradable": bool(c.term.open),
-            "amba": {"held": str(row[SP.BASE]), "free": str(m.book.free_base(account)),
-                     "received": str(row[SP.BASE_RECEIVED]), "sent": str(row[SP.BASE_SENT])},
-            "usdc": {"held": str(row[SP.QUOTE]), "free": str(m.book.free_quote(account)),
-                     "received": str(row[SP.QUOTE_RECEIVED]), "sent": str(row[SP.QUOTE_SENT])},
+            "amba": asset('AMBA'), "usdc": asset('USDC'),
             "orders": [order_json(c, r) for r in rest],
             "droppedAtRoll": [o for o in m.dropped_at_roll if o['account'] == account],
             "committedPosition": m.position}

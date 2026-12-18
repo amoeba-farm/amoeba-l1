@@ -52,7 +52,11 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
 #endif
   }
 #endif
+#if TC_UNIFIED
+  void* packed = nullptr;   // (the unified engine's root: auth::commitment_kept from its kept trees)
+#else
   merkle::PackedLevelMessage* packed = nullptr;
+#endif
 #if TC_CB_GRID_C2_PRICE
   if (grid_c2) packed = &s->chunk_work.packed;
 #elif TC_CB_GRID_PRICE_PACK
@@ -68,7 +72,7 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
     forest_rebuilt = !merkle::kept_follows(c.kept, c.market);
     merkle::refresh_market_forest(c.market, c.kept, packed, s->root_changed, g);
   }
-#else
+#elif !TC_UNIFIED
   if (!overlap_seal) {
     for (uint32_t leaf = g.task_rank(); leaf < merkle::ACCOUNT_GROUPS; leaf += g.size())
       merkle::accounts_leaf(c.market, leaf, s->account_leaves[leaf]);
@@ -92,11 +96,29 @@ __device__ __noinline__ void exec_state_root(A& a, W* w, Sc* s, parallel::GridGr
     prepare_authority_digest(c, grant_order, s->authority, a.exec_authority_prefix, c.market.executed, g);
   }
 #endif
+#if TC_UNIFIED
+  // The unified engine's root by the whole grid (auth::unified_root_grid: the book checks, every marked leaf and its
+  // ancestors, the sections and the directory: stage "book" in the diagnostics), then rank zero's seal with the
+  // authority, as commitment_kept's, while the other warps verify.
+  (void)packed; (void)account_leaves;
+  uint8_t unified_engine[32];
+  bool unified_ok;
+  {
+    uint32_t rebuilt = 0;
+    unified_ok = auth::unified_root_grid(c, unified_engine, &rebuilt, s->root_work, g);
+    if (!R0) CBX_N(6, forest_rebuilt || rebuilt);
+  }
+  CBX_T(S_BOOK);
+  if (!R0) {
+    if (!auth::unified_root_seal(c, actor_genesis(a), unified_engine, unified_ok, s->root_work, x.out.result.state_root,
+                                 grant_order, nullptr, s->authority.sealed ? s->authority.digest : nullptr)) x.stop = 1;
+#else
   if (!R0) {
     auto& r = x.out.result; uint32_t rebuilt = 0;
     if (!auth::commitment_kept(c, actor_genesis(a), r.state_root, &rebuilt, packed, grant_order, nullptr,
                                account_leaves, s->authority.sealed ? s->authority.digest : nullptr)) x.stop = 1;
     CBX_N(6, forest_rebuilt || rebuilt);
+#endif
 #if TC_CB_FOREGROUND_PROJECTION
     ack_lookahead::foreground_done(ack_lookahead::ROOT);
 #endif

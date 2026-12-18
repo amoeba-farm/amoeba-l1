@@ -30,19 +30,77 @@ from the sink's blob arena with the copy engine), and the next term's opening ca
 which the sink installs in tc_live_sink_init (open_carried) before its opening check. Such a term is opened already:
 open_bank then skips TC_TERM_WORM_VM_OPEN's fresh opening, checks the installed bank against the carried section and
 logs one `worm vm carried {json}` line (the TEST evidence of test_worm_vm_card.sh roll), and the leader's ticks take
-their room from the carried units."""
+their room from the carried units.
+
+A unified chain (its manifest's `unified`; TC_UNIFIED_WORM_VM with TC_WORM_VM, docs/worm.md
+6.8, stage 3): the engine's bank, bound to one spot section, opened from
+
+  TC_TERM_UNIFIED_WORM_VM_OPEN = "market;units[;params]"
+      market       the spot section the bank is bound to: the chain's own market id (TC_TERM_MARKET_ID, the manifest's
+                   `market`), the one the leader's TICK rows name (the ordering writes its MARKET into their header, and
+                   the sink applies a TICK only for the bank's section: WRONG_MARKET otherwise); listed already or later
+      units        max_tick_compute_units, as above
+      params       optional stake rules, the same 7 integers (unset: TEST_STAKE)
+  e.g. "5;524288"
+
+with the unified sink's tc_live_sink_worm_vm_open(market, units, params, out): no funds or allocations (the stake is the
+owners' rows' AMBA, request 15 STAKE; a sub-account allocates itself by its own CONTROL), no mark (the section's
+committed Meteora sample, the nearest tick) and margin 10,000. TC_TERM_WORM_VM_OPEN (the futures form) is refused on a
+unified chain and this one on any other. The carried bank, the leader's ticks, Arm and Watch are the futures path's:
+the unified sink's entry points keep core_b_worm_vm.cuh's names and words (core_b_worm_vm_unified.cuh), its layout is
+version 3 (checkpoint_export: words 5 and 6 none, the staging table) and its export goes last in the unified term end's
+export as here (unified_state.parse). On a unified chain the walk's grid tick does nothing yet: rank 0 runs each TICK's
+VMs on one thread (worm/worm_vm_unified.cuh), and the timing ring stays empty. There every validator also runs Stall
+(below; TC_TERM_WORM_VM_STALL_S): the sink's worm trace, read from host memory, and a stuck card or loop stopping the
+validator loudly (docs/worm.md 6.8)."""
 from contextlib import nullcontext
 import ctypes
 import hashlib
 import json
 import os
 import struct
+import sys
+import threading
 import time
 
-from checkpoint_export import vm_bank, vm_layout_of, VM_LAYOUT_WORDS
+from checkpoint_export import vm_bank, vm_layout_of, VM_LAYOUT_READ
 import worm_vm_section as WV
 
 U64 = ctypes.c_uint64   # gpu_fixture_driver's
+
+
+UNIFIED_SPEC = 'TC_TERM_UNIFIED_WORM_VM_OPEN'
+
+
+def parse_unified_opening(spec):
+    """TC_TERM_UNIFIED_WORM_VM_OPEN's (market, units, params or None). ValueError when it is not one."""
+    fields = spec.split(';')
+    if len(fields) not in (2, 3) or not fields[0] or not fields[1]:
+        raise ValueError('worm vm: a unified chain\'s opening is market;units[;params]')
+    params = [int(x) for x in fields[2].split(',')] if len(fields) > 2 and fields[2] else None
+    if params is not None and (len(params) != 7 or not params[0] or not params[5] or
+                               any(not 0 <= params[i] < 1 << 32 for i in (2, 3, 4, 6)) or
+                               any(not 0 <= v < 1 << 64 for v in params)):
+        raise ValueError('worm vm: params are 7 integers (min_slot_stake and epoch_ms above 0; levels and fault '
+                         'limit u32), as the sink takes them')
+    market, units = int(fields[0]), int(fields[1])
+    if not 0 < market < 1 << 32 or not 0 <= units < 1 << 64:
+        raise ValueError('worm vm: the market is a nonzero u32, the units a u64')
+    return market, units, params
+
+
+def opening_spec(manifest):
+    """The opening this process's environment names for its term's chain: ('unified', spec), ('futures', spec) or
+    None; ValueError when the form is not the chain's."""
+    unified, futures = os.environ.get(UNIFIED_SPEC), os.environ.get('TC_TERM_WORM_VM_OPEN')
+    if manifest.get('unified'):
+        if futures:
+            raise ValueError(f'worm vm: a unified chain opens its bank from {UNIFIED_SPEC} (market;units[;params]), '
+                             'not TC_TERM_WORM_VM_OPEN')
+        return ('unified', unified) if unified else None
+    if unified:
+        raise ValueError(f'worm vm: {UNIFIED_SPEC} is a unified chain\'s (this term\'s manifest names none)')
+    return ('futures', futures) if futures else None
 
 
 def parse_opening(spec):
@@ -80,13 +138,16 @@ def idle_ns():
 
 def open_bank(live, U32, U64):
     """The sink's tc_live_sink_worm_vm_open and, on the leader, the ordering's tc_term_worm_vm_ticks. A term whose
-    opening carries a bank (the manifest's `worm_vm`) is opened already (open_carried installed it): open_carried_bank."""
+    opening carries a bank (the manifest's `worm_vm`) is opened already (open_carried installed it): open_carried_bank.
+    A unified chain's fresh bank: open_unified_bank."""
     if live.manifest.get('worm_vm'):
         return open_carried_bank(live, U32, U64)
-    spec = os.environ.get('TC_TERM_WORM_VM_OPEN')
-    if not spec:
+    named = opening_spec(live.manifest)
+    if named is None:
         return None
-    funds, allocs, units, margin, params, mark = parse_opening(spec)
+    if named[0] == 'unified':
+        return open_unified_bank(live, named[1], U32, U64)
+    funds, allocs, units, margin, params, mark = parse_opening(named[1])
     sink = live.sink
 
     def array(fmt, values):
@@ -110,6 +171,35 @@ def open_bank(live, U32, U64):
     return head
 
 
+def open_unified_bank(live, spec, U32, U64):
+    """A unified chain's fresh bank (TC_TERM_UNIFIED_WORM_VM_OPEN): the unified sink's tc_live_sink_worm_vm_open(market,
+    units, params, out) on every validator before its first range, then the leader's ticks (tc_term_worm_vm_ticks:
+    placement_bound(units) of room after each TICK, the idle interval). The market must be the chain's own: the
+    ordering names its MARKET in every TICK row it places, and the sink applies a TICK only for the bank's section.
+    Returns the opened bank's manifest head (hex)."""
+    market, units, params = parse_unified_opening(spec)
+    chain_market = int(live.manifest.get('market') or os.environ.get('TC_TERM_MARKET_ID') or 0)
+    if market != chain_market:
+        raise RuntimeError(f'worm vm: the bank is bound to section {market}, but this chain\'s TICK rows name market '
+                           f'{chain_market} (the leader\'s ordering writes its own MARKET): bind it to {chain_market}')
+    sink = live.sink
+    params_dev = U64(0)
+    if params:
+        data = struct.pack('<7Q', *params)
+        params_dev = sink.alloc(len(data))
+        sink.write(params_dev, ctypes.c_char_p(data), len(data))
+    sink.run('tc_live_sink_worm_vm_open', U32(market), U64(units), params_dev, live.results)
+    words = live.words(5)
+    if words[0] != 0:
+        # core_b_worm_vm_unified.cuh: 1 before tc_live_sink_init, 2 after the first range, 3 no market, 6 the
+        # params, 7 opened already (a carried bank).
+        raise RuntimeError(f'worm vm: the unified opening was refused at step {words[0]}')
+    head = b''.join(struct.pack('<Q', w) for w in words[1:5]).hex()
+    if getattr(live, 'source', None) is not None:
+        live.source.run('tc_term_worm_vm_ticks', U32(placement_bound(units)), U64(idle_ns()), live.results)
+    return head
+
+
 def read_bank(live, light=0):
     """tc_live_sink_worm_vm_read's words as a dict (pack: hex of four words)."""
     live.sink.run('tc_live_sink_worm_vm_read', live.results, ctypes.c_uint(light))
@@ -117,6 +207,27 @@ def read_bank(live, light=0):
     pack = lambda ws: b''.join(struct.pack('<Q', x) for x in ws).hex()   # noqa: E731
     return dict(active=w[0], head=pack(w[1:5]), subroot=pack(w[5:9]), length=w[9], waiting=w[10], due_ms=w[11],
                 mark=w[12], opened=w[13], units=w[14], carried=pack(w[15:19]), blob_used=w[19])
+
+
+def authority_hash(live):
+    """The committed authority export's hash for the `worm vm` lines. A TC_RANGES sink's export ends with the ranges
+    section, which names each resting order by its position, so its authority words take the committed book
+    (tc_live_sink_book), as the term end's export does (cb_live_term_listener.Live.export_state)."""
+    sink = live.sink
+    values = None
+    if sink.has_function('tc_live_sink_ranges'):
+        from commitment_v2_model import market_accounts, market_orders
+        accounts = len(live.manifest['collateral'])
+        words = live.book_words(market_accounts(accounts), market_orders(accounts))
+        book, root = sink.alloc(8 * words), sink.alloc(32)
+        try:
+            sink.run('tc_live_sink_book', book, root)
+            values = (ctypes.c_uint64 * words)()
+            sink.read(values, book, ctypes.sizeof(values))
+        finally:
+            sink.free(book)
+            sink.free(root)
+    return hashlib.sha256(bytes(live.authority_words(sink, values))).hexdigest()
 
 
 def open_carried_bank(live, U32, U64):
@@ -134,7 +245,7 @@ def open_carried_bank(live, U32, U64):
                 carried=WV.manifest_head(d['manifest'], chain).hex(),
                 subroot=WV.subroot(d['parsed']).hex() if WV.active_count(d['parsed']) else '00' * 32)
     got = {k: bank[k] for k in want}
-    authority = hashlib.sha256(bytes(live.authority_words(live.sink))).hexdigest()
+    authority = authority_hash(live)
     print('worm vm carried ' + json.dumps(dict(role=live.bodies.role, executed=int(m.get('executed') or 0),
                                                section_head=d['head'].hex(), chain=chain.hex(), authority=authority,
                                                **bank, agrees=got == want), sort_keys=True), flush=True)
@@ -191,11 +302,11 @@ def checkpoint_layout(checkpointer):
     sink, gpu = checkpointer.sink, checkpointer.gpu
     if not sink.has_function('tc_live_sink_worm_vm_layout'):
         return {}
-    out = gpu.alloc(8 * VM_LAYOUT_WORDS)
+    out = gpu.alloc(8 * VM_LAYOUT_READ)      # a unified sink writes 80 words (version 3), a futures one 74
     try:
-        gpu.clear(out, 0, 8 * VM_LAYOUT_WORDS)
+        gpu.clear(out, 0, 8 * VM_LAYOUT_READ)
         sink.run('tc_live_sink_worm_vm_layout', out)
-        words = (ctypes.c_uint64 * VM_LAYOUT_WORDS)()
+        words = (ctypes.c_uint64 * VM_LAYOUT_READ)()
         gpu.read(words, out, ctypes.sizeof(words))
     finally:
         gpu.free(out)
@@ -344,7 +455,7 @@ class Watch:
             live.sink.run('tc_live_sink_status', live.results)
             error, _, rows, position = live.words(4)
             bank = read_bank(live) if self.vm else None
-            authority = hashlib.sha256(bytes(live.authority_words(live.sink))).hexdigest()
+            authority = authority_hash(live)
             timed = self.read_timing() if self.timing is not None else []
         for text in timed:
             print(text, flush=True)
@@ -413,10 +524,11 @@ class Arm:
 
 
 def optional_arm(live, role):
-    """The leader's Arm, when its opening set the ticks (TC_TERM_WORM_VM_OPEN) and both cubins have the entries;
+    """The leader's Arm, when its opening set the ticks (TC_TERM_WORM_VM_OPEN, a unified chain's
+    TC_TERM_UNIFIED_WORM_VM_OPEN, or a carried bank) and both cubins have the entries;
     None otherwise (followers never place rows)."""
-    if role != 0 or not (os.environ.get('TC_TERM_WORM_VM_OPEN') or live.manifest.get('worm_vm')) or \
-            getattr(live, 'source', None) is None:
+    if role != 0 or not (os.environ.get('TC_TERM_WORM_VM_OPEN') or os.environ.get(UNIFIED_SPEC) or
+                         live.manifest.get('worm_vm')) or getattr(live, 'source', None) is None:
         return None
     try:
         live.sink.get_function('tc_live_sink_worm_vm_read')
@@ -424,3 +536,165 @@ def optional_arm(live, role):
     except Exception:
         return None
     return Arm(live)
+
+
+# ---- A unified chain's stall check (docs/worm.md 6.8) ---------------------------------------
+# The first card run of the AMBA spot worm (16 December) hung all four validators at the first TICK that ran a VM: rank 0
+# of the walk's grid waited, inside the VM, for the 31 other lanes of its warp, which waited at the walk's grid barrier
+# for it. Nothing failed: the host loop stopped about eleven seconds later in a CUDA call that waited for the stuck
+# kernel, and the term's end killed every validator (state-lost) with no error in any log. So, on a unified chain with
+# the engine's worm only (the rule since that run: such a failure must not stay silent), every validator watches
+# where its card's worm work is (the sink's WormTrace, mirrored into host-mapped memory: read with no CUDA call, so it
+# answers while the card is stuck) and stops itself loudly when that work stands still.
+TRACE_STAGES = ('idle', 'event', 'engine', 'prepare', 'vm', 'settle', 'commit', 'done')   # tc/unified_worm.cuh WT_*
+TRACE_WORDS = 8
+STALL_EXIT = 86
+
+
+def trace_line(words):
+    """tc/unified_worm.cuh WormTrace's eight words as a dict: where the card's worm work is. `open`: an event began and
+    has not closed (stage past `idle`, before `done`)."""
+    seq, stage, kind, position, a, b, ns, events = (int(w) for w in words[:TRACE_WORDS])
+    name = TRACE_STAGES[stage] if stage < len(TRACE_STAGES) else f'stage {stage}'
+    line = dict(seq=seq, stage=name, kind=kind, position=position, a=a, b=b, ns=ns, events=events,
+                open=0 < stage < len(TRACE_STAGES) - 1)
+    if name == 'vm':
+        line.update(vm=a, admitted=b)
+    elif name == 'done':
+        line.update(status=a & 0xff, reason=a >> 8 & 0xff, cls=b & 0xff, code=b >> 8 & 0xff)
+    elif name == 'prepare':
+        line.update(tick=a, active=b)
+    return line
+
+
+def stall_seconds():
+    """TC_TERM_WORM_VM_STALL_S: how long the card's worm work (an open event whose trace stands still) or this
+    validator's loop, with its execution stream busy all the while, may stand still before the validator stops; 0: never.
+    Default 20 s: the slowest legitimate worm event is a TICK running 80 Tier 2 VMs on one thread, well under a second
+    (since the 16 December run a stuck card fails loudly instead of waiting for the term's end)."""
+    s = float(os.environ.get('TC_TERM_WORM_VM_STALL_S', '20') or 0)
+    if s < 0:
+        raise ValueError('worm vm: TC_TERM_WORM_VM_STALL_S is a number of seconds, 0 or more')
+    return s
+
+
+class Stall:
+    """The stall check of one validator (above). Its own thread, every half second: the trace's mirror (host memory),
+    whether the execution stream is idle (cuStreamQuery: never waits), and the loop's heartbeat (beat(), every turn of
+    Live.advance). A stall is the stream busy for `limit` seconds while either the trace shows an open worm event that
+    has not moved for `limit` seconds (the card is stuck in a worm event) or the loop has not turned for `limit` seconds
+    (the loop is stuck, most likely in a CUDA call that waits for a stuck kernel). Then one `worm vm stall {json}` line
+    (the trace decoded, how long each part stood still, the drains queued and retired, and whatever the sink still
+    answers within a few seconds: its trace and status read by kernels), every thread's Python stack, and the process
+    exits with STALL_EXIT: the term fails at once and says where, instead of a silent hang until the term's end."""
+    EVERY = 0.5
+
+    def __init__(self, live, limit):
+        self.live, self.limit = live, limit
+        gpu = live.source
+        alloc_host = gpu.api('cuMemHostAlloc', ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint)
+        device_of = gpu.api('cuMemHostGetDevicePointer_v2', ctypes.POINTER(U64), ctypes.c_void_p, ctypes.c_uint)
+        self.host = ctypes.c_void_p()
+        alloc_host(ctypes.byref(self.host), 8 * TRACE_WORDS, ctypes.c_uint(3))   # portable, device-mapped
+        ctypes.memset(self.host, 0, 8 * TRACE_WORDS)
+        self.mirror = (U64 * TRACE_WORDS).from_address(self.host.value)
+        device = U64()
+        device_of(ctypes.byref(device), self.host, ctypes.c_uint(0))
+        live.sink.run('tc_live_sink_worm_vm_trace', device, live.results)
+        words = live.words(TRACE_WORDS + 1)
+        if words[TRACE_WORDS] != 1:
+            raise RuntimeError('worm vm: the sink did not attach the trace mirror')
+        for i, w in enumerate(words[:TRACE_WORDS]):   # the trace so far (the opening's events, if any)
+            self.mirror[i] = w
+        self.beaten = None   # the loop's last turn (None until its first: setup is not watched)
+        self.bind = gpu.api('cuCtxSetCurrent', ctypes.c_void_p)
+        self.thread = threading.Thread(target=self.run, name='worm-vm-stall', daemon=True)
+        self.thread.start()
+
+    def beat(self):
+        self.beaten = time.monotonic()
+
+    def read(self):
+        """The mirror, consistent (its seq even and the same on both sides of the copy), or None while a stamp is
+        being written."""
+        for _ in range(8):
+            seq = int(self.mirror[0])
+            words = [int(w) for w in self.mirror]
+            if seq % 2 == 0 and int(self.mirror[0]) == seq:
+                return words
+        return None
+
+    def run(self):
+        live = self.live
+        self.bind(live.source.context)
+        busy_since = moved = None
+        last = None
+        while True:
+            time.sleep(self.EVERY)
+            now = time.monotonic()
+            words = self.read()
+            if words is not None and words != last:
+                last, moved = words, now
+            try:
+                idle = live.sink.stream_idle(live.stream)
+            except RuntimeError as error:   # the card failed: the loop sees it too, and raises
+                print('worm vm stall ' + json.dumps(dict(role=live.bodies.role, error=str(error))), flush=True)
+                return
+            busy_since = None if idle else busy_since or now
+            if busy_since is None:
+                continue
+            busy = now - busy_since
+            trace = trace_line(last) if last else None
+            stuck_card = trace is not None and trace['open'] and moved is not None and now - moved > self.limit
+            stuck_loop = self.beaten is not None and now - self.beaten > self.limit
+            if busy > self.limit and (stuck_card or stuck_loop):
+                self.stop(dict(role=live.bodies.role, card=stuck_card, loop=stuck_loop, busy_s=round(busy, 1),
+                               trace_still_s=round(now - moved, 1) if moved else None,
+                               loop_still_s=round(now - self.beaten, 1) if self.beaten else None, trace=trace))
+                return
+
+    def stop(self, line):
+        live = self.live
+        line['drains'] = dict(submitted=getattr(live, 'submitted_drains', None),
+                              retired=getattr(live, 'retired_drains', None))
+        answered = {}
+
+        def ask():   # the sink's own answers, if it still runs a one-thread kernel (another stream may be stuck)
+            try:
+                self.bind(live.source.context)
+                out = live.sink.alloc(8 * 16)
+                live.sink.run('tc_live_sink_worm_vm_trace', U64(0), out)
+                words = (U64 * (TRACE_WORDS + 1))()
+                live.sink.read(words, out, ctypes.sizeof(words))
+                answered['trace'] = trace_line(list(words))
+                live.sink.run('tc_live_sink_status', out)
+                status = (U64 * 5)()
+                live.sink.read(status, out, ctypes.sizeof(status))
+                answered['status'] = dict(zip(('error', 'consumed', 'rows', 'position', 'lowest'), list(status)))
+            except Exception as error:   # noqa: BLE001 (diagnostics: whatever it says)
+                answered['error'] = repr(error)
+        asker = threading.Thread(target=ask, name='worm-vm-stall-ask', daemon=True)
+        asker.start()
+        asker.join(5.0)
+        line['sink'] = answered if answered else 'no answer in 5 s (a kernel launch waits for the stuck one)'
+        print('worm vm stall ' + json.dumps(line, sort_keys=True), flush=True)
+        try:
+            import faulthandler
+            faulthandler.dump_traceback(file=sys.stdout, all_threads=True)
+        except Exception:   # noqa: BLE001
+            pass
+        sys.stdout.flush()
+        os._exit(STALL_EXIT)
+
+
+def optional_stall(live):
+    """The stall check (Stall), on a unified chain whose engine bank is open (TC_TERM_UNIFIED_WORM_VM_OPEN, or a carried
+    bank) and whose sink has the trace (tc_live_sink_worm_vm_trace: a -DTC_UNIFIED_WORM_VM=1 build); None otherwise, and
+    with TC_TERM_WORM_VM_STALL_S=0."""
+    m = live.manifest
+    if not m.get('unified') or not (os.environ.get(UNIFIED_SPEC) or m.get('worm_vm')):
+        return None
+    limit = stall_seconds()
+    if not limit or not live.sink.has_function('tc_live_sink_worm_vm_trace'):
+        return None
+    return Stall(live, limit)

@@ -11,6 +11,9 @@ TC_FN void market_init(MarketState* m, uint32_t market) {
   sha_final(&h, m->digest);
   m->executed = 0;
   m->market = market;
+#if TC_RELIST
+  m->k = CO_K; m->k_pad = 0;
+#endif
   m->live = 0;
   m->best_bid = NIL;
   m->best_ask = NIL;
@@ -65,6 +68,15 @@ TC_FN void market_init(MarketState* m, uint32_t market) {
 #if TC_ORACLE_CASH
   m->oracle_in = m->oracle_out = 0;
 #endif
+#if TC_RANGES
+  __builtin_memset(m->claims, 0, sizeof(m->claims));
+  __builtin_memset(m->prem, 0, sizeof(m->prem));
+  __builtin_memset(m->order_range, 0, sizeof(m->order_range));
+  __builtin_memset(m->pool_slope, 0, sizeof(m->pool_slope));
+  m->pool_pay_at_0 = m->pool_wg_net = m->pool_e_bound = 0;
+  m->ranged = m->ranged_resting = 0;
+  m->rterms = {0, 0, NIL, 0};
+#endif
 }
 
 TC_FN void wrote_account(Touched* t, uint32_t account) {
@@ -73,6 +85,19 @@ TC_FN void wrote_account(Touched* t, uint32_t account) {
 TC_FN void wrote_level(Touched* t, uint32_t side, uint32_t price) {
   if (t) t->levels[side][price / 64] |= uint64_t(1) << (price % 64);
 }
+#if TC_RANGES
+TC_FN void wrote_range(Touched* t, uint32_t account) {
+  if (t) t->ranges[account / 64] |= uint64_t(1) << (account % 64);
+}
+TC_FN bool rg_flag(const MarketState* m, unsigned a) {
+  for (const auto& c : m->claims[a]) if (c.range) return true;
+  return false;
+}
+TC_FN void rg_track(MarketState* m, uint32_t a, bool was) {
+  const bool now = rg_flag(m, a);
+  if (now != was) m->ranged += now ? 1u : 0xffffffffu;
+}
+#endif
 
 TC_FN void refresh_best(MarketState* m, uint32_t side) {
   if (side == BID) {
@@ -223,7 +248,12 @@ TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capac
 // ---- Collateral (docs/markets.md) ----------------------
 // free = collateral - k * (lock + reserve), exact in 128 bits (spec section 2):
 // lock = T * max(0, -n); reserve = max(0, -bid_gain, -ask_gain).
+#if TC_RELIST
+TC_FN __int128 co_free_at(int64_t k, int64_t net_lots, int64_t collateral, const CoAgg& g) {
+#else
+#define co_free_at(k, ...) co_free(__VA_ARGS__)
 TC_FN __int128 co_free(int64_t net_lots, int64_t collateral, const CoAgg& g) {
+#endif
   __int128 n = net_lots;
   __int128 shortl = n < 0 ? -n : 0, longl = n > 0 ? n : 0;
   __int128 b = (__int128)g.bid_lots < shortl ? (__int128)g.bid_lots : shortl;
@@ -236,11 +266,33 @@ TC_FN __int128 co_free(int64_t net_lots, int64_t collateral, const CoAgg& g) {
   __int128 reserve = 0;
   if (-bid_gain > reserve) reserve = -bid_gain;
   if (-ask_gain > reserve) reserve = -ask_gain;
+#if TC_RELIST
+  return (__int128)collateral - (__int128)k * (CO_TOP * shortl + reserve);
+#else
   return (__int128)collateral - (__int128)CO_K * (CO_TOP * shortl + reserve);
+#endif
 }
+#if TC_RANGES
+TC_FN uint64_t rg_pool_max_e(const MarketState* m) {
+  int64_t v = m->pool_pay_at_0, peak = v;
+  for (unsigned t = 0; t < RG_T; ++t) {
+    v += m->pool_slope[t];
+    if (v > peak) peak = v;
+  }
+  return uint64_t(peak);
+}
+TC_FN __int128 co_free_of(const MarketState* m, uint32_t a) {
+  const int64_t k = market_k(*m);
+  const auto& b = m->accounts[a];
+  __int128 f = co_free_at(k, b.net_lots, b.collateral, m->agg[a]) - m->prem[a];
+  if (a == m->rterms.pool && m->pool_e_bound) f -= (__int128)k * rg_pool_max_e(m);
+  return f;
+}
+#else
 TC_FN __int128 co_free_of(const MarketState* m, uint32_t account) {
-  return co_free(m->accounts[account].net_lots, m->accounts[account].collateral, m->agg[account]);
+  return co_free_at(market_k(*m), m->accounts[account].net_lots, m->accounts[account].collateral, m->agg[account]);
 }
+#endif  // TC_RANGES
 #endif
 // A resting order's lots join (lots > 0) or leave (lots < 0) its owner's sums.
 TC_FN void co_agg_add(CoAgg& g, uint32_t side, int64_t lots, int64_t price) {
@@ -253,6 +305,12 @@ TC_FN void co_agg_add(CoAgg& g, uint32_t side, int64_t lots, int64_t price) {
 // (`capacity`: live orders at most; ORDERS on the chain). OK, COLLATERAL_SHORT,
 // or ARITHMETIC_OVERFLOW for an after-state outside i64 (a defence: spec 6.2).
 // Makers need no check (spec 3.1). Same walk as preflight_limit.
+#if TC_RANGES
+#include "range_market.cuh"
+// The original whole-grid preflight is also used on a book with zero ranged
+// orders and no range exposure (including before the first range fill).
+#define co_admits co_admits_grid
+#endif
 TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capacity) {
   uint32_t opp = tx->side ^ 1, remaining = tx->qty, freed = 0;
   uint32_t price = opp == ASK ? m->best_ask : m->best_bid;
@@ -268,7 +326,7 @@ TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capac
       } else {
         __int128 lots = tx->side == BID ? (__int128)take : -(__int128)take;
         dl += lots;
-        dc -= lots * price * CO_K;
+        dc -= lots * price * market_k(*m);
       }
       if (take == o.remaining) freed++;
       remaining -= take;
@@ -293,21 +351,58 @@ TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capac
     return OK;
   }
 #endif
-  return co_free(int64_t(n), int64_t(c), g) >= 0 ? OK : COLLATERAL_SHORT;
+  return co_free_at(market_k(*m), int64_t(n), int64_t(c), g) >= 0 ? OK : COLLATERAL_SHORT;
 }
+#if TC_RANGES
+#undef co_admits
+TC_FN uint8_t co_admits(const MarketState* m, const TxVector* tx, uint32_t capacity) {
+  if (!tx->pad && !m->ranged_resting && (tx->account != m->rterms.pool || !m->pool_e_bound))
+    return co_admits_grid(m, tx, capacity);
+  return rg_admits(m, tx, capacity);
+}
+#endif  // TC_RANGES
 #endif
 // The sums recomputed from the book (recovery and checks: a state that came
 // from anywhere but the market's own rules). One thread.
+#if TC_RANGES
+TC_FN bool co_rebuild(MarketState* m) {
+  m->ranged = m->ranged_resting = 0;
+  for (uint32_t a = 0; a < ACCOUNTS; ++a) {
+    m->prem[a] = 0;
+    m->ranged += rg_flag(m, a);
+  }
+#else
 TC_FN void co_rebuild(MarketState* m) {
+#endif
   for (uint32_t a = 0; a < ACCOUNTS; ++a) m->agg[a] = {};
   for (uint32_t side = 0; side < 2; ++side)
     for (uint32_t p = 0; p < TICKS; ++p) {
       uint32_t steps = 0;
       for (uint32_t at = m->levels[side][p].head; at != NIL && steps < ORDERS; at = m->orders[at].next, ++steps) {
+#if TC_RANGES
+        if (at >= ORDERS) return false;
+#endif
         const Order& o = m->orders[at];
+#if TC_RANGES
+        if (o.account >= ACCOUNTS) return false;
+        const uint32_t r = m->order_range[at];
+        if (r) {
+          if (rg_bad(r, p) || o.account == m->rterms.pool) return false;
+          RgHolds holds{};
+          if (!rg_read_holds(m, o.account, holds) || rg_holds_fit(m->claims[o.account], holds)) return false;
+          const __int128 prem = (__int128)o.remaining * rg_rest_prem(r, p, side, m->rterms, market_k(*m));
+          if (prem > INT64_MAX - m->prem[o.account]) return false;
+          m->prem[o.account] += int64_t(prem);
+          ++m->ranged_resting;
+          continue;
+        }
+#endif
         if (o.account < ACCOUNTS) co_agg_add(m->agg[o.account], side, o.remaining, p);
       }
     }
+#if TC_RANGES
+  return true;
+#endif
 }
 // Whether the kept sums equal a recomputation from the book. One thread.
 // `scratch`: ACCOUNTS entries of GPU memory (not the stack: the compiler hazard).
@@ -321,6 +416,9 @@ TC_FN bool co_sums_match(const MarketState* m, CoAgg* scratch) {
       for (uint32_t at = m->levels[side][p].head; at != NIL && steps < ORDERS; at = m->orders[at].next, ++steps) {
         const Order& o = m->orders[at];
         if (o.account >= ACCOUNTS) return false;
+#if TC_RANGES
+        if (m->order_range[at]) continue;
+#endif
         co_agg_add(scratch[o.account], side, -(int64_t)o.remaining, p);
       }
     }

@@ -450,6 +450,19 @@ takes the outbound total from that asset's own `sent` (`base_sent` for AMBA, `qu
 release message with that asset's mint. The withdraw facts of section 3.2 keep one running total per account and
 asset (`core_b_bridge_facts.cuh: scan`), so a withdraw of one asset never moves the other's total.
 
+**Into the credit pool.** An owner's pool id is its first root key's v1 recipient (`bridge.recipient`), the ledger
+its carryover claims go to. AMBA deposited on Solana to that recipient (`POST /v1/l1/bridge/deposit-transaction` with
+`asset: AMBA, to: pool`) is no market's: no validator observes it for a chain. The gateway reads the free part of that
+ledger (`deposited - staked`: the owner's deposits and its claims' rewards) and appends a `deposit_amba id total slot`
+line whenever it passed the log's last total (`carryover.Carryover.poll_deposits`: every id the log names and every one
+asked for by `POST /v1/stake/deposit`, once a minute on mainnet). The pool credits the difference as the id's free AMBA
+(`credit.rs: Event::DepositAmba`), counted as come in for `WithdrawAmba`; from there it stakes, backs the house's credit,
+or goes to a market's oracle staking list (`oracle_in`). Only in the validators' mode: with the gateway's own bridge the
+same figure is that bridge's AMBA cash, moved in by the owner's `bridgeAmba`. Like the `carryover` lines, these are the
+gateway's reading of Solana; what leaves the pool to an AMBA market is checked by each validator against its own reading
+of the same ledger: an id's exits are at most that ledger's `deposited` (`driver/pool_exits.py`,
+`bridge_validators.amba_claimed`).
+
 **On Solana** nothing differs: the program checks an AMBA release as any release, against the AMBA ledger. A deposit
 counts what arrived in the vault, so a transfer fee is never credited; a release's destination receives the amount
 less any transfer fee the mint charges.

@@ -217,6 +217,11 @@ fn command() -> io::Result<()> {
     if command == "coreb-image" {
         return coreb_image(args);
     }
+    if command == "coreb-replay" {
+        // The service gateway's worm bank (coreb/replay.rs): JSON lines on stdin and stdout.
+        let stdin = io::stdin();
+        return tensor_worm_vm::coreb::replay::serve(stdin.lock(), io::stdout().lock());
+    }
     if command == "dump-coreb" {
         let path = PathBuf::from(
             args.next()
@@ -440,7 +445,7 @@ fn quoter(intents: &[OrderIntent], model: Option<Model>, seed: u32) -> (Vec<u8>,
 
 /// `coreb-image OUT --chain HEX --market M --owner SLOT --worm-id N --stake ATOMS [--notional ATOMS] [--bid TICK]
 /// [--ask TICK] [--lots N] [--state BYTES] [--tier T] [--weights-bytes N] [--peak ATOMS] [--model NAME] [--quotes N]
-/// [--flags F]`: a TEST worm image for Core B (the card run's two-sided quoter,
+/// [--flags F] [--spot LO:STEP]`: a TEST worm image for Core B (the card run's two-sided quoter,
 /// tensor/tests/testnet/cb/service/drive_worm_vm_card.py): every tick it places a post-only bid (client id 1) and ask
 /// (client id 2) of `lots` at those ticks; a place whose client id is still live is rejected, so the quotes stand and
 /// one that filled away comes back at the next tick. The header names the owner by its slot on this chain and
@@ -451,7 +456,8 @@ fn quoter(intents: &[OrderIntent], model: Option<Model>, seed: u32) -> (Vec<u8>,
 /// compute every tick before quoting (Model; the tier is the model's, the state at least what it writes);
 /// `--quotes N` (default 2) quotes N levels in all, alternately bid and ask, each pair a tick further out
 /// (quoter_intents); `--flags F` the intents' flags (default 1, post-only; 0: plain limits, which may cross in the
-/// tick's auction). Every image is run once on the reference VM against a two-sided book at 300 before it is written
+/// tick's auction). `--spot LO:STEP`: the quotes priced on a spot section's grid (tick t costs LO + t x STEP quote
+/// atoms a lot; docs/worm.md 6.8) instead of Core B's t x CO_K. Every image is run once on the reference VM against a two-sided book at 300 before it is written
 /// (status 0 and every intent emitted, or an error). Prints the image's fields as JSON, with that run's units.
 fn coreb_image(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     use tensor_worm_vm::{
@@ -467,6 +473,7 @@ fn coreb_image(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         (None, 295u16, 305u16, 2u32, 8u32);
     let (mut tier, mut weights_bytes, mut peak) = (None, 0usize, 0i64);
     let (mut model, mut quotes, mut flags) = (None, 2u32, POST_ONLY);
+    let mut spot: Option<(i64, i64)> = None;
     while let Some(flag) = args.next() {
         let value = args
             .next()
@@ -504,6 +511,16 @@ fn coreb_image(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
             }
             Some("--quotes") => quotes = num(&value)? as u32,
             Some("--flags") => flags = num(&value)? as u8,
+            Some("--spot") => {
+                let grid = value
+                    .split_once(':')
+                    .and_then(|(lo, step)| {
+                        Some((lo.parse::<i64>().ok()?, step.parse::<i64>().ok()?))
+                    })
+                    .filter(|&(lo, step)| lo >= 0 && step > 0)
+                    .ok_or_else(|| invalid("--spot: LO:STEP, LO >= 0, STEP > 0".into()))?;
+                spot = Some(grid);
+            }
             _ => return Err(invalid(format!("unknown flag {flag:?}"))),
         }
     }
@@ -526,7 +543,16 @@ fn coreb_image(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let notional = notional.unwrap_or(
         (stake / tensor_worm_vm::coreb::registry::AMBA) * tensor_worm_vm::coreb::registry::USDC,
     );
-    let intents = quoter_intents(bid, ask, lots, quotes, flags)?;
+    let mut intents = quoter_intents(bid, ask, lots, quotes, flags)?;
+    if let Some((lo, step)) = spot {
+        for intent in &mut intents {
+            let tick = intent.price / tensor_worm_vm::coreb::registry::CO_K;
+            intent.price = tick
+                .checked_mul(step)
+                .and_then(|p| p.checked_add(lo))
+                .ok_or_else(|| invalid("--spot: a quote's price overflows".into()))?;
+        }
+    }
     let (code, mut weights, model_state) = quoter(&intents, model, worm_id as u32);
     let state_len = state_len.max(model_state);
     if weights_bytes > weights.len() {

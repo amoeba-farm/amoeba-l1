@@ -11,8 +11,10 @@ import struct
 import threading
 import time
 
-from service_wire import (APPLIED, KEY, MALFORMED, OP_WITHDRAW, OPEN, parse_request, weight_quorum, WORM_CONTROL,
+from service_wire import (APPLIED, KEY, MALFORMED, OP_WITHDRAW, OP_WORM_STAKE, OP_WORM_UNSTAKE, OPEN, parse_request,
+                          weight_quorum, WORM_CONTROL,
                           WORM_REFUSED, WORM_REGISTER, WORM_UPLOAD_PART, WORM_VM_REFUSALS)
+import range_book as RB
 import fixture as F
 import genesis as G
 import bridge as B
@@ -20,6 +22,7 @@ import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the va
 import shared_usdc as USDC
 import usdc_slim  # this folder: slim term records for the browser
 import oracle_gateway as OG  # this folder: the oracle services beside the validators, settlement
+import weekly as WK
 import service_spot as SPOT  # this folder: the AMBA/USDC spot market's replay and shapes
 from service_guard import guard_of, Refused as GuardRefused  # this folder: gateway admission limits
 import spot_state as SP  # pinned/bundle/driver: the spot market's grid and prices
@@ -37,6 +40,22 @@ NO_EXPIRY_TS = 4_102_444_800
 
 def expiry_of(c):
     return c.oracle.d['expiry'] if getattr(c, 'oracle', None) is not None else NO_EXPIRY_TS
+
+
+def range_fields(c):
+    if getattr(c, 'spot', False):
+        return {}
+    if not c.term:
+        return {'ranges': True} if getattr(c, 'ranges', False) else {}
+    capped = c.term.manifest.get('capped')
+    if capped is None:
+        return {}
+    return dict(ranges=True, rangeTerms=dict(sigma=capped['sigma'], spreadBps=capped['spread_bps'],
+                                            pool=capped.get('pool')))
+
+
+def bounds(scale, lo=0, hi=GRID):
+    return dict(lo=lo, hi=hi, loValue=scale.value(lo), hiValue=scale.value(hi))
 
 
 def owner_of(account):
@@ -57,12 +76,23 @@ def label_of(c):
     (no expiry) "<SYMBOL> L1" as before."""
     if getattr(c, 'oracle', None) is None:
         return f"{c.symbol} L1"
+    if getattr(c, 'weekly', False):
+        return WK.label(c.oracle.d['expiry'])
     return OG.quarter_label(product_of(c), c.oracle.d['expiry'])
 
 
 def quarter_of(c):
     """The quarter a market's contract settles in ('2027-Q1'), or None without an oracle."""
+    if getattr(c, 'weekly', False):
+        return None
     return OG.contract_quarter(c.oracle.d['expiry']) if getattr(c, 'oracle', None) is not None else None
+
+
+def open_position_count(book):
+    count = sum(bool(row[0]) for row in book.rows)
+    if isinstance(book, RB.RangeBook):
+        count += sum(bool(lots) for slots in book.claims for _, lots in slots)
+    return count
 
 
 # GET /v1/l1/status: what each earlier term's summary leaves out (its full records), and how many recent oracle
@@ -119,10 +149,38 @@ class Api:
 
     @staticmethod
     def fills(c):
-        out = [dict(f, term=h['term'], genesis=h['genesis']) for h in c.history for f in h['fills']]
+        out = [dict(f, term=h['term'], genesis=h['genesis']) for h in c.history for f in h['fills']
+               if f.get('market', c.market_id) == c.market_id]    # a unified chain's terms keep every section's fills
         if c.term:
             out += [dict(f, term=c.term.number, genesis=c.term.manifest['genesis']) for f in c.term.market.fills]
         return out
+
+    def spot_window(self, c, query):
+        import index_feed
+        # The current tape may grow while an old term is read from disk. Capture
+        # its length and the query clock together; closed terms are immutable.
+        with self.hub.lock:
+            if not c.spot or not c.term or c.term.error or c.term.foreign:
+                raise ValueError('a verified spot tape is required')
+            number, fills = c.term.number, c.term.market.fills
+            count = len(fills)
+            recent = {h['term']: h for h in c.history}
+            now = OG.log_time(getattr(self.hub, 'spot_clock', {}))
+
+        def batches():
+            yield (fills[i] for i in range(count - 1, -1, -1))
+            for directory in sorted((c.root / 'terms').glob('[0-9]*'), reverse=True):
+                if int(directory.name) >= number or not (directory / 'end.json').exists():
+                    continue
+                previous = recent.get(int(directory.name)) or c.replay_term(directory)
+                if previous.get('state', {}).get('replayMatches') is False:
+                    raise ValueError(f'spot term {directory.name} closed with a replay mismatch')
+                yield reversed(previous['fills'])
+
+        end = min(int(query.get('end', now + 1)), now + 1)
+        start = int(query['start']) * 1000 if 'start' in query else None
+        quote, lots = index_feed.spot_window(batches(), end * 1000, int(query['window_s']), start)
+        return dict(quote=quote, lots=lots, ts=min(end, now))
 
     @staticmethod
     def signature(c, f):
@@ -134,8 +192,8 @@ class Api:
         sc = c.scale
         return {"signature": self.signature(c, f), "eventIndex": f['n'], "slot": f['taker_position'],
                 "ts": f['ms'] // 1000, "tsMs": f['ms'], "side": "buy" if f['side'] == 0 else "sell",
-                "lo": 0, "hi": GRID, "loValue": "0", "hiValue": sc.value(GRID), "lots": f['qty'],
-                "premium": str(f['qty'] * f['price'] * sc.k), "entryValue": sc.value(f['price']), "sources": "orders",
+                **bounds(sc, f.get('lo', 0), f.get('hi', GRID)), "lots": f['qty'],
+                "premium": str(f['qty'] * f['price'] * f.get('k', sc.k)), "entryValue": sc.value(f['price']), "sources": "orders",
                 "taker": owner_of(f['taker']), "maker": owner_of(f['maker']), "makerSlot": f['maker_position'],
                 "final": True, "genesis": f['genesis'], "market": c.key}
 
@@ -144,15 +202,14 @@ class Api:
         ms = c.term.market.placed.get(r['position']) if c.term else None
         sc = c.scale
         return {"slot": r['position'], "seq": str(r['position']), "owner": owner_of(r['account']),
-                "side": "long" if r['side'] == 0 else "short", "lo": 0, "hi": GRID, "loValue": "0",
-                "hiValue": sc.value(GRID), "lots": r['remaining'], "placedLots": r['remaining'],
+                "side": "long" if r['side'] == 0 else "short", **bounds(sc, r.get('lo', 0), r.get('hi', GRID)), "lots": r['remaining'], "placedLots": r['remaining'],
                 "price": str(r['price'] * sc.k), "entryValue": sc.value(r['price']), "escrow": "0",
                 "close": None, "claim": None, "placedTs": ms // 1000 if ms else None}
 
     @staticmethod
     def source_json(sc, r, full):
         v = {"source": {"kind": "order", "slot": r['position']}, "side": "long" if r['side'] == 0 else "short",
-             "lo": 0, "hi": GRID, "loValue": "0", "hiValue": sc.value(GRID), "lots": r['remaining'],
+             **bounds(sc, r.get('lo', 0), r.get('hi', GRID)), "lots": r['remaining'],
              "entryValue": sc.value(r['price'])}
         if full:
             v['source']['seq'] = str(r['position'])
@@ -184,7 +241,8 @@ class Api:
             return {"lo": lo, "hi": hi, "spot": True, "asks": view['asks'], "bids": view['bids']}
         sc = c.scale
         asks, bids = {}, {}
-        if lo == 0 and hi == GRID:
+        if (lo, hi) == RB.FULL or range_fields(c):
+            # Every range crosses the same price-time book.
             for r in self.resting(c):
                 side = bids if r['side'] == 0 else asks
                 side[r['price']] = side.get(r['price'], 0) + r['remaining']
@@ -204,6 +262,8 @@ class Api:
         sc = c.scale
         fills = self.fills(c)
         now = int(time.time() * 1000)
+        if getattr(c, 'weekly', False):
+            now = 1000 * OG.log_time(c.oracle.d)
         day_ago = now - 86_400_000
         last = fills[-1] if fills else None
         change = None
@@ -212,17 +272,17 @@ class Api:
                 (f for f in fills if f['ms'] >= day_ago), None)
             change = sc.value(last['price'] - (before or last)['price'])
         term = c.term
-        rows = term.market.book.rows if term else []
         start_s = term.started_ms // 1000 if term else 0
         o = OG.market_fields(c)                  # the definition, the chain's settlement record, the oracle
         expiry, phase = expiry_of(c), o['phase']
         # A quarter's market listed ahead of its quarter: its board is open, its orders wait (409 tradingOpensAt).
         opens = OG.trading_opens(c.oracle.d) if getattr(c, 'oracle', None) else None
+        weekly = WK.fields(c)
         return {
             "market": c.key, "symbol": c.symbol, "product": product_of(c), "productId": product_id(product_of(c)),
-            "quarter": quarter_of(c), "expiryTs": expiry,
+            "quarter": quarter_of(c), "expiryTs": expiry, **range_fields(c),
             "label": label_of(c), "status": phase,
-            "tradable": bool(term and term.open) and phase == 'open' and opens is None, "tradingOpensAt": opens,
+            "tradable": bool(term and term.open) and phase == 'open' and opens is None and not weekly.get('settlingGap'), "tradingOpensAt": opens,
             "closed": phase != 'open',
             "retired": False, "period": f"l1-{c.symbol.lower()}-{expiry}",
             "periodState": {"status": o['periodStatus'] or "live", "plannedListingTs": o['listingTs'] or start_s,
@@ -241,9 +301,9 @@ class Api:
             "lastTradeTs": last['ms'] // 1000 if last else None,
             "settlementValue": o['settlementValue'], "settlementSource": o['settlementSource'],
             "trades": len(fills), "volumeLots": sum(f['qty'] for f in fills),
-            "volumePremium": str(sum(f['qty'] * f['price'] * sc.k for f in fills)),
+            "volumePremium": str(sum(f['qty'] * f['price'] * f.get('k', sc.k) for f in fills)),
             "backing": "0", "reserved": "0", "custody": "0",
-            "claimsOpen": sum(1 for r in rows if r[0]),
+            "claimsOpen": open_position_count(term.market.book) if term else 0,
             "volume24hLots": sum(f['qty'] for f in fills if f['ms'] >= day_ago), "change24hValue": change,
             "suggestion": {"sigmaValue": "0", "lowValue": "0", "highValue": sc.value(GRID), "lo": 0, "hi": GRID,
                            "centerValue": sc.value(last['price']) if last else "0", "vol": "0",
@@ -257,9 +317,10 @@ class Api:
                    "chainId": term.chain.hex() if term else None,
                    "committedPosition": term.market.position if term else 0, "tentativePosition": None,
                    "liveOrders": term.market.book.orders if term else 0, "verified": term is not None and term.error is None,
-                   "settlement": o['settlement']},
+                   "settlement": o['settlement'], **range_fields(c)},
             # Worm VM v2 (a VM-on market; null on any other): the bank as this gateway's replies show it.
             "wormVm": self.worm_vm(c),
+            **weekly,
         }
 
     @staticmethod
@@ -286,7 +347,7 @@ class Api:
                 account = int(who[len('l1-account-'):])
             except ValueError:
                 account = None
-        for c in self.hub.chains:
+        for c in self.hub.markets():
             if account is None or not 0 <= account < G.ACCOUNTS or not c.term:
                 continue
             if getattr(c, 'spot', False):
@@ -300,15 +361,20 @@ class Api:
             claims = []
             received, sent = m.book.rows[account][3], m.book.rows[account][2]
             funded = c.allocation + received - sent          # what the account put into this market
-            if net:
-                cash = collateral - funded
-                lots = abs(net)
-                entry_ticks = abs(cash) / (m.book.k * lots)
-                entry = Decimal(f'{entry_ticks:.4f}') * sc.step
-                claims.append({"slot": account, "seq": "0", "side": "long" if net > 0 else "short", "lo": 0, "hi": GRID,
-                               "loValue": "0", "hiValue": sc.value(GRID), "lots": lots, "cost": "0", "reserved": "0",
-                               "entryValue": OG.decimal_text(entry), "entryMeaningful": True,
-                               "openedTs": None, "maxPayout": "0", "payoutAtIndex": None, "pnlAtIndex": None, "exit": None})
+            positions = [(account, 0, net)] if net else []
+            if isinstance(m.book, RB.RangeBook):
+                positions = [(slot, pad, qty) for slot, (pad, qty) in enumerate(m.book.claims[account]) if qty]
+                if net:
+                    positions.append((len(m.book.claims[account]), 0, net))
+            for slot, pad, qty in positions:
+                entry = None
+                if len(positions) == 1 and pad == 0:
+                    entry_ticks = abs(collateral - funded) / (m.book.k * abs(qty))
+                    entry = OG.decimal_text(Decimal(f'{entry_ticks:.4f}') * sc.step)
+                claims.append({"slot": slot, "seq": "0", "side": "long" if qty > 0 else "short",
+                               **bounds(sc, *RB.range_of(pad)), "lots": abs(qty), "cost": "0", "reserved": "0",
+                               "entryValue": entry, "entryMeaningful": entry is not None, "openedTs": None,
+                               "maxPayout": "0", "payoutAtIndex": None, "pnlAtIndex": None, "exit": None})
             phase = OG.PHASES[(m.settlement or {}).get('phase', 0)]
             payout = getattr(m, 'payouts', {}).get(account)
             # The credit owner's row holds its cash plus the line (docs/markets.md).
@@ -350,7 +416,7 @@ class Api:
 
     def market_status(self, c):
         term = c.term
-        return {"id": c.market_id, "symbol": c.symbol, "market": c.key, "term": term.number if term else None,
+        return {"id": c.market_id, "symbol": c.symbol, "market": c.key, **range_fields(c), "term": term.number if term else None,
                 "genesis": term.manifest['genesis'] if term else None, "termOpen": bool(term and term.open),
                 "halted": c.halted,
                 "devices": c.devices,
@@ -371,7 +437,7 @@ class Api:
                 # (docs/runtime.md); watch.py alerts on them.
                 "backgroundDisk": c.disk_view(),
                 "liveOrders": term.market.book.orders if term else 0,
-                "openPositions": sum(1 for r in term.market.book.rows if r[0]) if term else 0,
+                "openPositions": open_position_count(term.market.book) if term else 0,
                 "verified": bool(term and not term.error and not c.halted),
                 # Committed = the four validators' COMMIT, which every reply follows; the gateway sees
                 # no validator's own state, so none is listed.
@@ -382,6 +448,9 @@ class Api:
                                "firstMismatch": term.error if term else None,
                                # Open clients: other clients' positions the replay skipped (it never sees them).
                                "otherClientsPositions": term.foreign if term else 0,
+                               # What holds the replay (Chain.commit_state): its position, the replies queued behind
+                               # it, the oldest request with no reply, a row of ours before them (ownFloor).
+                               "commitQueue": c.commit_state() if term and hasattr(c, 'commit_state') else None,
                                # Worm VM v2: the first applied TICK or SLOT (from there the replay's book lacks the
                                # worms' orders), and outcome differences after it, counted apart from `mismatched`.
                                "wormVm": ({"bookReplayedBefore": term.market.worm_vm.book_from,
@@ -509,7 +578,7 @@ class Api:
     def status(self):
         first = self.hub.chains[0].term if self.hub.chains else None
         return {
-            "viewOnly": False, "service": True,
+            "viewOnly": False, "service": True, "ranges": any(range_fields(c) for c in self.hub.chains),
             "reader": "the service gateway: each market chain's one client; it replays every applied request in chain "
                       "position order with the independent book (traffic/oracle.py) and checks the chain's own outcome "
                       "for each. It does not order, match, sign a vote or vote.",
@@ -517,7 +586,7 @@ class Api:
             "termOpen": all(c.term and c.term.open for c in self.hub.chains), "backend": "udp-bridge-4x3090",
             "markets": [self.market_status(c) for c in self.hub.chains],
             "events": self.hub.events[-40:], "nowMs": int(time.time() * 1000),
-            "conventions": {"order": "a limit at tick p (0..1023) shows as the full-range claim lo 0, hi 1023, entryValue p",
+            "conventions": {"order": "limit prices and range endpoints are ticks (0..1023); omitted endpoints cover the full grid",
                             "terms": "a term holds up to rangeCapacity ranges; the next opens with the chain's state "
                                      "as it was: every account's collateral and position, the resting orders (their "
                                      "positions and priority), root nonces, sessions and nonce windows; requests sign "
@@ -532,6 +601,7 @@ class Api:
                                                                    "futures": None}, "usdcMint": "",
                 "usdcDecimals": 6, "sponsor": "",
                 "l1": {"viewOnly": False, "service": True, "genesis": first.manifest['genesis'] if first else None,
+                       "ranges": any(range_fields(c) for c in self.hub.chains),
                        "profile": "term-service", "backend": "udp-bridge-4x3090",
                        "bridge": ({"cluster": getattr(self.hub.bridge.source, 'describe', lambda: {"cluster": "fake"})()['cluster'],
                                    # The test faucet runs on devnet only (Api.faucet refuses any other cluster).
@@ -544,10 +614,15 @@ class Api:
                        "markets": [{"id": c.key, "marketId": c.market_id, "symbol": c.symbol,
                                     "product": product_of(c), "quarter": quarter_of(c), "label": label_of(c),
                                     "chainId": c.term.chain.hex() if c.term else None, "expiryTs": expiry_of(c),
-                                    "oracle": c.oracle is not None,
+                                    "oracle": c.oracle is not None, **range_fields(c),
                                     **({"kind": "spot", "base": "AMBA", "quote": "USDC",
                                         "expiryTs": None, "label": f"{c.symbol}/USDC L1"}
-                                       if getattr(c, 'spot', False) else {})} for c in self.hub.chains],
+                                       if getattr(c, 'spot', False) else {}), **WK.fields(c)} for c in self.hub.markets()],
+                       # A unified chain (service_unified.py): its one chain id, which every request of every one of
+                       # its markets signs.
+                       **({"chainId": next(c.term.chain.hex() for c in self.hub.chains if getattr(c, 'unified', False)
+                                           and c.term is not None)}
+                          if any(getattr(c, 'unified', False) and c.term is not None for c in self.hub.chains) else {}),
                        # The browser signs its own requests and sends them through /v1/l1/submit.
                        "relay": self.relay_on,
                        "accounts": sorted({owner_of(a) for a in self.hub.accounts.values()})}}
@@ -599,6 +674,8 @@ class Api:
         quarter), or None."""
         d = c.oracle.d if getattr(c, 'oracle', None) else None
         opens = OG.trading_opens(d) if d else None
+        if getattr(c, 'weekly', False) and WK.in_gap(c, OG.log_time(d)):
+            return dict(error='AMBA weekly is settling', **WK.fields(c))
         if opens is None:
             return None
         return {"error": f"{c.symbol}: trading opens at the quarter's start; its oracle board (heads, sources, "
@@ -613,13 +690,20 @@ class Api:
         price, lots = int(body.get('price', -1)), int(body.get('lots', 0))
         if side is None or not 0 <= price <= GRID or lots <= 0:
             return 400, {"error": "side buy|sell, price 0..1023 (ticks), lots > 0"}
+        try:
+            lo, hi = body.get('lo', 0), body.get('hi', GRID)
+            pad = RB.range_pad(int(lo) if isinstance(lo, str) else lo, int(hi) if isinstance(hi, str) else hi)
+        except ValueError as error:
+            return 400, {"error": str(error)}
+        if pad and not range_fields(c):
+            return 400, {"error": "this market does not support capped ranges"}
         # The session first: an order is signed with the account's gateway session, which a first-use grant makes
         # (its id is the root nonce it takes; signed before it, the order named session 0: UNKNOWN_SESSION).
         c.ensure_session(account)
         with self.hub.lock:
             if not (c.term and c.term.open):
                 return 503, {"error": "the chain is between terms; try again in a moment"}
-            request = c.trade(account, F.OP_LIMIT, side, price, lots)
+            request = c.trade(account, F.OP_LIMIT, side, price, lots, pad=pad)
         return self.finish(c, c.submit(account, request, 'limit'), account)
 
     def cancel(self, body):
@@ -636,6 +720,26 @@ class Api:
             request = c.trade(account, F.OP_CANCEL, order['side'], order['price'], 0, slot)
         return self.finish(c, c.submit(account, request, 'cancel'), account)
 
+    def worm_stake(self, body):
+        """TEST (--legacy-signing) POST /v1/l1/worm/stake {market, account | owner, amount, unstake}: the gateway signs
+        the account's CASH 15 STAKE (16 UNSTAKE with `unstake`) of `amount` AMBA atoms with the root it holds, on a
+        unified chain with the engine's worm (the stand-in's rehearsal, test_spot_worm_standin.sh). Elsewhere a client
+        signs its own and sends it to /v1/l1/submit."""
+        c = self.chain_of(body)
+        account = self.resolve_account(body)
+        amount = int(body.get('amount', 0))
+        if amount <= 0:
+            return 400, {"error": "amount > 0 (AMBA atoms)"}
+        if not (getattr(c, 'unified', False) and (getattr(c, 'worm_vm_spec', None) or
+                                                   (c.term and c.term.manifest.get('worm_vm')))):
+            return 400, dict(error='STAKE and UNSTAKE are a unified chain\'s with the engine\'s worm', code='no-worm-vm')
+        op = OP_WORM_UNSTAKE if body.get('unstake') else OP_WORM_STAKE
+        with self.hub.lock:
+            if not (c.term and c.term.open):
+                return 503, {"error": "the chain is between terms; try again in a moment"}
+            request = c.worm_stake(account, op, amount)
+        return self.finish(c, c._submit(account, request, 'cash-stake'), account)
+
     def relay(self, body):
         """POST /v1/l1/submit {market, request: hex} (docs/transactions.md): a request its author
         signed (or a KEY part, unsigned), checked for framing only (parse_request) and passed to the chain as it is;
@@ -646,8 +750,14 @@ class Api:
         r = parse_request(request)
         if r['market'] != c.market_id:
             return 400, {"error": f"the request names market {r['market']}; {c.key} is market {c.market_id}"}
+        if (r['kind'] == F.TRADE and request[F.HEADER_BYTES + 1] == F.OP_LIMIT and
+                F.TRADE_BODY.unpack_from(request, F.HEADER_BYTES)[8] and not range_fields(c)):
+            return 400, {"error": "this market does not support capped ranges"}
         if not 0 <= r['account'] < G.ACCOUNTS:
             return 400, {"error": "no such account slot"}
+        refusal = self.worm_route_refusal(c, r, request)
+        if refusal is not None:
+            return 400, refusal
         if r['kind'] == F.TRADE and request[F.HEADER_BYTES + 1] == F.OP_LIMIT and self.not_trading(c):
             # A limit order before the quarter (cancels, and the call notes the board's users send as cancels, pass).
             return 409, self.not_trading(c)
@@ -678,6 +788,29 @@ class Api:
             return refused.status, dict(refused.body, identity=hashlib.sha256(request).hexdigest())
         status, out = self.finish(c, pend, r['account'])
         return status, dict(out, identity=pend.identity.hex())
+
+    @staticmethod
+    def worm_route_refusal(c, r, request):
+        """What /v1/l1/submit refuses of the worm routes before sending (None: send it). A unified chain with the
+        engine's worm (--unified-worm; docs/worm.md 6.8): kinds 19-21 as on a VM-on
+        futures market, the stake by CASH 15 STAKE and 16 UNSTAKE of AMBA (side 1); no FUNDS_OUT (CONTROL op 7: the
+        stake is the row's; UNSTAKE, then WITHDRAW). STAKE and UNSTAKE on any other chain, and the v2 kinds on a unified
+        chain without the worm, are not requests it takes."""
+        unified = getattr(c, 'unified', False)
+        worm = bool(getattr(c, 'worm_vm_spec', None)) or bool(c.term and c.term.manifest.get('worm_vm'))
+        if r['kind'] == F.CASH and request[F.HEADER_BYTES + 1] in (OP_WORM_STAKE, OP_WORM_UNSTAKE):
+            if not (unified and worm):
+                return dict(error='STAKE and UNSTAKE are a unified chain\'s with the engine\'s worm', code='no-worm-vm')
+            if request[F.HEADER_BYTES + 2] != 1:
+                return dict(error='the worm stake is AMBA: side 1', code='malformed')
+        if r['kind'] in (WORM_UPLOAD_PART, WORM_REGISTER, WORM_CONTROL) and unified:
+            if not worm:
+                return dict(error='this unified chain runs no worm (its bundle is not --unified-worm\'s)',
+                            code='no-worm-vm')
+            if r['kind'] == WORM_CONTROL and request[F.HEADER_BYTES] == 7:
+                return dict(error='no FUNDS_OUT on a unified chain: the stake is the row\'s AMBA (UNSTAKE, then '
+                                  'WITHDRAW)', code='malformed')
+        return None
 
     def usdc(self, segments, body=None):
         shared = getattr(self.hub,'shared',None)
@@ -758,10 +891,12 @@ class Api:
             start = auth.keyless_from if auth.keyless_from is not None else G.ACCOUNTS
             # A free slot (an opening transfer's or opening deposit's hint): keyless, bound to no key's funding, holding
             # no collateral (bridge_chain.cuh open_target), no key's KEY parts waiting in it, no OPEN refused there.
-            rows = c.term.market.book.rows
+            m = c.term.market
             waiting = {e['slot'] for bucket in auth.pending.values() for e in bucket}
+            # (its USDC: a futures row's collateral, a spot market's quote, a unified chain's row's usdc)
             free = next((a for a in range(start,G.ACCOUNTS)
-                         if auth.open_target(a, rows[a][1]) and a not in waiting and a not in c.open_refused), None)
+                         if auth.open_target(a, m.held(a, 'USDC')) and a not in waiting and a not in c.open_refused),
+                        None)
             if free is None:
                 return 404, dict(error='no free account slot',code='unavailable')
             return 200, dict(market=c.key,account=owner_of(free),index=free,opened=False,funded=False)
@@ -1040,9 +1175,18 @@ class Api:
         # `wallet`: the owner of `destination` when it is that wallet's token account, made when released (as a
         # withdraw's; self.destination checks both and names the wallet only for its own derived account).
         destination, wallet = self.destination(bridge, body, asset)
+        position = int(body['position'])
+        if getattr(c, 'unified', False):
+            # A unified chain: a reply's `position` is the section's; the release job names the chain's, found by the
+            # request's own bytes (the open term's replay, else the term ledgers).
+            import service_unified as SU
+            found = SU.chain_position_of(c, request)
+            if found is None:
+                return 409, {"error": "that withdraw request has not committed on this chain"}
+            position = found
         try:
             bridge.check_signed(c, request)
-            w = bridge.release_request(c, int(body['position']), request, destination, wallet=wallet)
+            w = bridge.release_request(c, position, request, destination, wallet=wallet)
         except B.Refused as error:
             return 409, {"error": str(error)}
         return 200, {"withdrawal": {k: v for k, v in w.items() if k != 'request'}}
@@ -1057,7 +1201,19 @@ class Api:
         asset, amount = str(body.get('asset', 'USDC')).upper(), int(body.get('amount', 0))
         if asset not in B.ASSETS or amount <= 0:
             return 400, {"error": "asset USDC or AMBA, amount > 0 (base units)"}
-        if getattr(bridge, 'mode', None) == 'validators' and asset == 'AMBA':
+        if getattr(bridge, 'mode', None) == 'validators' and asset == 'AMBA' and body.get('to') == 'pool':
+            # AMBA into the credit pool (carryover.Carryover.poll_deposits): the ledger of the account's pool id, its
+            # first root key's recipient (credit_gateway.account_id), on no market chain.
+            credit = self.hub.credit
+            carry = getattr(credit, 'carryover', None) if credit is not None else None
+            if carry is None or not carry.deposits_on():
+                return 404, {"error": "deposits to the pool need the credit pool and its Solana reader"}
+            _, home, pool_id = credit.resolve(body)
+            if home is None or pool_id is None:
+                return 400, {"error": "no root key for that account on that market", "code": "unknown-recipient"}
+            carry.watch(pool_id)
+            who = bytes.fromhex(pool_id)
+        elif getattr(bridge, 'mode', None) == 'validators' and asset == 'AMBA':
             # Worm stake from bridged AMBA (docs/worm.md): the account's ledger on the AMBA mint,
             # its recipient the market chain's (v2), on a VM-on market only; no opening form (AMBA funds a keyed owner).
             if not body.get('market'):
@@ -1219,32 +1375,46 @@ class Api:
             outcome = dict(reply['chain'],kind='transfer-in')
         elif outcome is None and pend.request[64:68] == struct.pack('<I',F.CASH) and pend.request[105] == 12:
             outcome = dict(reply['chain'],kind='transfer-out')
+        if outcome is not None and 'section_position' in outcome:
+            # A unified chain (the coordinator's ruling of 10 December): the API's `position` is the event's section
+            # position (an order's id, what CANCEL names; the card's reply carries it in control | pad << 32, contract
+            # 14.1), `chainPosition` the chain's.
+            out['chainPosition'] = reply['position']
+            out['position'] = outcome['section_position']
+        if pend.request[64:68] == struct.pack('<I', F.TRADE):
+            out['slot'] = out['position']          # the order's id, as a market's order list names it
         return 200, dict(out, status="committed", outcome=outcome)
 
     # -- the credit pool (credit_gateway.py) --
     def stake_view(self, q):
-        """GET /v1/stake[?account=l1-account-N]: the pool, its services, the log; with an account, its AMBA."""
+        """GET /v1/stake[?account=l1-account-N[&market=]]: the pool, its services, the log; with an account, its AMBA
+        (the slot on `market`, default the first market: credit_gateway.CreditPool.resolve)."""
         account = None
         if q.get('account'):
             who = str(q['account'])
             if not who.startswith('l1-account-'):
                 raise ValueError('account is l1-account-<n>')
             account = int(who[len('l1-account-'):])
-        return self.hub.credit.view(account, self.hub.chains[0] if self.hub.chains else None)
+        home = self.hub.credit.home(q.get('market'))
+        if home is None:
+            raise ValueError("market: one of this gateway's markets (its symbol or key)")
+        return self.hub.credit.view(account, home)
 
-    def account_stake(self, owner):
-        """GET /v1/accounts/<owner>/stake: the account's AMBA in the pool (free, its stake position)."""
+    def account_stake(self, owner, market=None):
+        """GET /v1/accounts/<owner>/stake[?market=]: the account's AMBA in the pool (free, its stake position); the
+        owner a slot on `market` (default the first market: credit_gateway.CreditPool.resolve)."""
         credit = self.hub.credit
         account = int(owner[len('l1-account-'):]) if owner.startswith('l1-account-') and \
             owner[len('l1-account-'):].isdigit() else None
         if credit is None or account is None:
             return {"owner": owner, "amba": "0", "pool": None, "position": None}
-        who = credit.account_id(self.hub.chains[0] if self.hub.chains else None, account)
+        home = credit.home(market)
+        who = credit.account_id(home, account) if home is not None else None
         mine = credit.account(who) if who else None
         return {"owner": owner, "id": who, "amba": mine['amba'] if mine else "0",
                 "pool": (credit.view() or {}).get('pool'), "position": mine['position'] if mine else None,
                 "exits": mine['exits'] if mine else [],
-                **{k: mine[k] if mine else "0" for k in ('carried', 'bridged', 'out')}}
+                **{k: mine[k] if mine else "0" for k in ('carried', 'bridged', 'deposited', 'out')}}
 
     def carryover_view(self, q):
         """GET /v1/carryover[?owner=<solana>]: with an owner, its entry, whether it is claimed and to which L1
@@ -1261,18 +1431,22 @@ class Api:
         signs credit_gateway.stake_message (its id, the action, the amount, its count of signed events)."""
         return self.hub.credit.event(body, None if self.hub.legacy_signing else self.stake_signature)
 
-    def stake_signature(self, account, message, signature):
+    def stake_signature(self, account, message, signature, home=None):
         """A stake route's root signature (security finding 20): the key that signs for a stake id is the key that
-        defines it. The id is the key the slot's first OPEN on any market bound (credit_gateway.account_key), so the
-        signature verifies with the slot's root now (a ROOT_CHANGE's, if any) on a market where that key is the slot's
-        first key (Chain.first_key_is: its immutable bridge recipient's), never with another market's key for the same
-        slot number. Several such markets (one owner opened the slot on each): any of their roots."""
+        defines it. The id is the key the slot's first OPEN bound (credit_gateway.account_key), so the signature
+        verifies with the slot's root now (a ROOT_CHANGE's, if any) on a market where that key is the slot's first key
+        (Chain.first_key_is: its immutable bridge recipient's), never with another market's key for the same slot
+        number. `home`: the market chain the route named the slot on (credit_gateway.CreditPool.resolve). With shared
+        USDC the id is that slot's own first key there, so only that market's root signs (a slot number is another
+        owner's on another market). Without, the id is the first key bound on any market, and every market where it is
+        the slot's first key (one owner opened the slot on each) may sign: any of their roots."""
         credit = self.hub.credit
-        stake_key = credit.account_key(credit.any_chain(), account)
+        home = home if home is not None else credit.home()
+        stake_key = credit.account_key(home, account)
         if stake_key is None:
             return 'the account has no root key on the chain (KEY, OPEN)'
         roots = []
-        for c in self.hub.chains:
+        for c in ([home] if getattr(self.hub, 'shared', None) else self.hub.chains):
             public = c.root_key(account) if c.first_key_is(account, stake_key) else None
             if public is not None and all(public != r for _, r in roots):
                 roots.append((c, public))

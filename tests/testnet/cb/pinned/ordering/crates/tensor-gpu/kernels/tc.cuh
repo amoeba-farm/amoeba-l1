@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define TC_ORDERING_WIRE 1
 #define TC_FN __device__ inline
 #define TC_CONST __constant__ const
 
@@ -65,6 +66,11 @@ namespace tc {
 #include "tc/sha256.cuh"
 // ---- The market -------------------------------------------------------------
 
+#if TC_UNIFIED
+// The unified engine (switches_core_b.cuh TC_UNIFIED): its rows, sections, rules and checks, in place of the market's.
+#include "tc/unified.cuh"
+#else
 #include "tc/market.cuh"
 #include "tc/events.cuh"
+#endif
 }  // namespace tc

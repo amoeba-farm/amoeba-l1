@@ -65,6 +65,8 @@ struct Work {
   uint32_t owner[ORDERS];
   uint32_t fail, live, bid, ask;  // bid: highest non-empty bid price + 1 (0 none); ask: lowest (NIL none)
 };
+#if !TC_UNIFIED
+// (TC_UNIFIED: the grid book check over MarketState; the engine root checks each section's book itself, uni::book_sound.)
 TC_FN uint32_t head_of(const MarketState* m, uint32_t L) {
   return L < 2 * TICKS ? m->levels[L / TICKS][L % TICKS].head : m->free_head;
 }
@@ -175,4 +177,5 @@ static __device__ __noinline__ void check(const MarketState* m, Work* b, uint32_
   }
   grid.sync();
 }
+#endif  // !TC_UNIFIED
 } // namespace tc::parallel::book

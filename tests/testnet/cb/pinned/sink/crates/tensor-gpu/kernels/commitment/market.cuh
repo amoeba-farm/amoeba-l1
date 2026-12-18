@@ -23,7 +23,58 @@ static_assert(ACCOUNTS % GROUP == 0 && TICKS % GROUP == 0, "leaves cover whole g
 struct MarketTrees {
   Tree<ACCOUNT_GROUPS> accounts;
   Tree<LEVEL_GROUPS> levels[2];
+#if TC_RANGES
+  Tree<ACCOUNT_GROUPS> ranges;  // capped ranges: eight claims per account (ranges_leaf), its own fourth tree
+#endif
 };
+
+#if TC_RANGES
+#if !TC_CHUNKED_LEVELS || !TC_COLLATERAL || !TC_FORMAT_B
+#error "TC_RANGES (capped ranges, market-state/r1) extends market-state/c2: it needs collateral and chunked format B"
+#endif
+// With TC_CB_DISJOINT_ROOT_FORESTS, protocol/core_b_chunked_grid.cuh's finishing pass refreshes this tree too
+// (its marked groups only) before it names the Kept.
+// Fixed slot order is consensus state. Empty groups use the constant zero leaf.
+TC_CONST char RANGES_LEAF_DOMAIN_R1[32] = "amoeba/tensor/ranges-leaf/r1";
+TC_CONST char MARKET_DOMAIN_R1[32] = "amoeba/tensor/market-state/r1";
+TC_CONST uint8_t RANGES_ZERO_LEAF[32] = {};
+static __device__ __noinline__ void ranges_leaf(const MarketState& m, uint32_t group, uint8_t* out) {
+  static_assert(sizeof(RangeClaim) == 8);
+  const auto* rows = m.claims + group * GROUP;
+  uint32_t any = 0;
+  for (uint32_t i = 0; i < GROUP; ++i)
+    for (uint32_t j = 0; j < RG_MAX_CLAIMS; ++j) any |= rows[i][j].range | uint32_t(rows[i][j].lots);
+  if (!any) { copy32(out, RANGES_ZERO_LEAF); return; }
+  Sha256 h; sha_init(&h); sha_update(&h, RANGES_LEAF_DOMAIN_R1, 32);
+  hash_u32(h, group);
+  sha_update(&h, reinterpret_cast<const uint8_t*>(rows), GROUP * sizeof(*rows));
+  sha_final(&h, out);
+}
+struct RangesLeaf {
+  const MarketState* m;
+  TC_FN void operator()(uint32_t group, uint8_t* out) const { ranges_leaf(*m, group, out); }
+};
+// Canonical multi-claim r1 preimage, shared by the kept, streaming and settlement folds.
+TC_FN void range_market_root(const MarketState& m, const uint8_t* accounts, const uint8_t* bids,
+                             const uint8_t* asks, const uint8_t* ranges, uint8_t* out) {
+  Sha256 h; sha_init(&h); sha_update(&h, MARKET_DOMAIN_R1, 32);
+  hash_u32(h, m.market); hash_u64(h, m.executed); hash_u64(h, m.total_collateral);
+#if TC_CREDIT
+  hash_u32(h, m.credit_owner); hash_u64(h, m.credit_limit); hash_u64(h, m.short_d); hash_u64(h, m.short_r);
+#endif
+#if TC_ORACLE_CASH
+  hash_u64(h, m.oracle_in); hash_u64(h, m.oracle_out);
+#endif
+#if TC_MARKET_TRANSFER
+  sha_update(&h, m.xh, 32);
+#endif
+  hash_u64(h, uint64_t(m.pool_pay_at_0)); hash_u64(h, rg_pool_max_e(&m));
+  hash_u32(h, m.rterms.sigma); hash_u32(h, m.rterms.spread_bps); hash_u32(h, m.rterms.pool);
+  hash_u32(h, TICKS); hash_u32(h, ORDERS); hash_u32(h, ACCOUNTS); hash_u32(h, GROUP); hash_u32(h, m.live);
+  sha_update(&h, accounts, 32); sha_update(&h, bids, 32); sha_update(&h, asks, 32); sha_update(&h, ranges, 32);
+  sha_final(&h, out);
+}
+#endif
 
 #if TC_SPOT
 // The spot market (docs/markets.md): the 48-byte rows {base, quote,
@@ -233,7 +284,12 @@ static __device__ __noinline__ uint32_t chunk_digest_v3(const MarketState& m, ui
   for (uint32_t j = 0; j < n; ++j) {
     const Order& o = m.orders[slot];
     b::put_le(out, o.position, 8); b::put_le(out + 8, o.account, 4); b::put_le(out + 12, o.remaining, 4);
+#if TC_RANGES
+    b::put_le(out + 16, m.order_range[slot], 4);
+    sha_update(&h, out, 20);
+#else
     sha_update(&h, out, 16);
+#endif
     slot = o.next;
   }
   sha_final(&h, out);
@@ -335,6 +391,9 @@ struct LevelsLeaf {
 
 TC_FN void trees_reset(MarketTrees& t) {
   tree_reset(t.accounts); tree_reset(t.levels[BID]); tree_reset(t.levels[ASK]);
+#if TC_RANGES
+  tree_reset(t.ranges);
+#endif
 }
 // Whoever changes an account or a level says so. A change that is not marked
 // leaves a stale root, which is why every caller is checked against a full
@@ -343,6 +402,9 @@ TC_FN void touch_account(MarketTrees& t, uint32_t account) { tree_mark(t.account
 TC_FN void touch_level(MarketTrees& t, uint32_t side, uint32_t price) {
   if (side <= ASK) tree_mark(t.levels[side], price / GROUP);
 }
+#if TC_RANGES
+TC_FN void touch_range(MarketTrees& t, uint32_t account) { tree_mark(t.ranges, account / GROUP); }
+#endif
 
 // False, with `out` zeroed, for a state whose book structure is not valid: the
 // same precondition as format 1. Read only while this market is quiescent.
@@ -382,6 +444,10 @@ static __device__ __noinline__ bool market_root(const MarketState& m, MarketTree
   tree_refresh(t.accounts, AccountsLeaf{&m, account_leaves});
   tree_refresh(t.levels[BID], LevelsLeaf{&m, BID, packed});
   tree_refresh(t.levels[ASK], LevelsLeaf{&m, ASK, packed});
+#if TC_RANGES
+  tree_refresh(t.ranges, RangesLeaf{&m});
+  range_market_root(m, tree_root(t.accounts), tree_root(t.levels[BID]), tree_root(t.levels[ASK]), tree_root(t.ranges), out);
+#else
 #if TC_FORMAT_B
   // Format B (plan I4): the header without the market digest, under its own
   // domain. A pure function of the state; a consumer pairs it with the node id (D7).
@@ -436,6 +502,7 @@ static __device__ __noinline__ bool market_root(const MarketState& m, MarketTree
   sha_update(&h, tree_root(t.levels[BID]), 32);
   sha_update(&h, tree_root(t.levels[ASK]), 32);
   sha_final(&h, out);
+#endif
   return true;
 }
 // The same root with nothing kept: leaves are hashed in order and folded as they
@@ -445,7 +512,11 @@ static __device__ __noinline__ bool market_root_stream(const MarketState& m, uin
   for (int i = 0; i < 32; ++i) out[i] = 0;
   if (!valid_book_structure(m)) return false;
   static_assert(ACCOUNT_GROUPS < 65536 && LEVEL_GROUPS < 65536, "sixteen peaks cover the leaf counts");
+#if TC_RANGES
+  uint8_t leaf[32], roots[4][32];
+#else
   uint8_t leaf[32], roots[3][32];
+#endif
   Accumulator<16> fold;
   transcript_init(fold);
   for (uint32_t g = 0; g < ACCOUNT_GROUPS; ++g) { accounts_leaf(m, g, leaf); transcript_append(fold, leaf); }
@@ -459,6 +530,12 @@ static __device__ __noinline__ bool market_root_stream(const MarketState& m, uin
 #endif
     transcript_tree(fold, roots[1 + side]);
   }
+#if TC_RANGES
+  transcript_init(fold);
+  for (uint32_t g = 0; g < ACCOUNT_GROUPS; ++g) { ranges_leaf(m, g, leaf); transcript_append(fold, leaf); }
+  transcript_tree(fold, roots[3]);
+  range_market_root(m, roots[0], roots[1], roots[2], roots[3], out);
+#else
 #if TC_FORMAT_B
   // Format B (plan I4): the header without the market digest, under its own
   // domain. A pure function of the state; a consumer pairs it with the node id (D7).
@@ -510,6 +587,7 @@ static __device__ __noinline__ bool market_root_stream(const MarketState& m, uin
   hash_u32(h, TICKS); hash_u32(h, ORDERS); hash_u32(h, ACCOUNTS); hash_u32(h, GROUP); hash_u32(h, m.live);
   sha_update(&h, roots[0], 32); sha_update(&h, roots[1], 32); sha_update(&h, roots[2], 32);
   sha_final(&h, out);
+#endif
   return true;
 }
 // Rebuild every leaf and node from the state, ignoring whatever was kept.
@@ -555,6 +633,9 @@ TC_FN void kept_reset(Kept& k) {
 }
 TC_FN bool kept_follows(const Kept& k, const MarketState& m) {
   return k.trees.accounts.built == 1 && k.trees.levels[BID].built == 1 && k.trees.levels[ASK].built == 1 &&
+#if TC_RANGES
+         k.trees.ranges.built == 1 &&
+#endif
 #ifdef TC_BREAK_KEPT_TAG_EXECUTED_ONLY
          // Broken build (tests/format_b_runtime_mutations.py kept-tag-executed-only):
          // the position alone names the state, as if the tag were not there.
@@ -587,6 +668,11 @@ TC_FN void kept_mark(Kept& k, const Touched& touched) {
   for (uint32_t side = 0; side < 2; ++side)
     for (uint32_t g = 0; g < LEVEL_GROUPS; ++g)
       if ((touched.levels[side][g * GROUP / 64] >> (g * GROUP % 64)) & leaf) tree_mark(k.trees.levels[side], g);
+#if TC_RANGES
+  // Touched.ranges identifies accounts whose claim slots changed.
+  for (uint32_t g = 0; g < ACCOUNT_GROUPS; ++g)
+    if ((touched.ranges[g * GROUP / 64] >> (g * GROUP % 64)) & leaf) tree_mark(k.trees.ranges, g);
+#endif
 }
 // One event by the market rules, with the trees following it. The rules are
 // tc.cuh's and are given no say here: the trees learn what the event wrote, and
@@ -613,6 +699,9 @@ static __device__ __noinline__ void apply_event_kept(MarketState* m, Kept* k, co
   for (uint32_t i = 0; i < ACCOUNTS / 64; ++i) scalar_apply_touched.accounts[i] = 0;
   for (uint32_t s = 0; s < 2; ++s)
     for (uint32_t i = 0; i < TICKS / 64; ++i) scalar_apply_touched.levels[s][i] = 0;
+#if TC_RANGES
+  for (uint32_t i = 0; i < ACCOUNTS / 64; ++i) scalar_apply_touched.ranges[i] = 0;
+#endif
   apply_event(m, tx, out, &scalar_apply_touched, request TC_CASH_CONTEXT);
   kept_mark(*k, scalar_apply_touched);
 #else
@@ -654,6 +743,9 @@ static __device__ __noinline__ bool market_root_kept(const MarketState& m, Kept&
 struct ForestChanged {
   uint8_t accounts[2 * ACCOUNT_GROUPS];
   uint8_t levels[2][2 * LEVEL_GROUPS];
+#if TC_RANGES
+  uint8_t ranges[2 * ACCOUNT_GROUPS];
+#endif
 };
 
 template<uint32_t Count, typename Leaf, typename Group>
@@ -690,17 +782,26 @@ static __device__ __noinline__ void refresh_market_forest(const MarketState& m, 
   forest_leaves(k.trees.accounts, changed.accounts, follows, AccountsLeaf{&m}, g);
   forest_leaves(k.trees.levels[BID], changed.levels[BID], follows, LevelsLeaf{&m, BID, packed}, g);
   forest_leaves(k.trees.levels[ASK], changed.levels[ASK], follows, LevelsLeaf{&m, ASK, packed}, g);
+#if TC_RANGES
+  forest_leaves(k.trees.ranges, changed.ranges, follows, RangesLeaf{&m}, g);
+#endif
   g.sync();
   for (uint32_t accounts = ACCOUNT_GROUPS / 2, levels = LEVEL_GROUPS / 2; accounts || levels;
        accounts >>= 1, levels >>= 1) {
     forest_layer(k.trees.accounts, changed.accounts, accounts, g);
     forest_layer(k.trees.levels[BID], changed.levels[BID], levels, g);
     forest_layer(k.trees.levels[ASK], changed.levels[ASK], levels, g);
+#if TC_RANGES
+    forest_layer(k.trees.ranges, changed.ranges, accounts, g);
+#endif
     g.sync();
   }
   forest_clean(k.trees.accounts, g);
   forest_clean(k.trees.levels[BID], g);
   forest_clean(k.trees.levels[ASK], g);
+#if TC_RANGES
+  forest_clean(k.trees.ranges, g);
+#endif
   if (!g.rank()) {
 #if TC_FORMAT_B
     kept_name(k, m);
@@ -740,6 +841,9 @@ TC_FN bool same_levels(const MarketState& a, const MarketState& b, uint32_t side
       if (x >= ORDERS || y >= ORDERS || steps == ORDERS) return false; // NIL is not below ORDERS
       const auto& p = a.orders[x]; const auto& q = b.orders[y];
       if (p.position != q.position || p.account != q.account || p.remaining != q.remaining) return false;
+#if TC_RANGES
+      if (a.order_range[x] != b.order_range[y]) return false;
+#endif
       x = p.next; y = q.next;
     }
   }
@@ -753,6 +857,9 @@ TC_FN void kept_copy(const Kept& from, Kept& to, Group group) {
   for (uint32_t i = rank; i < 4 * LEVEL_GROUPS; i += size)
     copy32(to.trees.levels[i / (2 * LEVEL_GROUPS)].nodes[i % (2 * LEVEL_GROUPS)],
            from.trees.levels[i / (2 * LEVEL_GROUPS)].nodes[i % (2 * LEVEL_GROUPS)]);
+#if TC_RANGES
+  for (uint32_t i = rank; i < 2 * ACCOUNT_GROUPS; i += size) copy32(to.trees.ranges.nodes[i], from.trees.ranges.nodes[i]);
+#endif
   if (!rank) {
     for (uint32_t w = 0; w < (ACCOUNT_GROUPS + 63) / 64; ++w) to.trees.accounts.dirty[w] = from.trees.accounts.dirty[w];
     for (uint32_t side = 0; side < 2; ++side)
@@ -761,6 +868,10 @@ TC_FN void kept_copy(const Kept& from, Kept& to, Group group) {
     for (uint32_t side = 0; side < 2; ++side) {
       to.trees.levels[side].built = from.trees.levels[side].built; to.trees.levels[side].pad = from.trees.levels[side].pad;
     }
+#if TC_RANGES
+    for (uint32_t w = 0; w < (ACCOUNT_GROUPS + 63) / 64; ++w) to.trees.ranges.dirty[w] = from.trees.ranges.dirty[w];
+    to.trees.ranges.built = from.trees.ranges.built; to.trees.ranges.pad = from.trees.ranges.pad;
+#endif
     copy32(to.digest, from.digest);
 #if TC_FORMAT_B
     to.executed = from.executed;
@@ -789,6 +900,18 @@ TC_FN void kept_derive(const MarketState& parent, const Kept& from, const Market
   const uint32_t accounts = market_leaves_unchanged ? 0 : active_accounts ? active_count : ACCOUNTS;
   for (uint32_t i = rank; i < accounts; i += size) {
     const uint32_t account = active_accounts ? active_accounts[i] : i;
+#if TC_RANGES
+    bool changed_claim = false;
+    for (unsigned j = 0; j < RG_MAX_CLAIMS; ++j) {
+      const auto& a = parent.claims[account][j];
+      const auto& b = child.claims[account][j];
+      changed_claim |= a.range != b.range || a.lots != b.lots;
+    }
+    if (changed_claim) {
+      const uint32_t leaf = account / GROUP;
+      atomicOr(reinterpret_cast<unsigned long long*>(&to.trees.ranges.dirty[leaf / 64]), 1ull << (leaf % 64));
+    }
+#endif
     if (!same_account(parent, child, account)) {
       const uint32_t leaf = account / GROUP;
       atomicOr(reinterpret_cast<unsigned long long*>(&to.trees.accounts.dirty[leaf / 64]), 1ull << (leaf % 64));
@@ -814,7 +937,12 @@ TC_FN void kept_derive(const MarketState& parent, const Kept& from, const Market
     for (uint32_t slot = rank; slot < ORDERS; slot += size) {
       const auto& a = parent.orders[slot];
       const auto& b = child.orders[slot];
+#if TC_RANGES
+      if (a.next == b.next && a.position == b.position && a.account == b.account && a.remaining == b.remaining
+          && parent.order_range[slot] == child.order_range[slot]) continue;
+#else
       if (a.next == b.next && a.position == b.position && a.account == b.account && a.remaining == b.remaining) continue;
+#endif
       const uint32_t level = opening_owners[opening_ends[slot] & (ORDERS - 1u)];
       if (level < 2 * TICKS) dirty_level(level);
     }

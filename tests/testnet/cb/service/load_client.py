@@ -40,6 +40,17 @@ then, once both are answered, its GRANT_KEYED 0x02 (pre-signed and cached as the
 trades carry det512 signatures (about 6 ms each on the VM's CPU, so a process signs at most about 150 a second:
 offered rates above that are not reached). The default, ed25519, sends the same bytes as before. An account a
 bootstrap granted holds an Ed25519 session 0 already: grant and trade on a new session with --session 1.
+
+It fails fast and is bounded in time (unified card run 12102011: every worker died of a TypeError at its first trade
+and the main process waited for their results until the spend watchdog stopped the machine, two hours later). A worker that
+raises sends its traceback and exits; one that dies (a signal, the OOM killer) is seen by its exit code; either way the
+main process prints why, stops the other workers and exits 3 within a second or so. --prep-deadline (default 600 s)
+bounds the preparation (Falcon keys, the presigned grants), --deadline the rest (default: the 3 s start, the phases,
+the drain and a margin of 60 s and a tenth of the phases); past either, exit 4. The workers die with the main process
+(PR_SET_PDEATHSIG), so a client killed from outside leaves none sending. Exit 0: every request answered; 1: the summary
+was written, but some went unanswered or a foreign reply came (a measurement, not a crash); 3: a worker failed; 4: a
+deadline passed. TEST: LOAD_CLIENT_TEST_FAIL=INDEX[:AFTER_S] makes worker INDEX raise AFTER_S (default 1) seconds into
+its first phase (service/test_load_client.py).
 """
 import argparse
 from array import array
@@ -50,12 +61,15 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import queue
 import random
 import select
+import signal
 import socket
 import struct
 import sys
 import time
+import traceback
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -163,7 +177,7 @@ class Worker:
         self.grants = deque(cfg['grants'])          # (account, [signed grant requests]) still to send
         self.keyed = deque()                        # (account, GRANT_KEYED, its KEY parts' records) awaiting replies
         self.scheme = cfg.get('scheme', 'ed25519')
-        self.session = cfg.get('session', G.SESSION)
+        self.session_id = cfg.get('session', G.SESSION)   # the session number (not session(): the keys)
         self.falcon = F.Falcon(cfg['falcon_path']) if self.scheme != 'ed25519' else None
         self.replays = deque(cfg.get('replays') or [])  # (account, executed grant) to send again (the attack)
         granted = set(cfg['granted'])
@@ -191,7 +205,7 @@ class Worker:
     def session(self, a):
         k = self.keys_of.get(a)
         if k is None:
-            k = self.keys_of[a] = session_key(self.scheme, a, self.falcon, self.cfg.get('key_cache'), self.session)
+            k = self.keys_of[a] = session_key(self.scheme, a, self.falcon, self.cfg.get('key_cache'), self.session_id)
             self.nonce[a] = self.base
         return k
 
@@ -206,7 +220,7 @@ class Worker:
             nonce = self.nonce[a] - 1                # a nonce this session already used: ALREADY_EXECUTED
         else:
             nonce = self.next_nonce(a)
-        signed = S.trade_signed(self.market, self.chain, a, self.session, nonce, op, side, price, qty, target)
+        signed = S.trade_signed(self.market, self.chain, a, self.session_id, nonce, op, side, price, qty, target)
         sig = key.sign(signed)
         if fault == 'b':     # an Ed25519 signature's first byte; a det512 one's past its header and salt version
             i = 0 if len(sig) == 64 else 2
@@ -395,12 +409,15 @@ class Worker:
         at = start
         sent_by_phase = []
         stopped = None
+        fail_at = start + cfg['test_fail'] if cfg.get('test_fail') is not None else None
         for p, (name, seconds, trade_rate, grant_rate, replay_rate) in enumerate(cfg['phases']):
             end = at + seconds
             sent_t = sent_g = sent_r = 0
             k_first = self.latest
             while stopped is None:
                 now = time.monotonic()
+                if fail_at is not None and now >= fail_at:
+                    raise RuntimeError(f'TEST: LOAD_CLIENT_TEST_FAIL: worker {cfg["index"]} fails on purpose')
                 if now >= end:
                     break
                 if self.latest >= cfg['max_range']:
@@ -503,10 +520,93 @@ class Worker:
                     send_errors=self.send_errors, resting=self._resting)
 
 
-def worker_main(cfg, out):
-    w = Worker(cfg)
-    w.maker_set = set(cfg['makers'])
-    out.put(w.run())
+def die_with_parent(parent):
+    """A worker dies with the main process (PR_SET_PDEATHSIG): a client killed from outside leaves no worker sending."""
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)      # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+    if os.getppid() != parent:          # the main process died before the line above
+        os._exit(1)
+
+
+def worker_main(cfg, out, parent):
+    """One worker: ('ok', index, report) on the queue, or ('error', index, traceback) and exit 1."""
+    die_with_parent(parent)
+    try:
+        w = Worker(cfg)
+        w.maker_set = set(cfg['makers'])
+        out.put(('ok', cfg['index'], w.run()))
+    except BaseException:
+        out.put(('error', cfg['index'], traceback.format_exc()))
+        sys.exit(1)
+
+
+class Deadline(Exception):
+    """--prep-deadline or --deadline passed."""
+
+
+class WorkerFailed(Exception):
+    """A worker raised (its traceback) or died (its exit code)."""
+
+
+DEADLINE = dict(what='--prep-deadline', seconds=None)     # the bound the alarm now stands for
+
+
+def on_alarm(signum, frame):
+    raise Deadline(f"{DEADLINE['what']} ({DEADLINE['seconds']} s) passed")
+
+
+def on_term(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def collect(workers, out):
+    """Every worker's report, in index order; WorkerFailed at once when one raises or dies."""
+    results = {}
+    quiet_since = {}
+    while len(results) < len(workers):
+        try:
+            kind, index, value = out.get(timeout=0.25)
+        except queue.Empty:
+            now = time.monotonic()
+            for i, w in enumerate(workers):
+                if i in results or w.exitcode is None:
+                    continue
+                if w.exitcode != 0:
+                    # Its own traceback may be on its way (it puts it, then exits 1): a moment for it.
+                    try:
+                        kind, index, value = out.get(timeout=1.0)
+                        if kind == 'error':
+                            raise WorkerFailed(f'worker {index} failed:\n{value}')
+                        results[index] = value
+                    except queue.Empty:
+                        pass
+                    raise WorkerFailed(f'worker {i} died (exit code {w.exitcode}, a negative one its signal) '
+                                       'without a report')
+                # exit 0: its report is in the queue's pipe; give up on it only after 10 s.
+                if now - quiet_since.setdefault(i, now) > 10:
+                    raise WorkerFailed(f'worker {i} exited 0 but its report never came')
+            continue
+        if kind == 'error':
+            raise WorkerFailed(f'worker {index} failed:\n{value}')
+        results[index] = value
+    return [results[i] for i in range(len(workers))]
+
+
+def stop_workers(workers):
+    for w in workers:
+        if w.is_alive():
+            w.terminate()
+    t = time.monotonic() + 5
+    for w in workers:
+        w.join(max(0.1, t - time.monotonic()))
+        if w.is_alive():
+            w.kill()
+            w.join(1)
 
 
 def percentiles(values):
@@ -558,8 +658,31 @@ def main():
     ap.add_argument('--seed', default='1')
     ap.add_argument('--no-certificates', action='store_true')
     ap.add_argument('--out', type=Path)
+    ap.add_argument('--prep-deadline', type=float, default=600.0,
+                    help='seconds the preparation (keys, presigned grants) may take, else exit 4')
+    ap.add_argument('--deadline', type=float, default=None,
+                    help='seconds from the end of the preparation to the summary, else exit 4 (default: the 3 s '
+                         'start, the phases, --drain and a margin: 60 s and a tenth of the phases)')
     args = ap.parse_args()
+    signal.signal(signal.SIGALRM, on_alarm)
+    signal.signal(signal.SIGTERM, on_term)
+    DEADLINE.update(what='--prep-deadline', seconds=args.prep_deadline)
+    signal.setitimer(signal.ITIMER_REAL, args.prep_deadline)
+    try:
+        return run(args)
+    except Deadline as passed:
+        print(json.dumps(dict(event='load-client-failed', why=str(passed))), flush=True)
+        print(f'load_client.py: {passed}: stopped', file=sys.stderr, flush=True)
+        return 4
+    except WorkerFailed as failed:
+        print(json.dumps(dict(event='load-client-failed', why=str(failed).splitlines()[0])), flush=True)
+        print(f'load_client.py: {failed}', file=sys.stderr, flush=True)
+        return 3
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
+
+def run(args):
     manifest = json.loads((args.term_dir / 'genesis/manifest.json').read_text())
     chain = bytes.fromhex(manifest.get(S.CHAIN_ID_FIELD) or manifest['genesis'])
     genesis = bytes.fromhex(manifest['genesis'])
@@ -600,6 +723,14 @@ def main():
     random.Random(f'load-order/{args.seed}').shuffle(shuffled)   # grants land across the whole account range
     cfgs = []
     procs = args.procs
+    run_s = sum(p[1] for p in phases)
+    deadline = args.deadline if args.deadline is not None else 3.0 + run_s + args.drain + 60.0 + 0.1 * run_s
+    DEADLINE.update(what='--deadline', seconds=round(deadline, 1))
+    signal.setitimer(signal.ITIMER_REAL, deadline)      # the preparation's bound is spent: the run's now
+    test_fail = {}
+    if os.environ.get('LOAD_CLIENT_TEST_FAIL'):
+        index, _, after = os.environ['LOAD_CLIENT_TEST_FAIL'].partition(':')
+        test_fail[int(index)] = float(after or 1.0)
     start = time.monotonic() + 3.0
     for i in range(procs):
         mine = [a for a in shuffled if a % procs == i]
@@ -616,18 +747,21 @@ def main():
                          bad_share=args.bad_share, conflict_share=args.conflict_share,
                          resting_cap=args.resting_cap, probe_after=args.probe_after,
                          resend_after=args.resend_after, resends=args.resends, drain=args.drain, start=start,
-                         max_range=args.max_range))
+                         max_range=args.max_range, test_fail=test_fail.get(i)))
     udp0 = udp_counters()
     ctx = mp.get_context('fork')
     out = ctx.Queue()
-    workers = [ctx.Process(target=worker_main, args=(cfg, out)) for cfg in cfgs]
-    for w in workers:
-        w.start()
-    if args.out:
-        args.out.with_suffix('.started').write_text(str(time.time() + max(0.0, start - time.monotonic())) + '\n')
-    results = [out.get() for _ in workers]
-    for w in workers:
-        w.join()
+    workers = [ctx.Process(target=worker_main, args=(cfg, out, os.getpid())) for cfg in cfgs]
+    try:
+        for w in workers:
+            w.start()
+        if args.out:
+            args.out.with_suffix('.started').write_text(str(time.time() + max(0.0, start - time.monotonic())) + '\n')
+        results = collect(workers, out)
+        for w in workers:
+            w.join(10)
+    finally:
+        stop_workers(workers)       # none left when a worker failed, a deadline passed or a signal came
     udp1 = udp_counters()
 
     summary = dict(term_dir=str(args.term_dir), chain=chain.hex(), market=market, leader=leader, procs=procs,

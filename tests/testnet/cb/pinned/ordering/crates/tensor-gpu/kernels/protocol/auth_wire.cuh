@@ -21,7 +21,7 @@ enum Kind : uint32_t { GRANT = 1, REVOKE = 2, TRADE = 3 };
 // 7 is the settlement layer's import, 8 the slot layer's placement point.
 constexpr uint32_t CASH = 9;
 #endif
-// Accounts that open on the chain. A Falcon-512 public key
+// Accounts that open on the chain (docs/keys-and-identity.md). A Falcon-512 public key
 // (897 bytes) and its signature do not fit one request (MAX_REQUEST_BYTES, one 1,200-byte fragment), so the key
 // comes first in two KEY parts: unsigned (signature length 0), session 0, nonce = the part's index 0 or 1, body
 // = sha256(key) || 449 key bytes (part 0: bytes 0..448; part 1: bytes 449..896 and one zero byte). Then OPEN:
@@ -32,7 +32,7 @@ constexpr uint32_t OPEN = 10, KEY = 11;
 constexpr uint32_t KEY_HASH_BYTES = 32, KEY_PART_BYTES = 449, KEY_BODY_BYTES = KEY_HASH_BYTES + KEY_PART_BYTES;
 static_assert(2 * KEY_PART_BYTES == 897 + 1 && HEADER_BYTES + KEY_BODY_BYTES + 2 <= MAX_REQUEST_BYTES &&
               HEADER_BYTES + KEY_HASH_BYTES + 2 + MAX_SIGNATURE_BYTES <= MAX_REQUEST_BYTES, "OPEN and KEY fit a request");
-// Falcon sessions (built 6 December 2026, not yet run on a card).
+// Falcon sessions (docs/keys-and-identity.md; built 6 December 2026, not yet run on a card).
 // GRANT_KEYED: root-signed exactly like GRANT (session = nonce, consecutive root nonces, the same slot rules and
 // refusals), its 64-byte body the session's scheme and key: byte 0 the scheme id, bytes 1..31 zero (else the request
 // is malformed), bytes 32..63 the Ed25519 key (SCHEME_ED25519) or sha256 of the 897-byte Falcon-512 key
@@ -43,10 +43,10 @@ static_assert(2 * KEY_PART_BYTES == 897 + 1 && HEADER_BYTES + KEY_BODY_BYTES + 2
 // known (auth.cuh apply_with: BAD_SIGNATURE otherwise). A Falcon TRADE is at most 104 + 64 + 2 + 713 = 883 bytes.
 constexpr uint32_t GRANT_KEYED = 15;
 constexpr uint8_t SCHEME_ED25519 = 0x01, SCHEME_FALCON = 0x02;   // spec section 1; 0x00 is never a scheme
-// The schemes a market can have deprecated (spec section 6): bit 1 << id.
+// The schemes a market can have deprecated (spec section 6; docs/keys-and-identity.md): bit 1 << id.
 constexpr uint32_t DEPRECATED_SCHEMES = (1u << SCHEME_ED25519) | (1u << SCHEME_FALCON);
 TC_FN bool grant_kind(uint32_t kind) { return kind == GRANT || kind == GRANT_KEYED; }
-// Root pairs. A root is a Falcon-512
+// Root pairs (docs/keys-and-identity.md). A root is a Falcon-512
 // key and an SLH-DSA-SHA2-128s key (32 bytes; all zero: a Falcon-only root, as every root before 6 December).
 // - OPEN_PAIR: OPEN for a pair: session 0, root nonce 0, body = sha256(Falcon key) || SLH key (not all zero), signed
 //   by the Falcon key, whose KEY parts came first. OPEN (32-byte body) stays for a Falcon-only account.
@@ -78,10 +78,15 @@ static_assert(MAX_SIGNED_BYTES + 2 <= MAX_REQUEST_BYTES && HEADER_BYTES + 64 + 2
 // - WORM_TICK (Slice 2): a row the leader places, unsigned, account 0, session 0, a 64-byte body: its first 8 bytes the
 //   leader-stamped time (LE u64 milliseconds; validators only require it never to go back: it ends stake epochs), the
 //   rest zero; the nonce the leader's tick number (it makes every TICK's request id unique). One logical tick of the
-//   market, whose surviving fresh orders rest inside the TICK's own event (worm/worm_vm_auth.cuh). Kind 23 (the slot
-//   rows that placed them until 9 December) is no kind: it parses as no request does (MALFORMED).
+//   market, whose surviving fresh orders rest inside the TICK's own event (worm/worm_vm_auth.cuh).
+// WORM_FUND (23; docs/worm.md 6.3): bridged AMBA into an owner's worm-stake funds, in kind 12's
+//   form (bridge_chain.cuh) and taken before any parse as kind 12 is (worm/worm_vm_fund.cuh); never parsed here.
+#ifdef TC_ORDERING_WIRE
 constexpr uint32_t WORM_UPLOAD_PART = 19, WORM_REGISTER = 20, WORM_CONTROL = 21, WORM_TICK = 22;
-constexpr uint32_t WORM_FUND = 23;   // bridged AMBA into an owner's worm-stake funds (sink: worm/worm_vm_fund.cuh)
+constexpr uint32_t WORM_FUND = 23;
+#else
+constexpr uint32_t WORM_UPLOAD_PART = 19, WORM_REGISTER = 20, WORM_CONTROL = 21, WORM_TICK = 22, WORM_FUND = 23;
+#endif
 constexpr uint32_t WORM_PART_BODY = 32 + 736;
 static_assert(HEADER_BYTES + WORM_PART_BODY == MAX_SIGNED_BYTES && HEADER_BYTES + WORM_PART_BODY + 2 <= MAX_REQUEST_BYTES,
               "an upload part fits a request");
@@ -93,7 +98,7 @@ TC_FN bool unsigned_kind(uint32_t kind) {
 #else
 TC_FN bool unsigned_kind(uint32_t kind) { return kind == KEY || kind == SLH_PART; }
 #endif
-// The chain a request signs: term 1's genesis id
+// The chain a request signs (docs/runtime.md): term 1's genesis id
 // of the market chain, in the 32-byte genesis field (bytes 32..63) of every term's requests, so a session
 // granted once keeps signing in every later term. A term's own genesis id still names the term everywhere
 // else (votes, anchors, roots). A term that opens on a carried state names its chain (chain_name, once,
@@ -126,7 +131,7 @@ TC_FN void write64(uint8_t* p, uint64_t v) { for (unsigned i = 0; i < 8; ++i) p[
 TC_FN bool equal(const uint8_t* a, const uint8_t* b, uint32_t n) {
   uint8_t difference = 0; for (uint32_t i = 0; i < n; ++i) difference |= a[i] ^ b[i]; return difference == 0;
 }
-// The R commitment. A paired root's request carries in the header's
+// The R commitment (docs/keys-and-identity.md). A paired root's request carries in the header's
 // two reserved words, bytes 76..79 then 100..103, the first 8 bytes of sha256("amoeba-l1/slh-r/v1" || R): the domain's
 // 18 ASCII bytes (no padding, no NUL), R the first 16 bytes of its backup signature (SLH_PART piece 0). The Falcon
 // signature covers the header, so the R a backup context takes is bound to the root's request: piece 0's own check
@@ -301,7 +306,7 @@ TC_FN bool parse(const uint8_t* bytes, uint32_t length, Parsed& p) {
     const auto b = p.body;
 #if TC_MARKET_TRANSFER
     if (p.kind == CASH && b[1] == OP_TRANSFER_OUT) {
-      // Body 56..64: the open tag: 0, or funding_tag of a key's hash (the sink's copy of this file).
+      // Body 56..64: the open tag (the shared-USDC spec, section 10): 0, or funding_tag of a key's hash.
       if (p.session || b[0] || b[2] || b[3] || read32(b+12) || (read64(b+56) && (read64(b+56) & 7) != 1)) return false;
       p.trade = {}; p.trade.op = OP_TRANSFER_OUT; p.trade.market = p.market; p.trade.account = p.account;
       p.trade.nonce = p.nonce; p.trade.target = read64(b+4); p.trade.reserved[0] = read64(b+48);
@@ -320,21 +325,34 @@ TC_FN bool parse(const uint8_t* bytes, uint32_t length, Parsed& p) {
     // its amount in reserved[0] (tc::validate checks the rest of its form). A withdraw's
     // reserved[1..2] are its destination commitment, the first 16 bytes of
     // sha256("amoeba/withdraw-destination/v1" || the 32-byte destination) (zero: none),
-    // inside the root-signed bytes; the chain keeps nothing else of it.
+    // inside the root-signed bytes; the chain keeps nothing else of it
     // Every other body has them zero.
     const bool cash = p.kind == CASH;
     const bool destination = cash && p.trade.op == OP_WITHDRAW;
+#if TC_RANGES
+    // Capped ranges (docs/markets.md, "Capped ranges"): a limit carries its range in pad
+    // (lo | (T - hi) << 16, zero: [0, T]). Parse takes any value there, so a bad range becomes an ordered
+    // BAD_RANGE outcome (tc::validate) instead of a MALFORMED drop; a cancel and a cash request keep pad zero.
+    if (p.trade.version != VERSION || p.trade.flags || (p.trade.pad && (cash || p.trade.op != OP_LIMIT)) ||
+#else
     if (p.trade.version != VERSION || p.trade.flags || p.trade.pad ||
+#endif
         (!cash && p.trade.reserved[0]) || (!destination && (p.trade.reserved[1] || p.trade.reserved[2])) ||
         (!cash && p.trade.op != OP_LIMIT && p.trade.op != OP_CANCEL) ||
         (cash && p.trade.op != OP_DEPOSIT && p.trade.op != OP_WITHDRAW
 #if TC_ORACLE_CASH
-         && p.trade.op != OP_ORACLE_IN  // collateral into the oracle
+         && p.trade.op != OP_ORACLE_IN  // collateral into the oracle (docs/oracle.md)
 #endif
         ) ||
         p.trade.market != p.market || p.trade.account != p.account || p.trade.nonce != p.nonce) return false;
 #else
+#if TC_RANGES
+    // The ordering cubin builds without collateral but must order a ranged limit like the sink parses it (any pad
+    // on OP_LIMIT, zero on a cancel), or it would drop it as MALFORMED before the sink could refuse or execute it.
+    if (p.trade.version != VERSION || p.trade.flags || (p.trade.pad && p.trade.op != OP_LIMIT) ||
+#else
     if (p.trade.version != VERSION || p.trade.flags || p.trade.pad ||
+#endif
         p.trade.reserved[0] || p.trade.reserved[1] || p.trade.reserved[2] ||
         (p.trade.op != OP_LIMIT && p.trade.op != OP_CANCEL) ||
         p.trade.market != p.market || p.trade.account != p.account || p.trade.nonce != p.nonce) return false;

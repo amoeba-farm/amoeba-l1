@@ -43,7 +43,8 @@ constexpr uint32_t OUT_BYTES = 1u << 18;
 
 // CbMarket (market.rs / bundle.rs Script) as an array-backed market view: accounts
 // ascending, live orders ascending position. (API.md's M::find is not called by the
-// headers, so this view omits it.)
+// headers, so this view omits it.) As itself it is a futures market; while `spot_on` (op 17
+// SPOT) the ticks see it through AsSpot (on_market), a spot section with `spot`'s grid and house.
 struct TestMarket {
     uint32_t market;
     uint64_t exec;
@@ -52,7 +53,10 @@ struct TestMarket {
     uint32_t acc_id[TEST_ACCOUNTS];
     Funded acc_row[TEST_ACCOUNTS];
     CbOrder book[TEST_BOOK];
+    uint8_t spot_on;
+    SpotTerms spot;
 
+    WORM_FN FuturesKind kind() const { return {}; }
     WORM_FN uint64_t executed() const { return exec; }
     WORM_FN void set_executed(uint64_t v) { exec = v; }
     WORM_FN uint32_t acc_at(uint32_t a, bool &found) const {
@@ -135,6 +139,37 @@ struct TestMarket {
         return true;
     }
 };
+
+// The same market as a spot section (registry.rs Kind::Spot, market.rs House): every view call
+// forwarded, the kind a SpotKind with the market's terms.
+struct AsSpot {
+    TestMarket &m;
+    WORM_FN SpotKind kind() const { return SpotKind{m.spot}; }
+    WORM_FN uint64_t executed() const { return m.executed(); }
+    WORM_FN void set_executed(uint64_t v) { m.set_executed(v); }
+    WORM_FN Funded row(uint32_t a) const { return m.row(a); }
+    WORM_FN void set_row(uint32_t a, Funded f) { m.set_row(a, f); }
+    WORM_FN uint32_t live() const { return m.live(); }
+    WORM_FN uint32_t capacity() const { return m.capacity(); }
+    template <class F> WORM_FN void each(F f) const { m.each(f); }
+    WORM_FN uint32_t units() const { return m.units(); }
+    template <class F> WORM_FN void each_unit(uint32_t u, F f) const { m.each_unit(u, f); }
+    WORM_FN void remove(const CbOrder &o) { m.remove(o); }
+    WORM_FN void set_remaining(const CbOrder &o, uint32_t remaining) { m.set_remaining(o, remaining); }
+    WORM_FN bool append(const CbOrder &o) { return m.append(o); }
+};
+// f(view): the market as its kind (the futures view itself, or AsSpot).
+template <class F> WORM_FN Outcome on_market(TestMarket &m, F f) {
+    if (m.spot_on) {
+        AsSpot v{m};
+        return f(v);
+    }
+    return f(m);
+}
+// The VM price a lot of `tick` on the market's grid (bundle.rs Script::fill's, fuzz_results').
+WORM_FN int64_t grid_price(const TestMarket &m, int64_t tick) {
+    return m.spot_on ? m.spot.lo + tick * m.spot.step : tick * CO_K;
+}
 
 // bundle.rs market_digest.
 WORM_FN void market_digest(const TestMarket &m, uint8_t out[32]) {
@@ -251,6 +286,8 @@ WORM_FN uint32_t exec_command(Harness &h, uint8_t op, const uint8_t *p, uint32_t
         m.exec = rd64(p + 48);
         m.n_accounts = 0;
         m.n_book = 0;
+        m.spot_on = 0; // a new bank and market: futures, no house (Script::reset)
+        m.spot = SpotTerms{};
         return E_OK;
     }
     case 2: // FUNDS
@@ -291,8 +328,10 @@ WORM_FN uint32_t exec_command(Harness &h, uint8_t op, const uint8_t *p, uint32_t
         uint32_t parts = 0;
         uint32_t live = 0;
         m.each([&](const CbOrder &c) { live += c.account == rd32(body + 32); });
-        const Outcome o = register_worm(b, h.blobs, rd32(p), body, m.row(rd32(body + 32)), live,
-                                        &worm_id, &parts);
+        const Outcome o = m.spot_on ? register_worm(b, h.blobs, rd32(p), body, m.row(rd32(body + 32)), live,
+                                                    &worm_id, &parts, m.spot)
+                                    : register_worm(b, h.blobs, rd32(p), body, m.row(rd32(body + 32)), live,
+                                                    &worm_id, &parts);
         if (o.cls == CLASS_PROVISION)
             return E_CAPACITY;
         put_outcome(out, o);
@@ -353,20 +392,32 @@ WORM_FN uint32_t exec_command(Harness &h, uint8_t op, const uint8_t *p, uint32_t
         const uint32_t lots = rd32(p + 8), taker = rd32(p + 12);
         const uint32_t take = lots < o.remaining ? lots : o.remaining;
         const int64_t signed_lots = o.side == BID ? -int64_t(take) : int64_t(take);
-        const int64_t cash = signed64(uint64_t(signed_lots) * uint64_t(int64_t(o.tick) * CO_K));
+        const int64_t cash = signed64(uint64_t(signed_lots) * uint64_t(grid_price(m, o.tick)));
+        // A spot lot is `lot` base units of the row's net_lots.
+        const int64_t base = m.spot_on ? signed64(uint64_t(signed_lots) * uint64_t(m.spot.lot)) : signed_lots;
         Funded t = m.row(taker);
-        t.net_lots = wrap_add64(t.net_lots, signed_lots);
+        t.net_lots = wrap_add64(t.net_lots, base);
         t.collateral = wrap_add64(t.collateral, -cash);
         if (!m.put_row(taker, t))
             return E_CAPACITY;
         Funded mk = m.row(o.account);
-        mk.net_lots = wrap_add64(mk.net_lots, -signed_lots);
+        mk.net_lots = wrap_add64(mk.net_lots, -base);
         mk.collateral = wrap_add64(mk.collateral, cash);
         if (!m.put_row(o.account, mk))
             return E_CAPACITY;
         m.book[at].remaining -= take;
         if (m.book[at].remaining == 0)
             m.remove_at(at);
+        return E_OK;
+    }
+    case 17: { // SPOT: the market's kind and house (Script::spot)
+        if (len != 48 || p[2] || p[3] || p[0] > 1 || p[1] > p[0])
+            return E_PAYLOAD;
+        SpotTerms t{rdi64(p + 4), rdi64(p + 12), rdi64(p + 20), rd32(p + 28), p[1], rdi64(p + 32), rdi64(p + 40)};
+        if (p[0] && (t.lo < 0 || t.step < 1 || t.lot < 1))
+            return E_PAYLOAD;
+        m.spot_on = p[0];
+        m.spot = p[0] ? t : SpotTerms{};
         return E_OK;
     }
     default:
@@ -391,7 +442,8 @@ WORM_FN uint32_t tick_begin(Harness &h, const uint8_t *p, uint32_t len, BufSink 
     TickInput in;
     if (!tick_input(p, len, in))
         return E_PAYLOAD;
-    const Outcome o = tick_prepare(*h.bank, h.blobs, *h.market, in, *h.work);
+    const Outcome o =
+        on_market(*h.market, [&](const auto &m) { return tick_prepare(*h.bank, h.blobs, m, in, *h.work); });
     if (!ok(o)) {
         put_outcome(out, o);
         return E_OK;
@@ -401,7 +453,8 @@ WORM_FN uint32_t tick_begin(Harness &h, const uint8_t *p, uint32_t len, BufSink 
 }
 // TICK, phase 3.
 WORM_FN uint32_t tick_end(Harness &h, BufSink &out) {
-    const Outcome o = tick_finish(*h.bank, h.blobs, *h.market, *h.work, *h.rec);
+    const Outcome o =
+        on_market(*h.market, [&](auto &m) { return tick_finish(*h.bank, h.blobs, m, *h.work, *h.rec); });
     if (o.cls == CLASS_PROVISION)
         return E_CAPACITY; // a placement past this test's book array
     put_outcome(out, o);
@@ -423,8 +476,9 @@ struct Bundle {
 const char *op_name(uint8_t op) {
     static const char *names[] = {"?",     "RESET",  "FUNDS",   "ALLOC",   "MARK",
                                   "ROW",   "REST",   "UPLOAD",  "REGISTER", "CONTROL",
-                                  "TICK",  "-",      "-",       "CHECK", "FILL"};  // 11, 12: version 1's slot rows
-    return op < 15 ? names[op] : "?";
+                                  "TICK",  "-",      "-",       "CHECK", "FILL",
+                                  "FUND",  "STORAGE", "SPOT"};  // 11, 12: version 1's slot rows
+    return op < 18 ? names[op] : "?";
 }
 const char *error_name(uint32_t e) {
     static const char *names[] = {"ok", "bad payload", "unknown op", "test capacity",
@@ -564,7 +618,9 @@ uint32_t tick_lanes(Harness &h, const uint8_t *p, uint32_t len, BufSink &out, un
     if (!tick_input(p, len, in))
         return E_PAYLOAD;
     const Outcome o = run_lanes(lanes, [&](const HostLanes &g) {
-        return tick_prepare_lanes(*h.bank, h.blobs, *h.market, in, *h.work, *h.lanes, g);
+        return on_market(*h.market, [&](const auto &m) {
+            return tick_prepare_lanes(*h.bank, h.blobs, m, in, *h.work, *h.lanes, g);
+        });
     });
     if (!ok(o)) {
         put_outcome(out, o);
@@ -573,10 +629,11 @@ uint32_t tick_lanes(Harness &h, const uint8_t *p, uint32_t len, BufSink &out, un
     for (uint32_t k = 0; k < h.work->admitted; ++k)
         tick_invoke(*h.work, k, Workers{0, 1});
     Outcome so = run_lanes(lanes, [&](const HostLanes &g) {
-        return tick_settle_lanes(*h.bank, *h.market, *h.work, *h.lanes, *h.rec, g);
+        return on_market(*h.market,
+                         [&](const auto &m) { return tick_settle_lanes(*h.bank, m, *h.work, *h.lanes, *h.rec, g); });
     });
     if (ok(so))
-        so = tick_commit(*h.bank, *h.market, *h.work, *h.rec);
+        so = on_market(*h.market, [&](auto &m) { return tick_commit(*h.bank, m, *h.work, *h.rec); });
     if (so.cls == CLASS_PROVISION)
         return E_CAPACITY; // a placement past this test's book array (as tick_end)
     put_outcome(out, so);
@@ -705,8 +762,8 @@ struct Rng {
 // Generated results for the admitted invocations: intents near the book (PLACE, CANCEL, MODIFY
 // on the worm's client ids, every flag, prices on and off the grid around the mark, sizes from
 // one lot to unrepresentable, some non-canonical), some faults.
-void fuzz_results(Work &w, Rng &rng) {
-    const int64_t mark_tick = w.mark_atoms / CO_K;
+void fuzz_results(Work &w, const TestMarket &m, Rng &rng) {
+    const int64_t mark_tick = m.spot_on ? (w.mark_atoms - m.spot.lo) / m.spot.step : w.mark_atoms / CO_K;
     for (uint32_t k = 0; k < w.admitted; ++k) {
         Result &r = w.res[k];
         r.status = rng.below(10) == 0 ? Status::FAULT_OUT_OF_GAS : Status::OK;
@@ -723,7 +780,7 @@ void fuzz_results(Work &w, Rng &rng) {
             const uint32_t client = rng.below(12) + (rng.below(8) == 0 ? 0 : 1);
             const uint64_t target = rng.below(13);
             int64_t tick = mark_tick + (rng.below(2) ? int64_t(rng.below(5)) - 2 : int64_t(rng.below(13)) - 6);
-            int64_t price = tick * CO_K + (rng.below(30) == 0 ? 1 : 0);
+            int64_t price = grid_price(m, tick) + (rng.below(30) == 0 ? 1 : 0);
             if (rng.below(40) == 0)
                 price = -price;
             static const int64_t size_set[] = {1, 1, 1, 2, 2, 3, 5, 8, 0, int64_t(UINT32_MAX),
@@ -800,9 +857,12 @@ void compare_tick(const Harness &h, const TickInput &in, const std::string &wher
                 bk.kept_ok = 0; // (as every mutator of the registry does)
             }
         }
-        const Outcome pa = tick_prepare(*a.bank, a.blobs, *a.market, in, *a.work);
+        const Outcome pa =
+            on_market(*a.market, [&](const auto &m) { return tick_prepare(*a.bank, a.blobs, m, in, *a.work); });
         const Outcome pb = run_lanes(lanes, [&](const HostLanes &g) {
-            return tick_prepare_lanes(*b.bank, b.blobs, *b.market, in, *b.work, *b.lanes, g);
+            return on_market(*b.market, [&](const auto &m) {
+                return tick_prepare_lanes(*b.bank, b.blobs, m, in, *b.work, *b.lanes, g);
+            });
         });
         if (pa.cls != pb.cls || pa.code != pb.code)
             fail("prepare outcomes differ");
@@ -819,21 +879,23 @@ void compare_tick(const Harness &h, const TickInput &in, const std::string &wher
             tick_invoke(*b.work, k, Workers{0, 1});
         }
         if (round > 0) { // generated intents (the same for both), some capacity squeezes
-            fuzz_results(*a.work, rng);
+            fuzz_results(*a.work, *a.market, rng);
             std::memcpy(static_cast<void *>(b.work->res), a.work->res, sizeof a.work->res);
             if (rng.below(4) == 0) {
                 const uint32_t cap = a.market->n_book + rng.below(5) - (a.market->n_book >= 2 ? 2 : 0);
                 a.work->order_capacity = b.work->order_capacity = cap;
             }
         }
-        Outcome sa = tick_settle(*a.bank, *a.market, *a.work, *a.rec);
+        Outcome sa = on_market(*a.market, [&](const auto &m) { return tick_settle(*a.bank, m, *a.work, *a.rec); });
         if (ok(sa))
-            sa = tick_commit(*a.bank, *a.market, *a.work, *a.rec);
+            sa = on_market(*a.market, [&](auto &m) { return tick_commit(*a.bank, m, *a.work, *a.rec); });
         Outcome sb = run_lanes(lanes, [&](const HostLanes &g) {
-            return tick_settle_lanes(*b.bank, *b.market, *b.work, *b.lanes, *b.rec, g);
+            return on_market(*b.market, [&](const auto &m) {
+                return tick_settle_lanes(*b.bank, m, *b.work, *b.lanes, *b.rec, g);
+            });
         });
         if (ok(sb))
-            sb = tick_commit(*b.bank, *b.market, *b.work, *b.rec);
+            sb = on_market(*b.market, [&](auto &m) { return tick_commit(*b.bank, m, *b.work, *b.rec); });
         if (sa.cls != sb.cls || sa.code != sb.code)
             fail("settle outcomes differ (round " + std::to_string(round) + ")");
         BufSink oa{buf.get(), 0, OUT_BYTES, true};
@@ -885,6 +947,7 @@ void build_synthetic(Harness &h, Rng &rng) {
     m.cap = TEST_BOOK;
     m.n_accounts = 0;
     m.n_book = 0;
+    m.spot_on = 0;
     const StakeParams params = test_stake();
     for (uint32_t k = 0; k < 80; ++k) {
         const uint32_t owner = 100 + k, sub = 300 + k;
@@ -954,7 +1017,7 @@ void verify_synthetic(unsigned ticks, unsigned lanes, unsigned rounds, uint64_t 
         compare_tick(h, in, "synthetic tick " + std::to_string(t), lanes, rounds, rng, false);
         // The state moves on by the scalar tick (generated intents: its placements rest in its own event) and fills.
         if (ok(tick_prepare(*h.bank, h.blobs, *h.market, in, *h.work))) {
-            fuzz_results(*h.work, rng);
+            fuzz_results(*h.work, *h.market, rng);
             if (ok(tick_settle(*h.bank, *h.market, *h.work, *h.rec)) &&
                 ok(tick_commit(*h.bank, *h.market, *h.work, *h.rec))) {
                 ++applied;
@@ -1150,7 +1213,9 @@ __global__ void k_prepare_lanes(Harness *h, const uint8_t *p, uint32_t len, uint
         }
         return;
     }
-    const Outcome o = tick_prepare_lanes(*h->bank, h->blobs, *h->market, in, *h->work, *h->lanes, BlockLanes{});
+    const Outcome o = on_market(*h->market, [&](const auto &m) {
+        return tick_prepare_lanes(*h->bank, h->blobs, m, in, *h->work, *h->lanes, BlockLanes{});
+    });
     if (threadIdx.x)
         return;
     BufSink sink{out, 0, OUT_BYTES, true};
@@ -1163,12 +1228,14 @@ __global__ void k_prepare_lanes(Harness *h, const uint8_t *p, uint32_t len, uint
 __global__ void k_settle_lanes(Harness *h, uint8_t *out, DeviceResult *r) {
     if (blockIdx.x)
         return;
-    const Outcome o = tick_settle_lanes(*h->bank, *h->market, *h->work, *h->lanes, *h->rec, BlockLanes{});
+    const Outcome o = on_market(*h->market, [&](const auto &m) {
+        return tick_settle_lanes(*h->bank, m, *h->work, *h->lanes, *h->rec, BlockLanes{});
+    });
     if (threadIdx.x)
         return;
     Outcome c = o;
     if (ok(o))
-        c = tick_commit(*h->bank, *h->market, *h->work, *h->rec);
+        c = on_market(*h->market, [&](auto &m) { return tick_commit(*h->bank, m, *h->work, *h->rec); });
     BufSink sink{out, 0, OUT_BYTES, true};
     put_outcome(sink, c);
     if (ok(c))

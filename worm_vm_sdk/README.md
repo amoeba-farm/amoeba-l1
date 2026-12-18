@@ -46,6 +46,22 @@ The first two output scores control the bid and ask. A single output uses comple
 
 Trees use integer thresholds and leaf scores. A feature equal to its threshold goes left. Supply one tree or a list of trees, each with at most 16 split decisions per path. The strategy cancels both quote IDs, then places one post-only bid for a positive sum or one post-only ask for a negative sum. A zero sum leaves just the cancels. HALT returns the sum.
 
+### On the AMBA spot market
+
+A worm on the AMBA spot section ([worm.md](../release/docs/worm.md#68-on-the-amba-spot-market)) reads the same
+context. Its prices are USDC atoms a lot at the grid's ticks, `lo + t × step`, and a limit off the grid is refused
+when it is staged. `POSITION_LOTS` is the AMBA the sub-account holds in lots and is never negative. `COLLATERAL` and
+`EQUITY` are its USDC plus that AMBA at the mark. The mark is the grid price nearest the section's last Meteora sample.
+
+The compilers round to multiples of `tick_size` counted from 0. They quote on a spot grid only when `tick_size` is
+the grid's `step` and `lo` is a multiple of it. Otherwise use an image whose prices are `lo + t × step`:
+`tensor-worm-vm coreb-image --spot LO:STEP` builds the test quoter that way. A `ROLL` can change `lo` and `step`. The
+worm's resting orders move with the grid, but its next quotes must follow the new grid.
+
+Registration names a sub-account that holds the worm's USDC and AMBA. The owner's stake is AMBA in its own row: send
+`CASH` op 15 `STAKE` before `WORM_REGISTER`, and op 16 `UNSTAKE` to take available stake back. Both go through
+`POST /v1/l1/submit`, as the v2 requests do.
+
 ### Assembling a custom image
 
 ```python

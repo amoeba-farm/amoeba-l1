@@ -11,6 +11,7 @@ class. Loaded the way tests/gpu_fixture_driver.py loads CUDA: plain ctypes.
 
 Record: docs/runtime.md.
 """
+from contextlib import nullcontext
 import ctypes as c
 import os
 import socket
@@ -97,9 +98,11 @@ class Bridge:
         cfg.cu_context = context.value if hasattr(context, 'value') else context
         cfg.cpu = cpu
         self.config, self.attach = cfg, WireAttach()
-        self.handle = self.lib.tc_bridge_create(c.byref(cfg), c.byref(self.attach))
-        if not self.handle:
-            raise RuntimeError('tc_bridge_create: ' + self.lib.tc_bridge_last_error().decode())
+        # In a card host the native constructor reads libc getenv on this thread.
+        with getattr(os.environ, 'bridge_environment', nullcontext)():
+            self.handle = self.lib.tc_bridge_create(c.byref(cfg), c.byref(self.attach))
+            if not self.handle:
+                raise RuntimeError('tc_bridge_create: ' + self.lib.tc_bridge_last_error().decode())
         self.started = False
 
     @property

@@ -22,6 +22,9 @@ TC_FN bool visit_slot(uint32_t* seen, uint32_t slot) {
   seen[slot / 32] |= bit;
   return true;
 }
+#if !TC_UNIFIED
+// Format 1 and the book check read a MarketState, which the unified engine does not have (its book check is
+// tc/unified.cuh book_sound): hash_u32, hash_u64 and visit_slot above are all a TC_UNIFIED build takes from here.
 #if TC_WIDE_BOOK
 // A wide book's visit bitmap (ORDERS bits: 64 KiB at 524,288 slots) is far past a thread's stack
 // (TC_STACK_BYTES): one bitmap in global memory, held by one caller at a time. The check is one thread's and
@@ -141,4 +144,5 @@ TC_FN void summarize_state(const MarketState& m, StateCommitment& out) {
   for (int i = 0; i < 32; ++i) out.history[i] = m.digest[i];
   out.valid = state_commitment(m, out.state);
 }
+#endif  // !TC_UNIFIED
 } // namespace tc

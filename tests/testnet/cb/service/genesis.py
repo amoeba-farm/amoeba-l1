@@ -36,7 +36,8 @@ when the opening has it, so every other opening hashes as before.
 The terms [lo value, value per tick, k] (TERMS; the card's runtime economics words 0-2) are the chain's: a chain's first
 term takes TERMS (or --terms), and every later term opens at its previous term's, carried in its opening (`terms`), since
 the carried positions and resting orders are in that term's ticks; a later term at other terms is refused. The terms
-are in the manifest only (not in the network field, the opening hash or the export).
+are in the manifest only for legacy contracts. Weekly futures also bind all three terms in their contract record.
+A signed re-list replaces the settled contract. Its successor retains the previous record in past_weeks.
 
 Since the genesis id depends on the term before it, a term's corpus is built after that term ends (about
 2 s at 100,000 roots with cached keys and the accounts in use granted; docs/runtime.md).
@@ -78,10 +79,13 @@ sys.path.insert(0, str(HERE.parent / 'pinned/bundle/driver'))
 import fixture as F  # noqa: E402
 from core_b_funded_body import kept_body  # noqa: E402
 import validator_keys as VK  # noqa: E402
+import range_book as RB
+from service_state import CO_K_MAX, relist_binding, relist_words, range_binding, range_section, range_curve, check_range_orders
 from service_state import SETTLE_WORDS, settlement_of, settlement_words  # noqa: E402
 from service_state import BRIDGE_RECIPIENTS_DOMAIN, FALCON_PUBLIC, SCHEME_FALCON, session_word0  # noqa: E402
 import worm_vm_section as WV  # noqa: E402
 import spot_state as SP  # noqa: E402  (the AMBA/USDC spot market's opening: its rows, grid and hash)
+import unified_state as US  # noqa: E402  (a unified chain's opening: its rows, directory and sections; contract 14)
 
 # The credit line's opening words (docs/markets.md), in this order, after the faucet flag.
 CREDIT_FIELDS = ('credit_owner', 'credit_limit', 'short_d', 'short_r')
@@ -172,7 +176,16 @@ def opening_hash(opening):
     configuration's root keys (zero for a keyless slot), which the genesis id commits to and the term-end statement
     signs (its root-keys digest); the chain nonce is in a chain's first network field (network).
     A spot market's opening (its `spot` entry: docs/markets.md) hashes as
-    spot_state.opening_digest: its own domain, the grid, six words a root."""
+    spot_state.opening_digest: its own domain, the grid, six words a root. A unified chain's (its `unified` entry:
+    the unified contract 14.5) as unified_state.manifest_digest: the u1 domain, six words a
+    root, the directory, each live section, the authority, every block always present."""
+    if opening.get('adoption'):
+        # An adoption term (the unified contract 16.4): the unified digest wrapped with the
+        # record of the spot chain it adopts (unified_adopt.manifest_hash), what that chain's terminal statement signed.
+        import unified_adopt as UA
+        return UA.manifest_hash(opening).hex()
+    if opening.get('unified'):
+        return US.manifest_digest(opening).hex()
     if opening.get('spot'):
         return SP.opening_digest(opening).hex()
     chain = bytes.fromhex(opening['chain']) if opening.get('chain') else bytes(32)
@@ -180,7 +193,7 @@ def opening_hash(opening):
     out = bytearray(F.pad32('amoeba/dev-service/opening/v2') + struct.pack('<QQ', len(collateral), len(resting))
                     + chain + struct.pack('<Q', opening.get('executed') or 0))
     for n, c, s, r in zip(opening['net'], collateral, opening['sent'], opening['received'], strict=True):
-        out += struct.pack('<QQQQ', n & (1 << 64) - 1, c, s, r)
+        out += struct.pack('<QQQQ', n & (1 << 64) - 1, c & ((1 << 64) - 1), s, r)
     for o in resting:
         out += struct.pack('<QQQQ', o['side'] * 1024 + o['price'], o['position'], o['account'], o['remaining'])
     out += bytes([1 if opening['test_faucet'] else 0])
@@ -212,6 +225,13 @@ def opening_hash(opening):
     # manifest's head with this opening's chain field, zeros for a chain's first term, then units, mark position, margin).
     if opening.get('worm_vm'):
         out += WV.opening_binding(bytes.fromhex(opening['worm_vm']), chain)
+    if opening.get('relist'):
+        contract = opening['relist']
+        if 'terms' in opening and opening['terms'] != contract['terms']:
+            raise ValueError('weekly contract differs from opening terms')
+        out += relist_binding(contract)
+    if opening.get('capped') is not None:
+        out += range_binding(opening['capped'], len(collateral), opening.get('resting', []))
     return F.sha(bytes(out)).hex()
 
 
@@ -333,7 +353,8 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
                executed=0, cursors=None, sessions=None, keyless_from=None, opened=None, chain_nonce=None,
                service_root=None, settlement=None, credit_owner=None, credit_limit=None, short_d=None, short_r=None,
                changed=None, root_slh=None, deprecated=None, bridge_recipients=None, oracle_in=None, oracle_out=None,
-               marketTransfer=None, worm_vm=None, spot=None, spotDropped=None):
+               marketTransfer=None, worm_vm=None, spot=None, spotDropped=None, unified=None, adoption=None,
+               relist=None, past_weeks=None, capped=None, market_terms=None):
     """The term's opening with its defaults, checked: each account's collateral (default the starting amount),
     position and received/sent totals (the dev chain's deposits and withdrawals, carried so a resent total credits
     nothing twice), the resting orders (each with its own position, at most `executed`), the test faucet flag
@@ -366,16 +387,21 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
     mapped); absent for none.
     `spot`: the AMBA/USDC spot market's entry (spot_state.opening_section: the grid, the last fill's cost, the base side's
     columns; the quote side is `collateral`, `received` and `sent`), checked as spot_state.check_opening checks it;
-    `spotDropped`: the orders the roll did not place (shown to their owners; not hashed). Absent for a futures market."""
+    `spotDropped`: the orders the roll did not place (shown to their owners; not hashed). Absent for a futures market.
+    `unified`: a unified chain's entry (the unified contract section 14; unified_state.py's
+    `unified` entry: the AMBA columns, the directory, the live sections, the symbols; the USDC columns are `collateral`,
+    `received` and `sent`), checked as the card's opening checks it (unified_state.check, 14.2); such an opening has no
+    resting order, record, credit line, oracle totals, transfer section, v2 bank or position of its own (its sections
+    hold its markets). Absent for a single market's chain."""
     collateral = [DEFAULT_LOTS * LOT_COLLATERAL] * ACCOUNTS if collateral is None else list(collateral)
     net = list(net or [0] * ACCOUNTS)
     received = list(received or [0] * ACCOUNTS)
     sent = list(sent or [0] * ACCOUNTS)
     resting = sorted(resting or [], key=lambda o: o['position'])
     executed = int(executed or 0)
-    if len(collateral) != ACCOUNTS or any(c < 0 for c in collateral):
+    if len(collateral) != ACCOUNTS or (capped is None and any(c < 0 for c in collateral)):
         raise ValueError('collateral is one non-negative amount per account')
-    if len(net) != ACCOUNTS or sum(net):
+    if len(net) != ACCOUNTS or ((capped is None or capped.get('pool') is None) and sum(net)):
         raise ValueError('opening positions are one per account and sum to zero')
     if len(received) != ACCOUNTS or len(sent) != ACCOUNTS or any(v < 0 for v in received + sent):
         raise ValueError('received and sent are one non-negative total per account')
@@ -434,13 +460,19 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
     if any(int(a) not in keyed for a, row in cursors.items() if row[0] or row[1]):
         raise ValueError('a root cursor moved on a slot with no key')
     settlement = settlement_of(settlement_words(settlement)) if settlement else None
+    if relist is not None:
+        relist_words(relist)
+        if spot:
+            raise ValueError('weekly contracts require a futures market')
+        if not chain and (relist['week_number'] != 1 or settlement):
+            raise ValueError('a new weekly chain opens with its first contract')
     if settlement is not None:
         phase, source, _, value, k, s = settlement_words(settlement)
         if resting:
             raise ValueError('a closed or settled market has no resting order')
         if phase == 1 and (source or value or k or s):
             raise ValueError('a closed market records its oracle position alone')
-        if phase == 2 and (k != TERMS[2] or any(net)):
+        if phase == 2 and (k != (relist['terms'][2] if relist else (market_terms or TERMS)[2]) or any(net)):
             raise ValueError("a settled market records the terms' k and every position paid out")
     credit = {}
     if credit_owner is not None:
@@ -470,7 +502,7 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
     elif oracle_out:
         raise ValueError('the oracle totals come with oracle_in')
     vm = {}
-    if worm_vm:
+    if worm_vm and not unified:
         try:
             decoded = WV.decode(bytes.fromhex(worm_vm), executed=executed)
         except ValueError as error:
@@ -479,6 +511,21 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
                 any(f['owner'] >= ACCOUNTS for f in decoded['parsed']['funds']):
             raise ValueError('the carried v2 bank names an account outside the roots')
         vm = dict(worm_vm=bytes.fromhex(worm_vm).hex())
+    if capped is not None:
+        if spot:
+            raise ValueError('a spot market cannot carry capped futures ranges')
+        # Validate the sparse state before hashing or allocating the card's dense column.
+        range_section(capped, ACCOUNTS)
+        curve = {'claims': {}, 'pool_pay_at_0': 0, 'exposure': 0, **capped}
+        range_curve(curve, sum(net))
+        check_range_orders(capped, resting)
+        positions = {int(a) for a, slots in capped.get('claims', {}).items() if slots}
+        if capped.get('pool') is None and positions:
+            raise ValueError('a ranged position requires a backstop pool')
+        if any(not 0 <= c < 1 << 63 for c in collateral):
+            raise ValueError('zero-floor claim collateral must fit a nonnegative i64')
+        if settlement and settlement['phase'] == 2 and (positions or capped.get('order_ranges')):
+            raise ValueError('a settled market has no claims or resting ranges')
     spot_fields = {}
     if spot:
         spot = dict(grid=[int(x) for x in spot['grid']],
@@ -488,7 +535,51 @@ def opening_of(collateral=None, net=None, received=None, sent=None, resting=None
                               settlement=settlement, credit_owner=credit_owner, oracle_in=oracle_in,
                               marketTransfer=marketTransfer, worm_vm=worm_vm), ACCOUNTS)
         spot_fields = dict(spot=spot, **({'spotDropped': list(spotDropped)} if spotDropped else {}))
+    unified_fields = {}
+    if unified:
+        if spot or resting or settlement or credit_owner is not None or oracle_in is not None or marketTransfer or \
+                any(net):
+            raise ValueError('a unified opening holds its markets in its sections: no resting order, record, credit line, '
+                             'oracle totals, transfer section, spot entry or position of its own')
+        entry = dict(amba=[int(x) for x in unified['amba']], ambaReceived=[int(x) for x in unified['ambaReceived']],
+                     ambaSent=[int(x) for x in unified['ambaSent']], directory=[dict(d) for d in unified['directory']],
+                     sections=[dict(x) for x in unified.get('sections') or ()],
+                     symbols={str(k): v for k, v in (unified.get('symbols') or {}).items()})
+        if any(len(entry[k]) != ACCOUNTS for k in ('amba', 'ambaReceived', 'ambaSent')):
+            raise ValueError('a unified opening has one AMBA, AMBA received and AMBA sent a root')
+        state = US.state_of_opening(dict(collateral=collateral, received=received, sent=sent, executed=executed,
+                                         test_faucet=test_faucet, unified=entry))
+        try:
+            US.check(state, ACCOUNTS)
+        except US.OpeningRefused as refused:
+            raise ValueError(f'a unified opening no chain holds: {refused}') from None
+        unified_fields = dict(unified=entry)
+        if worm_vm:
+            # The engine's worm bank (docs/worm.md 6.8; stage 3): bound to one of this
+            # opening's live spot sections, checked as the sink's worm_uni_install checks it (unified_state
+            # .worm_section_check), its accounts inside the roots.
+            try:
+                decoded = US.worm_section_check(bytes.fromhex(worm_vm), state)
+            except ValueError as error:
+                raise ValueError(f'the carried engine bank is not one this chain holds: {error}') from None
+            if any(sub >= ACCOUNTS or owner >= ACCOUNTS for sub, owner in decoded['parsed']['allocations']) or \
+                    any(f['owner'] >= ACCOUNTS for f in decoded['parsed']['funds']):
+                raise ValueError('the carried engine bank names an account outside the roots')
+            vm = dict(worm_vm=bytes.fromhex(worm_vm).hex())
+        if adoption:
+            # The adoption term (contract 16): it continues the adopted chain (its chain id), carries no session, and
+            # names one spot predecessor whose record reads back (unified_adopt.record_of).
+            import unified_adopt as UA
+            if not chain or sessions:
+                raise ValueError('an adoption opening continues its predecessor\'s chain and carries no session')
+            UA.record_of(adoption)
+            unified_fields['adoption'] = dict(adoption)
+    elif adoption:
+        raise ValueError('an adoption opening is a unified one')
     return dict(collateral=collateral, net=net, received=received, sent=sent, resting=resting, **spot_fields,
+                **unified_fields,
+                **({'capped': capped} if capped is not None else {}),
+                **({'relist': relist} if relist else {}), **({'past_weeks': past_weeks} if past_weeks else {}),
                 test_faucet=bool(test_faucet), chain=chain, executed=executed, cursors=cursors, sessions=sessions,
                 keyless_from=keyless_from, opened=opened, chain_nonce=chain_nonce, service_root=service_root,
                 settlement=settlement, **credit, **oracle, **({'marketTransfer': marketTransfer} if marketTransfer is not None else {}), **({'changed': changed} if changed else {}),
@@ -599,12 +690,15 @@ def rotated_validator(falcon, index):
     return F.root_key(falcon, 9000 + index, b'TEST rotated validator')
 
 
-def terms_of(terms):
-    """[lo value, value per tick, k] as the card takes them (settle/chain.cuh terms_valid: value per tick above 0, k the
-    compiled CO_K, TERMS[2]), refused otherwise."""
+def terms_of(terms, allow_dynamic_k=False):
+    """Validate the settlement grid and its maximum representable oracle value."""
     terms = [int(t) for t in terms]
-    if len(terms) != 3 or terms[0] < 0 or terms[1] <= 0 or terms[2] != TERMS[2] or terms[0] + T * terms[1] >= 1 << 64:
-        raise ValueError(f'the terms are [lo value >= 0, value per tick > 0, k = {TERMS[2]} (the card\'s CO_K)]: {terms}')
+    if len(terms) != 3:
+        raise ValueError('expected three futures terms')
+    lo, step, k = terms
+    if (lo < 0 or step <= 0 or lo + T * step >= 1 << 64 or
+            not (0 < k <= CO_K_MAX if allow_dynamic_k else k == TERMS[2])):
+        raise ValueError(f'invalid futures terms {terms}')
     return terms
 
 
@@ -612,14 +706,21 @@ def opening_terms(opening, terms=None):
     """The term's terms: those its opening carries (`terms`, its previous term's: a later term of a chain, or a chain
     re-anchored from one), else `terms`, else TERMS (a chain's first term). A carried opening at other terms than `terms`
     is refused: its positions and resting orders are in its own terms' ticks."""
+    if opening.get('relist'):
+        contract = opening['relist']
+        relist_words(contract)
+        active = contract['terms']
+        if any(named is not None and terms_of(named, True) != active for named in (opening.get('terms'), terms)):
+            raise ValueError('weekly contract differs from opening terms')
+        return list(active)
     carried = opening.get('terms')
     if carried is not None:
-        carried = terms_of(carried)
-        if terms is not None and terms_of(terms) != carried:
+        carried = terms_of(carried, opening.get('capped') is not None)
+        if terms is not None and terms_of(terms, opening.get('capped') is not None) != carried:
             raise ValueError(f'a later term opens at its previous term\'s terms {carried}, not {terms_of(terms)}: the '
                              'carried positions and orders are in those ticks')
         return carried
-    return terms_of(TERMS if terms is None else terms)
+    return terms_of(TERMS if terms is None else terms, opening.get('capped') is not None)
 
 
 def build(out, term=1, market=F.MARKET, previous=None, opening=None, anchor=None, workers=None, cache=None,
@@ -650,7 +751,7 @@ def build(out, term=1, market=F.MARKET, previous=None, opening=None, anchor=None
     F.MARKET, F.MARKETS = market, (0, market)   # this process builds one market (fixture's encoders read these)
     opening = dict(opening or {})
     terms = opening_terms(opening, terms)
-    opening.pop('terms', None)         # the manifest's, not the opening's (its hash does not take them)
+    opening.pop('terms', None)         # stored at manifest level; weekly openings hash their copy in relist
     if not test_recipe_roots:
         if opening.get('keyless_from') not in (None, 1):
             raise ValueError('production roots: every slot but the service account (0) opens on the chain '
@@ -658,7 +759,7 @@ def build(out, term=1, market=F.MARKET, previous=None, opening=None, anchor=None
         opening['keyless_from'] = 1
     elif opening.get('service_root'):
         raise ValueError('a carried service root is production roots only')
-    opening = opening_of(**opening)
+    opening = opening_of(**opening, market_terms=terms)
     if opening['chain'] is None:
         opening['service_root'] = None      # a chain's first term (or a chain started again): slot 0's key is made here
     if opening['chain'] is None and opening['chain_nonce'] is None:
@@ -811,6 +912,24 @@ def check_opening(manifest):
     return manifest
 
 
+def range_arguments(ap):
+    ap.add_argument('--ranges', action='store_true', help='enable capped ranges on futures markets')
+    ap.add_argument('--range-pool', '--ranges-pool', dest='ranges_pool', type=int, metavar='ACCOUNT',
+                    help='tail pool account for each futures market (service default: its house/credit owner)')
+    ap.add_argument('--range-sigma', '--ranges-sigma', dest='ranges_sigma', type=int, metavar='TICKS',
+                    help="override listing sigma in ticks (default: Solana's 40%% annualized volatility scaled "
+                         "to the market's index, tick size and time to expiry at listing)")
+    ap.add_argument('--range-spread-bps', '--ranges-spread-bps', dest='ranges_spread_bps', type=int,
+                    default=RB.SOLANA_DEFAULT_SPREAD_BPS, help='spread on gross tail premium (default: 25 bps)')
+
+
+def initial_capped(args, vpt, index_value, days_to_expiry):
+    """Freeze the tail model at listing, using the board index and expiry in market units."""
+    pool = args.ranges_pool if args.ranges_pool is not None else getattr(args, 'house_worm', None)
+    return RB.range_terms(index_value, vpt, days_to_expiry, pool=pool, sigma=args.ranges_sigma,
+                          spread_bps=args.ranges_spread_bps)
+
+
 def main():
     global ACCOUNTS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -861,6 +980,8 @@ def main():
     ap.add_argument('--no-test-faucet', action='store_true',
                     help='genesis without the test faucet flag (docs/bridge.md; a '
                          'production sink refuses the flag)')
+    range_arguments(ap)
+    ap.add_argument('--ranges-pool-collateral', type=int, metavar='ATOMS')
     args = ap.parse_args()
     ACCOUNTS = args.accounts
     anchor = None
@@ -872,6 +993,23 @@ def main():
         opening['test_faucet'] = False
     if args.keyless_from is not None:
         opening['keyless_from'] = args.keyless_from
+    terms = [int(t) for t in args.terms.split(',')] if args.terms else None
+    if (args.ranges or os.environ.get('TC_TERM_RANGES') == '1') and 'capped' not in opening and not opening.get('spot'):
+        import time
+        import oracle_gateway as OG
+        now = int(time.time())
+        contract = opening.get('relist') or {}
+        grid = contract.get('terms') or opening.get('terms') or terms or TERMS
+        expiry = contract.get('expiry_ts', OG.next_quarter(now))
+        opening['capped'] = initial_capped(args, grid[1], 50_000_000 if contract else OG.BASE,
+                                           max(0, expiry - now) / 86400)
+    if args.ranges_pool_collateral is not None:
+        pool = (opening.get('capped') or {}).get('pool')
+        if pool is None or not 0 <= pool < ACCOUNTS or opening.get('chain'):
+            ap.error('--ranges-pool-collateral requires a pool in a first-term futures opening')
+        collateral = list(opening.get('collateral') or [DEFAULT_LOTS * LOT_COLLATERAL] * ACCOUNTS)
+        collateral[pool] = args.ranges_pool_collateral
+        opening['collateral'] = collateral
     try:
         m = build(args.out, args.term, args.market, args.previous, opening=opening or None, anchor=anchor,
                   workers=args.workers, cache=args.key_cache,
@@ -882,7 +1020,7 @@ def main():
                   weights=[int(w) for w in args.weights.split(',')] if args.weights else None,
                   rotated=[int(v) for v in args.test_rotated.split(',') if v], service_grants=args.service_grants,
                   identity=args.validator_identity,
-                  terms=[int(t) for t in args.terms.split(',')] if args.terms else None)
+                  terms=terms)
     except NoTerm as error:
         print(f'genesis.py: {error}', file=sys.stderr, flush=True)
         sys.exit(NO_TERM_EXIT)

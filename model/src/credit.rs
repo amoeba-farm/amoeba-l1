@@ -15,6 +15,20 @@
 //! - [`parse_line`] / [`LogLine::text`]: the pool log's text form (§4.1).
 //! - [`Replay`]: the log through the pool and the lines to ring rows, a
 //!   refusal record and the status JSON, as `tensor-credit-svc` runs it.
+//! - The spot house (the unified contract,
+//!   section 21): an
+//!   [`Event::House`] line names a spot section of a unified chain as a pool
+//!   market (listed with expiry `u64::MAX`: spot never expires), its house
+//!   account (the market maker's row) and the target rule's settings. That
+//!   market's lines go out as `HOUSE_LINE` rows ([`OP_HOUSE_LINE`], the house
+//!   in `account`) instead of `CREDIT` rows, so its line is the equal share
+//!   of the capacity as any market's and counts in what is lent; and every
+//!   price sample the pool applies becomes a `HOUSE_TARGET` row
+//!   ([`OP_HOUSE_TARGET`]) for each house market: `n` the samples counted,
+//!   `value` the price, `account` step_bps, `price` band_bps, `nonce` the log
+//!   line's time, `r1` window_s. Every validator's service derives the same
+//!   rows from the same log. A log without the line has the same state, rows
+//!   and fingerprint as before it existed.
 //!
 //! Arithmetic is exact (products in 128 or 256 bits) and rounds as §3 says:
 //! the capacity, every share amount and every exit's AMBA down, a
@@ -28,6 +42,14 @@
 //! id's [`Flow`] counts what came in and what went out; what goes out never
 //! passes what came in. A log without these events has the same state, rows
 //! and fingerprint as before they existed.
+//!
+//! AMBA deposited on Solana into the pool ([`Event::DepositAmba`], the
+//! validators' bridge mode, where there is no gateway bridge cash): the free
+//! part of the id's own AMBA ledger (`deposited - staked` of
+//! `Ledger[AMBA][id]`, the id being its pool recipient) as the gateway read it,
+//! into its free AMBA, as a total that only grows. It counts as come in for
+//! [`Event::WithdrawAmba`]. A log without it has the same state, rows and
+//! fingerprint as before it existed.
 //!
 //! AMBA to a market chain's staking list and back (the oracle's AMBA: it backs
 //! oracle sources there, staked into the oracle itself, not into this pool):
@@ -54,6 +76,12 @@ use crate::{add, sub, Error, Id, Res};
 /// The credit import's op in the settle ring's namespace (§2.2): 3 close,
 /// 4 settle, 5 oracle price, 6 list, 7 credit.
 pub const OP_CREDIT: u8 = 7;
+/// The spot house's imports (unified contract 21.3): its line and its
+/// target.
+pub const OP_HOUSE_LINE: u8 = 40;
+pub const OP_HOUSE_TARGET: u8 = 41;
+/// No credit owner (a unified LIST's `CREDIT_NONE`): never a house.
+pub const CREDIT_NONE: u32 = u32::MAX;
 /// A price is USDC atoms per whole AMBA times this (Solana's `PRICE_SCALE`).
 pub const PRICE_SCALE: u128 = 1_000_000;
 /// AMBA atoms in one AMBA (9 decimals).
@@ -227,6 +255,15 @@ pub enum Event {
     /// (only grows); `total - bridged[id]` into its free AMBA. A total at or
     /// below `bridged[id]` adds nothing (a refusal).
     BridgeAmba { id: Id, total: u64 },
+    /// The gateway's, read from Solana (validators' bridge mode): the free part
+    /// of `Ledger[AMBA][id]` (`deposited - staked`: the owner's own deposits to
+    /// its pool recipient, and its carryover claims' rewards) is `total` (only
+    /// grows); `total - deposited[id]` into its free AMBA. A total at or below
+    /// `deposited[id]` adds nothing (a refusal). `slot`: the Solana slot it was
+    /// read at (the record only). Not signed: like a carryover line, it is the
+    /// gateway's reading of Solana; the validators check what leaves against
+    /// their own reading (`driver/pool_exits.py`).
+    DepositAmba { id: Id, total: u64, slot: u64 },
     /// Signed by `id` (carryover §4): `amount` of its free AMBA goes back to
     /// its bridge AMBA cash. A `destination` other than all zero bytes asks
     /// the gateway to withdraw it from there to that Solana token account (the
@@ -284,6 +321,48 @@ pub enum Event {
     /// market counts. Refused for a market the pool does not have or one
     /// already settled.
     Opens { market: u32, at: u64 },
+    /// The next contract on a settled market chain, held out of the split until `at`.
+    Relists { market: u32, at: u64, expiry: u64 },
+    /// Anyone's (the gateway's, the operator's setting): from this line the
+    /// markets' lines together lend `bps` of the capacity, not all of it. The
+    /// rest is headroom: an unstake pays only while the AMBA that stays backs
+    /// what is lent, so with lines at the whole capacity a small dip in the
+    /// price average (lines move only past 1%) holds every unstake back. The
+    /// last such line counts. Refused outside 1 to 10,000.
+    LineShare { bps: u64 },
+    /// Anyone's (the gateway's, for the operator's market maker; unified
+    /// contract 21.9): market `market`, a unified chain's spot section, has
+    /// its house: `account` (the maker's row; never [`CREDIT_NONE`]), its
+    /// target moving by at most `step_bps` of itself a `window_s` seconds
+    /// toward each sample, its breaker at `band_bps`. The market joins the
+    /// pool with expiry `u64::MAX` if it is not there (a spot section never
+    /// expires, so it is in the equal split while the price lends). A later
+    /// line changes the settings for the samples after it, and sends the
+    /// market's line again (its next `n`, at its target): the chain holds a
+    /// house's line down while its breaker holds (contract 21.3), and a line
+    /// otherwise goes out only on a 1% move, so the gateway restates the
+    /// house once the breaker releases with the line below its target. Refused for a
+    /// market the pool has with another expiry, another account than the
+    /// market's house, a window of 0 or past `u32::MAX`, or a settled market.
+    House {
+        market: u32,
+        account: u32,
+        step_bps: u32,
+        window_s: u64,
+        band_bps: u32,
+    },
+}
+
+/// A spot section's house (unified contract 21; [`Event::House`]): its
+/// account, the target rule's settings, and the price samples counted since
+/// its first line (the next `HOUSE_TARGET` row's `n` is one more).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize)]
+pub struct House {
+    pub account: u32,
+    pub step_bps: u32,
+    pub window_s: u64,
+    pub band_bps: u32,
+    pub samples: u64,
 }
 
 impl Event {
@@ -302,11 +381,15 @@ impl Event {
             Event::Carryover { .. } => "carryover",
             Event::FeedPrice { .. } => "price",
             Event::BridgeAmba { .. } => "bridge_amba",
+            Event::DepositAmba { .. } => "deposit_amba",
             Event::WithdrawAmba { .. } => "withdraw_amba",
             Event::OracleIn { .. } => "oracle_in",
             Event::OracleOut { .. } => "oracle_out",
             Event::List { .. } => "list",
             Event::Opens { .. } => "opens",
+            Event::Relists { .. } => "relists",
+            Event::LineShare { .. } => "line_share",
+            Event::House { .. } => "house",
         }
     }
 }
@@ -351,9 +434,25 @@ pub struct Market {
     pub counted: bool,
     pub settled: bool,
     pub shortfall: Option<Shortfall>,
+    /// Position of the current contract's settlement, including a full payout.
+    /// Committed separately once the chain is reused, to preserve legacy fingerprints.
+    #[borsh_skip]
+    settled_position: Option<u64>,
 }
 
 impl Market {
+    fn listed(expiry: u64) -> Self {
+        Self {
+            expiry,
+            lent: 0,
+            lent_position: None,
+            counted: false,
+            settled: false,
+            shortfall: None,
+            settled_position: None,
+        }
+    }
+
     /// Settled, with any shortfall's AMBA set aside.
     pub fn settlement_done(&self) -> bool {
         self.settled && self.shortfall.is_none_or(|s| s.amba_d.is_some())
@@ -406,6 +505,15 @@ impl Price {
     }
 }
 
+/// Queued shortfalls and exits stay bound to their contract across a relist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize)]
+struct Settlement {
+    market: u32,
+    // Legacy queues serialized just the market. Relisted pools also hash these positions.
+    #[borsh_skip]
+    position: u64,
+}
+
 /// The stake pool (§3).
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize)]
 pub struct Pool {
@@ -422,10 +530,10 @@ pub struct Pool {
     epoch: u64,
     price: Option<Price>,
     /// Shortfalls waiting for a fresh price, in log order.
-    waiting_settle: Vec<u32>,
+    waiting_settle: Vec<Settlement>,
     exits: BTreeMap<(u32, u64), ExitPaid>,
     /// Exits waiting for their market's set-aside, in log order.
-    waiting_exits: Vec<(u32, u64)>,
+    waiting_exits: Vec<(Settlement, u64)>,
     /// All AMBA ever created: the genesis balances and test AMBA.
     minted: u64,
     /// The last log position applied and its time (refused or not).
@@ -437,6 +545,11 @@ pub struct Pool {
     /// it had before they existed.
     #[borsh_skip]
     flows: BTreeMap<Id, Flow>,
+    /// AMBA each id deposited on Solana into the pool ([`Event::DepositAmba`]):
+    /// its ledger's free part as last credited. In the fingerprint only when
+    /// there is some.
+    #[borsh_skip]
+    deposited: BTreeMap<Id, u64>,
     /// The genesis's carryover owners: owner -> (placeholder id, moved to a
     /// claimant yet). In the fingerprint only when there are some.
     #[borsh_skip]
@@ -455,6 +568,18 @@ pub struct Pool {
     /// only when there is one.
     #[borsh_skip]
     opens: BTreeMap<u32, u64>,
+    /// Prior contracts by market and settlement position. Their reserved AMBA still backs
+    /// exits from those settlements, even after another contract starts on the chain.
+    #[borsh_skip]
+    past: BTreeMap<(u32, u64), Market>,
+    /// The spot houses by market ([`Event::House`]). In the fingerprint only
+    /// when there is one.
+    #[borsh_skip]
+    houses: BTreeMap<u32, House>,
+    /// The share of the capacity the lines lend ([`Event::LineShare`]); `None`
+    /// is all of it. In the fingerprint only once set.
+    #[borsh_skip]
+    line_bps: Option<u64>,
 }
 
 /// `floor(a * b / c)` with the product in 256 bits; `None` when `c` is 0 or
@@ -523,21 +648,18 @@ impl Pool {
             pos,
             now: time,
             flows: BTreeMap::new(),
+            deposited: BTreeMap::new(),
             owners: BTreeMap::new(),
             oracle: BTreeMap::new(),
             oracle_ids: BTreeMap::new(),
             oracle_by_id: BTreeMap::new(),
             opens: BTreeMap::new(),
+            past: BTreeMap::new(),
+            houses: BTreeMap::new(),
+            line_bps: None,
         };
         for &(market, expiry) in &g.markets {
-            let m = Market {
-                expiry,
-                lent: 0,
-                lent_position: None,
-                counted: false,
-                settled: false,
-                shortfall: None,
-            };
+            let m = Market::listed(expiry);
             if pool.markets.insert(market, m).is_some() {
                 return Err(Error("a market twice in the genesis"));
             }
@@ -597,9 +719,13 @@ impl Pool {
                     return Err(Error("a price must be above 0"));
                 }
                 self.post(price);
+                // Every house's HOUSE_TARGET row for this sample (Replay).
+                for h in self.houses.values_mut() {
+                    h.samples += 1;
+                }
                 // A shortfall that waited for a fresh price is set aside now.
-                for market in std::mem::take(&mut self.waiting_settle) {
-                    self.set_aside(market)?;
+                for settlement in std::mem::take(&mut self.waiting_settle) {
+                    self.set_aside(settlement)?;
                 }
                 Ok(())
             }
@@ -639,17 +765,71 @@ impl Pool {
                 if expiry <= self.now {
                     return Err(Error("a listed market expires after its listing"));
                 }
-                self.markets.insert(
+                self.markets.insert(market, Market::listed(expiry));
+                Ok(())
+            }
+            Event::Relists { market, at, expiry } => {
+                let m = *self.market(market)?;
+                let position = m
+                    .settled_position
+                    .ok_or(Error("the market has not settled"))?;
+                if at < self.now || expiry <= at || expiry <= m.expiry {
+                    return Err(Error("invalid relisting times"));
+                }
+                self.past.insert((market, position), m);
+                self.markets.insert(market, Market::listed(expiry));
+                self.opens.insert(market, at);
+                Ok(())
+            }
+            Event::House {
+                market,
+                account,
+                step_bps,
+                window_s,
+                band_bps,
+            } => {
+                if account == CREDIT_NONE {
+                    return Err(Error("a house is an account"));
+                }
+                if window_s == 0 || window_s > u64::from(u32::MAX) {
+                    return Err(Error("a house's window is 1 to 2^32 - 1 seconds"));
+                }
+                match self.markets.get(&market) {
+                    Some(m) if m.expiry != u64::MAX => {
+                        return Err(Error(
+                            "a house's market is a spot section (it never expires)",
+                        ))
+                    }
+                    Some(m) if m.settled => return Err(Error("the market is settled")),
+                    Some(_) => {}
+                    None => {
+                        self.markets.insert(market, Market::listed(u64::MAX));
+                    }
+                }
+                let samples = match self.houses.get(&market) {
+                    Some(h) if h.account != account => {
+                        return Err(Error("the market has another house"))
+                    }
+                    Some(h) => h.samples,
+                    None => 0,
+                };
+                self.houses.insert(
                     market,
-                    Market {
-                        expiry,
-                        lent: 0,
-                        lent_position: None,
-                        counted: false,
-                        settled: false,
-                        shortfall: None,
+                    House {
+                        account,
+                        step_bps,
+                        window_s,
+                        band_bps,
+                        samples,
                     },
                 );
+                Ok(())
+            }
+            Event::LineShare { bps } => {
+                if !(1..=BPS as u64).contains(&bps) {
+                    return Err(Error("the line share is 1 to 10000 bps"));
+                }
+                self.line_bps = Some(bps);
                 Ok(())
             }
             Event::Opens { market, at } => {
@@ -666,6 +846,7 @@ impl Pool {
                 lent,
                 position,
             } => {
+                self.check_new_outcome(market, position)?;
                 let m = self.market_mut(market)?;
                 if m.settled {
                     return Err(Error("the market has settled"));
@@ -685,11 +866,13 @@ impl Pool {
                 position,
             } => {
                 let fresh = self.fresh();
+                self.check_new_outcome(market, position)?;
                 let m = self.market_mut(market)?;
                 if m.settled {
                     return Err(Error("the market has settled already"));
                 }
                 m.settled = true;
+                m.settled_position = Some(position);
                 m.lent = 0;
                 if d > 0 {
                     m.shortfall = Some(Shortfall {
@@ -699,10 +882,11 @@ impl Pool {
                         amba_d: None,
                         left: 0,
                     });
+                    let settlement = Settlement { market, position };
                     if fresh {
-                        self.set_aside(market)?;
+                        self.set_aside(settlement)?;
                     } else {
-                        self.waiting_settle.push(market);
+                        self.waiting_settle.push(settlement);
                     }
                 }
                 Ok(())
@@ -731,6 +915,15 @@ impl Pool {
                 self.flows.entry(id).or_default().bridged = total;
                 Ok(())
             }
+            Event::DepositAmba { id, total, .. } => {
+                let had = self.deposited(&id);
+                if total <= had {
+                    return Err(Error("no new deposited AMBA (a resend or a lower total)"));
+                }
+                give(&mut self.free, id, total - had)?;
+                self.deposited.insert(id, total);
+                Ok(())
+            }
             Event::WithdrawAmba { id, amount, .. } => {
                 nonzero(amount)?;
                 let have = self.free(&id);
@@ -738,7 +931,8 @@ impl Pool {
                     return Err(Error("not that much free AMBA (unstake first)"));
                 }
                 let f = self.flows.get(&id).copied().unwrap_or_default();
-                if u128::from(f.out) + u128::from(amount) > f.came_in() {
+                let came_in = f.came_in() + u128::from(self.deposited(&id));
+                if u128::from(f.out) + u128::from(amount) > came_in {
                     return Err(Error("more than came in from the bridge's vault"));
                 }
                 self.free.insert(id, have - amount);
@@ -802,24 +996,23 @@ impl Pool {
                 x,
                 position,
             } => {
-                let m = self.market(market)?;
-                if !m.settled {
-                    return Err(Error("the market has not settled"));
-                }
-                let set_aside = m
+                let m = self.exit_contract(market, position)?;
+                let shortfall = m
                     .shortfall
-                    .ok_or(Error("the market settled with no shortfall"))?
-                    .amba_d
-                    .is_some();
+                    .ok_or(Error("the market settled with no shortfall"))?;
+                let settlement = Settlement {
+                    market,
+                    position: shortfall.position,
+                };
                 let key = (market, position);
                 if self.exits.contains_key(&key) {
                     return Err(Error("that exit's position was read already"));
                 }
                 self.exits.insert(key, ExitPaid { id, x, paid: None });
-                if set_aside {
-                    self.pay_exit(key)
+                if shortfall.amba_d.is_some() {
+                    self.pay_exit(settlement, position)
                 } else {
-                    self.waiting_exits.push(key);
+                    self.waiting_exits.push((settlement, position));
                     Ok(())
                 }
             }
@@ -956,6 +1149,11 @@ impl Pool {
         if self
             .markets
             .values()
+            .chain(
+                self.waiting_settle
+                    .iter()
+                    .filter_map(|s| self.past.get(&(s.market, s.position))),
+            )
             .any(|m| m.holds_unstaking(window, now))
         {
             return Err(Error(
@@ -1003,14 +1201,54 @@ impl Pool {
         });
     }
 
+    /// A reused chain keeps its positions. An old settlement or lent receipt cannot
+    /// be applied a second time against the next contract.
+    fn check_new_outcome(&self, market: u32, position: u64) -> Res<()> {
+        if self
+            .past
+            .range((market, position)..=(market, u64::MAX))
+            .next()
+            .is_some()
+        {
+            return Err(Error("an outcome at or before the previous settlement"));
+        }
+        Ok(())
+    }
+
+    fn exit_contract(&self, market: u32, position: u64) -> Res<&Market> {
+        let current = self.market(market)?;
+        // Preserve the original single-contract exit rule until the chain is reused.
+        let mut past = self.past.range((market, 0)..=(market, u64::MAX));
+        if current
+            .settled_position
+            .is_some_and(|at| at <= position || past.next().is_none())
+        {
+            return Ok(current);
+        }
+        self.past
+            .range((market, 0)..=(market, position))
+            .next_back()
+            .map(|(_, m)| m)
+            .ok_or(Error("the market has not settled"))
+    }
+
+    fn shortfall_mut(&mut self, settlement: Settlement) -> Res<&mut Shortfall> {
+        let key = (settlement.market, settlement.position);
+        self.past
+            .get_mut(&key)
+            .or_else(|| self.markets.get_mut(&settlement.market))
+            .and_then(|m| m.shortfall.as_mut())
+            .filter(|s| s.position == settlement.position)
+            .ok_or(Error("no shortfall"))
+    }
+
     /// Sets aside the market's shortfall in AMBA at the average:
     /// `min(amba, ceil(d * 10^9 * PRICE_SCALE / avg))`, from every share pro
     /// rata, then pays the exits that waited for it.
-    fn set_aside(&mut self, market: u32) -> Res<()> {
+    fn set_aside(&mut self, settlement: Settlement) -> Res<()> {
         let avg = u128::from(self.average());
         let amba = self.amba;
-        let m = self.market_mut(market)?;
-        let s = m.shortfall.as_mut().ok_or(Error("no shortfall"))?;
+        let s = self.shortfall_mut(settlement)?;
         if avg == 0 {
             return Err(Error("no price"));
         }
@@ -1021,19 +1259,19 @@ impl Pool {
         self.amba = sub(self.amba, amba_d)?;
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting_exits)
             .into_iter()
-            .partition(|k| k.0 == market);
+            .partition(|(s, _)| *s == settlement);
         self.waiting_exits = later;
-        for key in now {
-            self.pay_exit(key)?;
+        for (settlement, position) in now {
+            self.pay_exit(settlement, position)?;
         }
         Ok(())
     }
 
     /// Pays an exit `min(left, floor(x * amba_d / d))` AMBA.
-    fn pay_exit(&mut self, key: (u32, u64)) -> Res<()> {
+    fn pay_exit(&mut self, settlement: Settlement, position: u64) -> Res<()> {
+        let key = (settlement.market, position);
         let e = self.exits[&key];
-        let m = self.market_mut(key.0)?;
-        let s = m.shortfall.as_mut().ok_or(Error("no shortfall"))?;
+        let s = self.shortfall_mut(settlement)?;
         let amba_d = s.amba_d.ok_or(Error("not set aside"))?;
         let due = (u128::from(e.x) * u128::from(amba_d) / u128::from(s.d)) as u64;
         let pay = due.min(s.left);
@@ -1158,17 +1396,59 @@ impl Pool {
             .collect()
     }
 
-    /// Every market's target line now, in market order: the capacity split
-    /// equally over the open markets, rounded down; 0 for the others.
+    /// The capacity the lines lend: all of it, or its line share
+    /// ([`Event::LineShare`]), rounded down.
+    pub fn lendable(&self) -> u64 {
+        let capacity = self.capacity();
+        match self.line_bps {
+            None => capacity,
+            Some(bps) => mul_div(u128::from(capacity), u128::from(bps), BPS)
+                .map_or(capacity, |v| u64::try_from(v).unwrap_or(capacity)),
+        }
+    }
+
+    /// The line share in bps ([`Event::LineShare`]), `None` before one.
+    pub fn line_bps(&self) -> Option<u64> {
+        self.line_bps
+    }
+
+    /// Every market's target line now, in market order: the lendable
+    /// capacity split equally over the open markets, rounded down; 0 for the
+    /// others.
     pub fn targets(&self) -> Vec<(u32, u64)> {
         let open = self.open();
         let each = match open.len() {
             0 => 0,
-            n => self.capacity() / n as u64,
+            n => self.lendable() / n as u64,
         };
         self.markets
             .keys()
             .map(|id| (*id, if open.contains(id) { each } else { 0 }))
+            .collect()
+    }
+
+    /// The spot houses by market ([`Event::House`]).
+    pub fn houses(&self) -> &BTreeMap<u32, House> {
+        &self.houses
+    }
+
+    /// The `HOUSE_TARGET` rows of the price sample just applied (unified
+    /// contract 21.9): one a house market, in market order, `n` its samples
+    /// counted, `value` the price, `nonce` the pool's time (the log line's).
+    pub fn house_target_rows(&self, price: u64) -> Vec<Row> {
+        self.houses
+            .iter()
+            .map(|(&market, h)| Row {
+                market,
+                op: OP_HOUSE_TARGET,
+                source: 0,
+                n: h.samples,
+                value: price,
+                account: h.step_bps,
+                price: h.band_bps,
+                nonce: self.now,
+                r1: h.window_s,
+            })
             .collect()
     }
 
@@ -1222,6 +1502,16 @@ impl Pool {
         &self.flows
     }
 
+    /// AMBA `id` deposited on Solana into the pool, as last credited.
+    pub fn deposited(&self, id: &Id) -> u64 {
+        self.deposited.get(id).copied().unwrap_or(0)
+    }
+
+    /// AMBA deposited on Solana into the pool, every id's.
+    pub fn deposited_total(&self) -> u128 {
+        self.deposited.values().map(|a| u128::from(*a)).sum()
+    }
+
     /// The genesis's carryover owners: owner -> (placeholder id, moved).
     pub fn owners(&self) -> &BTreeMap<[u8; 32], (Id, bool)> {
         &self.owners
@@ -1257,7 +1547,7 @@ impl Pool {
     pub fn supply(&self) -> u128 {
         let (c, b, o) = self.flow_totals();
         let (sent, returned) = self.oracle_totals();
-        u128::from(self.minted) + c + b + returned - o - sent
+        u128::from(self.minted) + c + b + self.deposited_total() + returned - o - sent
     }
 
     /// AMBA to and from each (market, chain)'s staking list.
@@ -1285,6 +1575,7 @@ impl Pool {
         let left: u128 = self
             .markets
             .values()
+            .chain(self.past.values())
             .filter_map(|m| m.shortfall)
             .map(|s| u128::from(s.left))
             .sum();
@@ -1311,14 +1602,21 @@ pub fn moved(last: u64, target: u64) -> bool {
     (target == 0 && last > 0) || u128::from(target.abs_diff(last)) * 100 > u128::from(last)
 }
 
-fn line_row(market: u32, s: Sent) -> Row {
+/// A market's line row: `CREDIT`, or for a spot house's market
+/// `HOUSE_LINE` naming the house (unified contract 21.3).
+fn line_row(pool: &Pool, market: u32, s: Sent) -> Row {
+    let (op, account) = match pool.houses.get(&market) {
+        Some(h) => (OP_HOUSE_LINE, h.account),
+        None => (OP_CREDIT, 0),
+    };
     Row {
         market,
-        op: OP_CREDIT,
+        op,
         source: 0,
         n: s.n,
         value: s.value,
-        account: 0,
+        account,
+        ..Row::default()
     }
 }
 
@@ -1330,7 +1628,7 @@ impl Lines {
         for (market, value) in pool.targets() {
             let s = Sent { n: 1, value };
             lines.sent.insert(market, s);
-            rows.push(line_row(market, s));
+            rows.push(line_row(pool, market, s));
         }
         (lines, rows)
     }
@@ -1344,12 +1642,12 @@ impl Lines {
             let Some(s) = self.sent.get_mut(&market) else {
                 let s = Sent { n: 1, value };
                 self.sent.insert(market, s);
-                rows.push(line_row(market, s));
+                rows.push(line_row(pool, market, s));
                 continue;
             };
             if moved(s.value, value) {
                 *s = Sent { n: s.n + 1, value };
-                rows.push(line_row(market, *s));
+                rows.push(line_row(pool, market, *s));
             }
         }
         rows
@@ -1357,6 +1655,16 @@ impl Lines {
 
     pub fn last(&self, market: u32) -> Option<Sent> {
         self.sent.get(&market).copied()
+    }
+
+    /// A market's line sent again at its target now (its next `n`), or
+    /// nothing when none was sent yet (the next [`Lines::update`] sends line
+    /// 1). A restated house line ([`Event::House`]).
+    pub fn resend(&mut self, pool: &Pool, market: u32) -> Option<Row> {
+        let value = pool.targets().into_iter().find(|(m, _)| *m == market)?.1;
+        let s = self.sent.get_mut(&market)?;
+        *s = Sent { n: s.n + 1, value };
+        Some(line_row(pool, market, *s))
     }
 }
 
@@ -1558,11 +1866,18 @@ pub fn parse_line(text: &str) -> Result<LogLine, String> {
         "exit" => (&["market", "id", "x", "position"], &[]),
         "carryover" => (&["id", "total", "unbond_ts", "slot"], &["owner"]),
         "bridge_amba" => (&["id", "total"], &[]),
+        "deposit_amba" => (&["id", "total", "slot"], &[]),
         "withdraw_amba" => (&["id", "amount", "destination"], &[]),
         "oracle_in" => (&["id", "market", "chain", "account", "amount"], &[]),
         "oracle_out" => (&["id", "market", "chain", "account", "n", "amount"], &[]),
         "list" => (&["market", "expiry"], &[]),
         "opens" => (&["market", "at"], &[]),
+        "relists" => (&["market", "at", "expiry"], &[]),
+        "line_share" => (&["bps"], &[]),
+        "house" => (
+            &["market", "account", "step_bps", "window_s", "band_bps"],
+            &[],
+        ),
         _ => return Err(format!("not a pool event: {kind:?}")),
     };
     for k in required {
@@ -1659,6 +1974,11 @@ pub fn parse_line(text: &str) -> Result<LogLine, String> {
             id: id()?,
             total: num(kv["total"])?,
         }),
+        "deposit_amba" => Record::Event(Event::DepositAmba {
+            id: id()?,
+            total: num(kv["total"])?,
+            slot: num(kv["slot"])?,
+        }),
         "withdraw_amba" => Record::Event(Event::WithdrawAmba {
             id: id()?,
             amount: num(kv["amount"])?,
@@ -1683,9 +2003,24 @@ pub fn parse_line(text: &str) -> Result<LogLine, String> {
             market: market()?,
             expiry: num(kv["expiry"])?,
         }),
+        "relists" => Record::Event(Event::Relists {
+            market: market()?,
+            at: num(kv["at"])?,
+            expiry: num(kv["expiry"])?,
+        }),
         "opens" => Record::Event(Event::Opens {
             market: market()?,
             at: num(kv["at"])?,
+        }),
+        "line_share" => Record::Event(Event::LineShare {
+            bps: num(kv["bps"])?,
+        }),
+        "house" => Record::Event(Event::House {
+            market: market()?,
+            account: num32(kv["account"])?,
+            step_bps: num32(kv["step_bps"])?,
+            window_s: num(kv["window_s"])?,
+            band_bps: num32(kv["band_bps"])?,
         }),
         _ => unreachable!("kinds matched above"),
     };
@@ -1786,6 +2121,9 @@ impl LogLine {
                     Event::BridgeAmba { id, total } => {
                         format!("{head} {k} id={} total={total}", hex(&id.0))
                     }
+                    Event::DepositAmba { id, total, slot } => {
+                        format!("{head} {k} id={} total={total} slot={slot}", hex(&id.0))
+                    }
                     Event::WithdrawAmba {
                         id,
                         amount,
@@ -1821,7 +2159,19 @@ impl LogLine {
                     Event::List { market, expiry } => {
                         format!("{head} {k} market={market} expiry={expiry}")
                     }
+                    Event::Relists { market, at, expiry } => format!("{head} {k} market={market} at={at} expiry={expiry}"),
                     Event::Opens { market, at } => format!("{head} {k} market={market} at={at}"),
+                    Event::LineShare { bps } => format!("{head} {k} bps={bps}"),
+                    Event::House {
+                        market,
+                        account,
+                        step_bps,
+                        window_s,
+                        band_bps,
+                    } => format!(
+                        "{head} {k} market={market} account={account} step_bps={step_bps} \
+                         window_s={window_s} band_bps={band_bps}"
+                    ),
                 }
             }
         }
@@ -1912,15 +2262,26 @@ impl Replay {
                 if line.time < pool.now() {
                     return Err(format!("time {} before {}", line.time, pool.now()));
                 }
-                if let Err(e) = pool.apply(line.pos, line.time, &event) {
-                    self.refused.push(Refusal {
+                let mut rows = Vec::new();
+                match pool.apply(line.pos, line.time, &event) {
+                    Err(e) => self.refused.push(Refusal {
                         pos: line.pos,
                         time: line.time,
                         kind: event.kind(),
                         reason: e.0,
-                    });
+                    }),
+                    // A sample the pool took: each spot house's HOUSE_TARGET row; a
+                    // restated house: its line again.
+                    Ok(()) => match event {
+                        Event::Price { price } | Event::FeedPrice { price, .. } => {
+                            rows = pool.house_target_rows(price);
+                        }
+                        Event::House { market, .. } => rows.extend(lines.resend(pool, market)),
+                        _ => {}
+                    },
                 }
-                Ok(lines.update(pool))
+                rows.extend(lines.update(pool));
+                Ok(rows)
             }
         }
     }
@@ -1963,6 +2324,13 @@ impl Replay {
                 .serialize(&mut bytes)
                 .expect("serialize into a Vec");
         }
+        // AMBA deposited on Solana into the pool, likewise only once some came.
+        if !pool.deposited.is_empty() {
+            bytes.extend_from_slice(b"deposited");
+            pool.deposited
+                .serialize(&mut bytes)
+                .expect("serialize into a Vec");
+        }
         // The genesis's carryover owners and the price feed, likewise only
         // when there are some.
         if !pool.owners.is_empty() {
@@ -1985,6 +2353,31 @@ impl Replay {
         if !pool.opens.is_empty() {
             bytes.extend_from_slice(b"opens");
             pool.opens
+                .serialize(&mut bytes)
+                .expect("serialize into a Vec");
+        }
+        if !pool.past.is_empty() {
+            bytes.extend_from_slice(b"relists");
+            let current: Vec<_> = pool
+                .markets
+                .iter()
+                .map(|(id, m)| (id, m.settled_position))
+                .collect();
+            let waiting: Vec<_> = pool.waiting_settle.iter().map(|s| s.position).collect();
+            let exits: Vec<_> = pool.waiting_exits.iter().map(|(s, _)| s.position).collect();
+            (&pool.past, current, waiting, exits)
+                .serialize(&mut bytes)
+                .expect("serialize into a Vec");
+        }
+        // The line share, likewise only once set.
+        if let Some(bps) = pool.line_bps {
+            bytes.extend_from_slice(b"line_share");
+            bps.serialize(&mut bytes).expect("serialize into a Vec");
+        }
+        // The spot houses, likewise only when there is one.
+        if !pool.houses.is_empty() {
+            bytes.extend_from_slice(b"houses");
+            pool.houses
                 .serialize(&mut bytes)
                 .expect("serialize into a Vec");
         }
@@ -2164,8 +2557,10 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
     let open = pool.open();
     let _ = write!(
         s,
-        ",\"capacity\":{},\"allocated\":{},\"open\":[{}]",
+        ",\"capacity\":{},\"lendable\":{},\"lineBps\":{},\"allocated\":{},\"open\":[{}]",
         pool.capacity(),
+        pool.lendable(),
+        opt(pool.line_bps()),
         pool.allocated(),
         open.iter()
             .map(|m| m.to_string())
@@ -2221,7 +2616,7 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
             let ends = (q.unbonding > 0).then(|| q.unbond_ts.saturating_add(unbond_secs));
             format!(
                 "{{\"id\":\"{}\",\"free\":{},\"shares\":{},\"unbonding\":{},\"unbondTs\":{},\"unbondEnds\":{},\
-                 \"value\":{}{}{}{}}}",
+                 \"value\":{}{}{}{}{}}}",
                 hex(&id.0),
                 pool.free(id),
                 q.shares,
@@ -2230,6 +2625,7 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
                 opt(ends),
                 pool.amba_of(q.shares),
                 flow_json(pool.flows().get(id)),
+                deposited_json(pool.deposited(id)),
                 oracle_json(pool.oracle_by_id.get(id)),
                 owner_of
                     .get(id)
@@ -2267,6 +2663,21 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
     if pool.params().price_feed {
         s.push_str(",\"priceFeed\":\"meteora\"");
     }
+    // The spot houses (unified contract 21), only once there is one.
+    if !pool.houses.is_empty() {
+        let houses: Vec<String> = pool
+            .houses
+            .iter()
+            .map(|(m, h)| {
+                format!(
+                    "{{\"market\":{m},\"account\":{},\"stepBps\":{},\"windowS\":{},\"bandBps\":{},\
+                     \"samples\":{}}}",
+                    h.account, h.step_bps, h.window_s, h.band_bps, h.samples
+                )
+            })
+            .collect();
+        let _ = write!(s, ",\"houses\":[{}]", houses.join(","));
+    }
     // The bridge vault's AMBA (carryover §4), only once an id has some: a log
     // without it keeps its status as it was.
     if !pool.flows().is_empty() {
@@ -2274,6 +2685,15 @@ fn pool_json(s: &mut String, pool: &Pool, lines: &Lines) {
         let _ = write!(
             s,
             ",\"flows\":{{\"carried\":{c},\"bridged\":{b},\"out\":{o},\"supply\":{}}}",
+            pool.supply()
+        );
+    }
+    // AMBA deposited on Solana into the pool, only once some came.
+    if !pool.deposited.is_empty() {
+        let _ = write!(
+            s,
+            ",\"deposited\":{{\"total\":{},\"supply\":{}}}",
+            pool.deposited_total(),
             pool.supply()
         );
     }
@@ -2306,6 +2726,16 @@ fn oracle_json(f: Option<&OracleFlow>) -> String {
     f.map_or(String::new(), |f| {
         format!(",\"toOracle\":{},\"fromOracle\":{}", f.sent, f.returned)
     })
+}
+
+/// AMBA an account deposited on Solana into the pool, as the status's account
+/// key (none without any).
+fn deposited_json(a: u64) -> String {
+    if a == 0 {
+        String::new()
+    } else {
+        format!(",\"deposited\":{a}")
+    }
 }
 
 /// An account's flows as the status's account keys (none without one).

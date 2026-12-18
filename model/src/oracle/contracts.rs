@@ -1,12 +1,10 @@
-//! Contracts: a quarter's period, its listing, and its settlement.
+//! Contracts: a period, its listing, and its settlement.
 //!
 //! 1. `ListContract` freezes the board into the contract: items, the quarter's
 //!    mixes, sentences, the settlement target, the listing terms and the
 //!    sources live then with their openings. The weights accumulate from the
 //!    listing to the freeze, the start of the settlement window
-//!    (`crate::time::settlement_window_start` of the expiry: seven calendar
-//!    days, where Heads counts
-//!    business days). It lists no later
+//!    (seven calendar days before a quarter expiry, one day before a weekly expiry). It lists no later
 //!    than its first sample instant ([`crate::oracle::samples::instants`]).
 //! 2. Its members are fixed: the listed sources, and each one that goes live
 //!    after the listing and before the freeze (`Slot::joined`), retired
@@ -43,7 +41,7 @@ use crate::oracle::records::{
 use crate::oracle::rules as r;
 use crate::oracle::samples;
 use crate::oracle::setup::SEALED;
-use crate::oracle::{keys, Error, Oracle, Period, PeriodStatus, Res};
+use crate::oracle::{keys, Error, Oracle, Period, PeriodKind, PeriodStatus, Res};
 use crate::Id;
 
 /// A period's value decimals.
@@ -75,6 +73,42 @@ pub(crate) fn create_quarter_period(
     {
         return Err(Error("not a quarter's schedule"));
     }
+    if o.list
+        .latest_period(product)
+        .is_some_and(|p| p.kind() == PeriodKind::Weekly)
+    {
+        return Err(Error("the board lists weekly"));
+    }
+    create_period(o, product, planned_listing_ts, expiry_ts)
+}
+
+pub(crate) fn create_weekly_period(
+    o: &mut Oracle<'_>,
+    product: &[u8; 32],
+    planned_listing_ts: u64,
+    expiry_ts: u64,
+) -> Res<()> {
+    o.board(product)?;
+    let listing = o.now.max(planned_listing_ts);
+    let expected = match o.list.latest_period(product) {
+        None => crate::time::first_weekly_expiry(listing),
+        Some(p) if p.kind() == PeriodKind::Weekly && p.status == PeriodStatus::Settled => {
+            crate::time::next_weekly_expiry(p.expiry_ts)
+        }
+        _ => return Err(Error("the previous week must be settled")),
+    };
+    if !crate::time::is_weekly_expiry(expiry_ts) || expiry_ts != expected || expiry_ts <= listing {
+        return Err(Error("not a weekly schedule"));
+    }
+    create_period(o, product, planned_listing_ts, expiry_ts)
+}
+
+fn create_period(
+    o: &mut Oracle<'_>,
+    product: &[u8; 32],
+    planned_listing_ts: u64,
+    expiry_ts: u64,
+) -> Res<()> {
     let key = period_address(product, expiry_ts);
     if o.list.period_at(&key).is_some() {
         return Err(Error("the period exists"));
@@ -84,7 +118,7 @@ pub(crate) fn create_quarter_period(
     o.list.put_period(key, &period)
 }
 
-/// The listing terms' field carrying the quarter mix commitment:
+/// The listing terms' field carrying the period's mix commitment:
 /// `"mixCommitment":"<hex>"`.
 fn mix_commitment_field(commitment: &[u8; 32]) -> Vec<u8> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -97,18 +131,18 @@ fn mix_commitment_field(commitment: &[u8; 32]) -> Vec<u8> {
     out
 }
 
-/// The quarter mix commitment: `sha256(domain ‖ product ‖ quarter start ‖
+/// The listing mix commitment: `sha256(domain ‖ product ‖ period start ‖
 /// item count ‖ per item: bucket ‖ shares ‖ basis)` (commodity-spec's
 /// `listing_mix_commitment`).
 pub fn mix_commitment(
     product: &[u8; 32],
-    quarter_start: u64,
+    period_start: u64,
     items: &[([u8; 32], ListedMix)],
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"amoeba-oracle-listing-mix-v1\n");
     h.update(product);
-    h.update(quarter_start.to_le_bytes());
+    h.update(period_start.to_le_bytes());
     h.update([items.len() as u8]);
     for (bucket, m) in items {
         h.update(bucket);
@@ -151,10 +185,9 @@ pub(crate) fn list_contract(
     let now = o.now;
     let listing_ts = now.max(period.planned_listing_ts);
     let p = board.params.rules();
-    // Seven calendar days, not Heads'
-    // `settlement_business_days` (`crate::time::SETTLEMENT_WINDOW_DAYS`).
-    let freeze_ts = crate::time::settlement_window_start(expiry_ts);
-    let freeze_window_ts = crate::time::settlement_window_start(freeze_ts);
+    let kind = PeriodKind::of_expiry(expiry_ts);
+    let freeze_ts = kind.window_start(expiry_ts);
+    let freeze_window_ts = kind.window_start(freeze_ts);
     let target_rule = SettlementTarget::from_code(target).ok_or(Error("no such target"))?;
     // Listed no later than its first sample instant: each head's samples
     // start from its print at the listing.
@@ -181,7 +214,6 @@ pub(crate) fn list_contract(
     {
         return Err(Error("the board can't list"));
     }
-    let (year, quarter) = time::contract_quarter(expiry_ts);
     let listed_mixes: Vec<([u8; 32], ListedMix)> = board
         .items
         .iter()
@@ -190,11 +222,14 @@ pub(crate) fn list_contract(
         .collect();
     let field = mix_commitment_field(&mix_commitment(
         product,
-        time::quarter_start(year, quarter),
+        kind.start(expiry_ts),
         &listed_mixes,
     ));
     if !terms_doc.bytes.windows(field.len()).any(|w| w == field) {
-        return Err(Error("the terms don't carry the quarter's mix"));
+        return Err(match kind {
+            PeriodKind::Quarter => Error("the terms don't carry the quarter's mix"),
+            PeriodKind::Weekly => Error("the terms don't carry the week's mix"),
+        });
     }
     let slot = board
         .slots
@@ -313,17 +348,16 @@ pub(crate) fn list_contract(
 fn record_level(
     source: &mut SourceRecord,
     contract: &Contract,
-    cutoff: u64,
+    slot: &crate::oracle::records::Slot,
     window_secs: u64,
     head: &Head,
 ) -> Res<()> {
-    let slot = usize::from(contract.slot);
     // One rule for eligibility, waiting and printing: not retired by K.
-    let eligible = head.retired_ts == 0 || head.retired_ts > cutoff;
+    let eligible = head.retired_ts == 0 || head.retired_ts > slot.cutoff_ts;
     let live_at_freeze = head.live_ts != 0
         && head.live_ts <= contract.freeze_ts
         && (head.retired_ts == 0 || head.retired_ts > contract.freeze_ts);
-    let s = &head.samples[slot];
+    let s = &head.samples[usize::from(contract.slot)];
     if (eligible || live_at_freeze) && s.waiting > 0 {
         // A claim the contract may admit is still open: it finalizes first
         // (it always can past K), so the record is the same whenever it runs.
@@ -331,10 +365,9 @@ fn record_level(
             "a source still has claims open the contract may admit",
         ));
     }
-    let freeze_window = crate::time::settlement_window_start(contract.freeze_ts);
     let (level, freeze_level) = samples::levels(
         s,
-        &samples::instants(freeze_window, contract.freeze_ts, contract.expiry_ts),
+        &samples::instants(slot.freeze_window_ts, slot.freeze_ts, slot.expiry_ts),
     );
     source.flags &= !(SOURCE_LEVEL | SOURCE_FREEZE_LEVEL | SOURCE_RETIRED);
     if !eligible {
@@ -359,7 +392,7 @@ fn record_level(
     }
     source.integral = r::head_window_integral(
         head,
-        slot,
+        usize::from(contract.slot),
         &contract.period,
         contract.listing_ts,
         contract.freeze_ts,
@@ -443,7 +476,6 @@ fn settle_component(
         .freeze_ts
         .checked_sub(contract.listing_ts)
         .ok_or_else(bad)?;
-    let cutoff = board.slots[usize::from(contract.slot)].cutoff_ts;
     let mut sources = Vec::new();
     for (head_id, flags, opening) in component_sources(board, contract, c as u8) {
         let mut head = o.head(&contract.product_id, head_id)?;
@@ -465,7 +497,7 @@ fn settle_component(
             },
             ..SourceRecord::default()
         };
-        record_level(&mut s, contract, cutoff, window_secs, &head)?;
+        record_level(&mut s, contract, slot, window_secs, &head)?;
         sources.push(s);
     }
     let inputs = source_inputs(&sources, false);

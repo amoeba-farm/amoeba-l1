@@ -1,6 +1,10 @@
 """Service mode (docs/runtime.md): the term pipeline as a chain that keeps running, one
 pipeline a market (RAMX, NANDX, BATX), behind one gateway and one HTTP API.
 
+--ranges enables capped futures orders. At listing, each market uses its house/credit owner as the
+tail pool, Solana's 40% annualized volatility expressed in ticks to expiry, and 25 bps on gross
+tail premium. --range-pool, --range-sigma and --range-spread-bps override these defaults.
+
 One process on the first host (the leader's):
 - supervisor, a market: runs terms back to back (genesis.py, then the market's bundle: four validators
   and an observer through cb_term_bridge_process_gpu.py --service-port); a term ends when its ranges run
@@ -80,6 +84,7 @@ import commitment_v2_model as CM  # noqa: E402  (pinned/bundle/driver: the opene
 import slh as SLH  # noqa: E402  (traffic: SLH-DSA-SHA2-128s pieces, the R commitment)
 import shared_usdc as USDC
 import row_proofs as RP  # noqa: E402  (this folder: a reply row against its range's certified receipt root)
+import weekly as WK
 import oracle_gateway as OG  # noqa: E402  (this folder: the oracle services beside the validators, settlement)
 import credit_gateway as CG  # noqa: E402  (this folder: the staked-AMBA credit pool, its services and imports)
 import mark_feed as MF  # noqa: E402  (this folder: the oracle mark, the worm guard's reference without a two-sided book)
@@ -93,7 +98,8 @@ from service_wire import (  # noqa: E402,F401
     config_weights, CONTROL_OK, DISK_VIEW_S, FRAGMENT_TAG, frame, FRAME_HEADER, GRANT_BEFORE_REVOKE, grant_signed,
     group_alive, HISTORY_TERMS, ip_checksum, KEY, KEY_INCOMPLETE, KEY_PART, key_parts, LATEST_ARRIVAL, LEADER,
     MALFORMED, MAX_REQUEST_BYTES, NO_FREE_SLOT, NONCE_CONFLICT, NONCE_EXPIRED, NONCE_GAP, NONCE_WINDOW, OP_DEPOSIT,
-    OP_ORACLE_IN, OP_WITHDRAW, OPEN, OPEN_REFUSED_NOT_TAKEN, open_signed, ORPHAN_KEEP_S, OUTCOME_FIELDS,
+    OP_ORACLE_IN, OP_WITHDRAW, OP_WORM_STAKE, OP_WORM_UNSTAKE, OPEN, OPEN_REFUSED_NOT_TAKEN, open_signed, ORPHAN_KEEP_S,
+    OUTCOME_FIELDS,
     OVERTAKEN_S, parse_request, PENDING_KEYS, PENDING_WAYS, R_COMMIT_KINDS, REJOIN_POLL_S, RELAY_BODY_BYTES,
     REPAIR_AFTER_S, repair_probe, REPAIR_TAG, REPLY_ROWS, REPLY_WAIT_S, RESEND_AFTER_S, RESENDS, RETRY,
     revoke_signed, REVOKED_SESSION, RING_KEEP_RANGES, RING_KEEP_S, RING_PRUNE_PLACED, ROLLOVER_MARGIN, ROOT_KINDS,
@@ -107,7 +113,7 @@ from service_market import (  # noqa: E402,F401
     reanchor_recipients, root_owner, StateMismatch, Term, WormVm
 )
 from service_link import ChainLink  # noqa: E402,F401
-from service_terms import ChainTerms  # noqa: E402,F401
+from service_terms import ChainTerms, card_hosts, profiled_card_driver  # noqa: E402,F401
 from service_api import Api, expiry_of, GRID, NO_EXPIRY_TS, owner_of, product_id  # noqa: E402,F401
 from service_http import AdminHandler, Handler, Server  # noqa: E402,F401
 
@@ -116,13 +122,66 @@ from service_http import AdminHandler, Handler, Server  # noqa: E402,F401
 PROFILES = HERE / 'profiles'
 MARKET_SET_KEYS = {'TC_TERM_LIVE_POLL_SLEEP_US'}   # the driver's service-loop sleep (cb_term_stream_gpu.py): host polling only
 PROFILE = None            # the loaded --profile, if any
-PROFILE_TRANSFER = None   # with --transfer-bundle: profiles/<--profile>-transfer.json, the transfer bundle's
+PROFILE_BASE = None       # the matching base format when --profile ends in -transfer
+PROFILE_TRANSFER = None   # the profile for an explicitly supplied futures transfer bundle
 PROFILE_SPOT = None       # with a spot market: profiles/<--profile>-spot.json, the spot market's bundle's (service_spot.py)
 PROFILE_SPOT_TRANSFER = None   # with --spot-transfer-bundle: profiles/<--profile>-spot-transfer.json
+PROFILE_UNIFIED = None    # with a unified chain: profiles/<--profile>-unified.json, its bundle's (service_unified.py)
+PROFILE_SPOT_TERMINAL = None   # with --spot-terminal: profiles/<--profile>-spot-terminal.json (contract 16.2)
+# A weekly market (AMBA-WK) under a non-relisting --profile P runs its own re-listing build: P-relist-ranges or P-relist,
+# whichever marker its bundle holds, and that profile's -transfer half for --weekly-transfer-bundle.
+PROFILE_WEEKLY = None
+PROFILE_WEEKLY_TRANSFER = None
 TEST_NAME = re.compile(r'(^|_)(TEST|BENCH|FAULT|MUTANT)(_|$)')
 
 
-def market_environment(args, bundle, market_id):
+def futures_bundle_profile(profile, bundle):
+    """Weekly fleets also accept their non-relisting profile with the same ranges and transfer format."""
+    if not profile or profile.get('build', {}).get('TC_RELIST') != '1':
+        return profile
+    name = profile['profile']
+    legacy = name.replace('-relist', '')
+    if not (bundle / f'{name}.json').exists() and (bundle / f'{legacy}.json').exists():
+        return json.loads((PROFILES / f'{legacy}.json').read_text())
+    return profile
+
+
+def transfer_format(bundle):
+    return json.loads((bundle / 'profile.json').read_text())['environment'].get('TC_TERM_MARKET_TRANSFER') == '1'
+
+
+def futures_spec_profile(profile, profile_base, spec, bundle, transfer_hold, has_transfer_bundle):
+    if profile_base and (spec[0] in transfer_hold or (has_transfer_bundle and not transfer_format(bundle))):
+        profile = profile_base
+    return futures_bundle_profile(profile, bundle)
+
+
+def market_spec_profile(args, spec):
+    if getattr(spec, 'unified', False) and PROFILE_UNIFIED is not None:
+        return PROFILE_UNIFIED          # a unified chain's own bundle (service_unified.py)
+    if spec[0] in args.spot_markets:
+        if PROFILE_SPOT_TERMINAL is not None and spec[0] in (getattr(args, 'spot_terminal', None) or ()):
+            return PROFILE_SPOT_TERMINAL    # the spot chain's last term (contract 16.2)
+        if PROFILE_BASE and spec[0] not in args.transfer_hold:
+            return PROFILE_SPOT_TRANSFER
+        return PROFILE_SPOT
+    if getattr(spec, 'weekly', False) and PROFILE_WEEKLY is not None:
+        return PROFILE_WEEKLY_TRANSFER if PROFILE_WEEKLY_TRANSFER and transfer_format(spec[2]) else PROFILE_WEEKLY
+    return futures_spec_profile(PROFILE, PROFILE_BASE, spec, spec[2], args.transfer_hold, args.transfer_bundle)
+
+
+def successor_bundle(args, spec):
+    """The transfer bundle a market's transfer-format terms run: a spot market's --spot-transfer-bundle, a weekly
+    market's --weekly-transfer-bundle (its own re-listing build) when given, every other futures market's
+    --transfer-bundle."""
+    if getattr(spec, 'spot', False):
+        return getattr(args, 'spot_transfer_bundle', None)
+    if getattr(spec, 'weekly', False) and getattr(args, 'weekly_transfer_bundle', None):
+        return args.weekly_transfer_bundle
+    return getattr(args, 'transfer_bundle', None)
+
+
+def market_environment(args, bundle, market_id, profile_doc=None):
     """A market's endpoint switches: the bundle's profile, --overlay files, LATEST_ARRIVAL (unless --profile-only), the
     spares, edge admission off, then --profile's decisions, then --set, then what the service itself sets (the
     opening, the run-time market, certificates). Returns (environment, bundle profile, root)."""
@@ -141,17 +200,29 @@ def market_environment(args, bundle, market_id):
                         'TC_TERM_EDGE_RELIABLE_DENIAL': '0', 'TC_TEST_OVERLAP_INPUT_TILES': '0'})
     # A spot market (service_spot.py) imports nothing: no oracle, credit pool or mark rows (TC_SPOT has none of them).
     spot = market_id in {m[1] for m in getattr(args, 'market', ()) if getattr(m, 'spot', False)}
+    # A unified chain (service_unified.py) takes its sections' LIST, RETIRE and ROLL rows (TC_TERM_SECTION_RING) and none
+    # of the oracle's, the credit pool's or the mark's (TC_UNIFIED refuses TC_CREDIT, TC_ORACLE_CASH, TC_WORM_GUARD).
+    unified = market_id in {m[1] for m in getattr(args, 'market', ()) if getattr(m, 'unified', False)}
+    if unified:
+        environment['TC_TERM_SECTION_RING'] = str(args.state_dir.resolve() / 'sections' / f'u{market_id}' /
+                                                  'ring-{role}.bin')
+        spot = True
     # The oracle (oracle_gateway.py): every validator's driver posts its service's ring file into the card's import ring.
     if getattr(args, 'oracle', None) and not spot:
         environment['TC_TERM_ORACLE_RING'] = str(Path(args.oracle).resolve() / f'm{market_id}' / 'ring-{role}.bin')
     # The credit pool (credit_gateway.py): every validator's driver posts its credit service's ring file beside it.
     if getattr(args, 'credit', None) and not spot:
         environment['TC_TERM_CREDIT_RING'] = str(Path(args.credit).resolve() / f'm{market_id}' / 'ring-{role}.bin')
+    # A unified chain's spot house (spot_house.py, contract 21): its HOUSE_LINE and HOUSE_TARGET rows are the credit
+    # services' too, posted beside the section rows.
+    if unified and getattr(args, 'credit', None) and market_id in getattr(args, 'spot_house_ids', ()):
+        environment['TC_TERM_CREDIT_RING'] = str(Path(args.credit).resolve() / f'm{market_id}' / 'ring-{role}.bin')
     # The oracle mark (mark_feed.py): its rows (op 5) posted into the same ring, a third file.
-    if getattr(args, 'mark', None) and not spot:
+    if getattr(args, 'mark', None) and not spot and not any(
+            m[1] == market_id and getattr(m, 'weekly', False) for m in getattr(args, 'market', ())):
         environment['TC_TERM_MARK_RING'] = str(Path(args.mark).resolve() / f'm{market_id}' / 'ring-{role}.bin')
     if args.profile:
-        apply_profile(PROFILE, environment)
+        apply_profile(profile_doc or futures_bundle_profile(PROFILE, bundle), environment)
     if getattr(args, 'roster', None):
         multihost_environment(environment, args.roster, market_id)
     for item in args.set:
@@ -165,7 +236,22 @@ def market_environment(args, bundle, market_id):
         if mid == str(market_id):
             environment[k] = v
     if spot:
+        environment.pop('TC_TERM_RANGES', None)
+        environment.pop('TC_TERM_RELIST', None)
         environment.pop('TC_TERM_WORM_VM_OPEN', None)     # the VM-on profile's --set: a spot build has no v2 bank
+    elif getattr(args, 'ranges', False):
+        environment['TC_TERM_RANGES'] = '1'
+    if not unified:
+        # The unified chain's engine bank opening (--unified-worm's --set): a fleet's one --set reaches every market,
+        # and no other market opens that bank (ChainLink refuses it there).
+        environment.pop('TC_TERM_UNIFIED_WORM_VM_OPEN', None)
+    if unified:
+        # The engine's sizes and commitment form (contract 14.9) the driver's readback and the replay take: the bundle's
+        # profile names them when they are not the contract's defaults (8 sections, 256 entries, u2).
+        for key in ('TC_TERM_UNIFIED_SECTIONS', 'TC_TERM_UNIFIED_DIRECTORY', 'TC_TERM_UNIFIED_FUTURE_SLOTS',
+                    'TC_TERM_UNIFIED_FORM', 'TC_TERM_UNIFIED_SPOT_HOUSE'):
+            if profile.get('environment', {}).get(key):
+                environment[key] = profile['environment'][key]
     if getattr(args,'market_transfer',None):
         if args.fake_chain:
             environment['TC_TERM_ROW_PROOFS'] = '1'
@@ -175,6 +261,8 @@ def market_environment(args, bundle, market_id):
         raise ValueError('--market-transfer and the bundle profile must agree')
     if not args.settle_positions:
         environment['TC_SERVICE_OPENING'] = '1'
+    elif environment.get('TC_TERM_RANGES') == '1':
+        raise ValueError('capped range terms require a carried service opening')
     # v12 takes the market at run time (TC_TERM_MARKET_ID), but only a 100k-scale build exports the kernels
     # that set it: there one bundle serves every market. The service's 1,024-account builds name their
     # market at build time (TC_SERVICE_MARKET, build-markets.sh), so nothing is set for them.
@@ -187,6 +275,9 @@ def market_environment(args, bundle, market_id):
     row_proofs = (not args.no_certificates and not getattr(args, 'no_row_proofs', False) and
                   environment.get('TC_TERM_ROW_PROOFS') == '1')
     environment['TC_TERM_ROW_PROOFS'] = '1' if row_proofs else '0'
+    if args.profile and PROFILE.get('build', {}).get('TC_RELIST') == '1' and not environment.get('TC_TERM_RELIST'):
+        # A fleet-wide proposal belongs only to the futures bundle that can sign it.
+        environment['TC_TERM_RELIST_JSON'] = ''
     return environment, profile, root
 
 
@@ -244,6 +335,20 @@ def apply_profile(profile, environment):
     environment.update(profile['environment'])
 
 
+def bundle_cuda_arch(root):
+    """The chip a bundle was built for: its build-production.sh marker's cuda_arch (None without a bundle or marker)."""
+    if not root:
+        return None
+    for marker in sorted(Path(root).glob('production*.json')):
+        try:
+            arch = json.loads(marker.read_text()).get('cuda_arch')
+        except (OSError, ValueError, AttributeError):
+            continue
+        if arch:
+            return arch
+    return None
+
+
 def environment_refusals(profile, environment, root=None):
     """What the profile refuses in a market's final environment: any switch named TEST, BENCH, FAULT or MUTANT that
     its table does not keep (or turn off) at exactly that value, a table switch at another value, its own
@@ -251,6 +356,8 @@ def environment_refusals(profile, environment, root=None):
     the bundle's own."""
     out = []
     table = profile['switches']
+    if environment.get('TC_TERM_RANGES') == '1' and profile['build'].get('TC_RANGES') != '1':
+        out.append('TC_TERM_RANGES=1 requires a futures profile built with TC_RANGES=1')
     for name, value in sorted(environment.items()):
         row = table.get(name)
         if TEST_NAME.search(name) and (row is None or row['decision'] not in ('keep', 'off')):
@@ -265,7 +372,9 @@ def environment_refusals(profile, environment, root=None):
         if name in at_most and environment.get(name) != value:
             # A per-role list a smaller card may lower (profiles/production.json "per_card_at_most"): the same
             # length, each role between the rule's min and the pinned count.
-            low = int(at_most[name]['min'])
+            # `min_by_arch`: a lower floor for a bundle built for a smaller card's chip (its marker's cuda_arch), e.g.
+            # the RTX 3060 build (sm_86, 28 compute units). The 4080S build (sm_89) is the base and keeps `min`.
+            low = int(at_most[name].get('min_by_arch', {}).get(bundle_cuda_arch(root), at_most[name]['min']))
             pinned, got = value.split(','), (environment.get(name) or '').split(',')
             try:
                 fits = len(got) == len(pinned) and all(low <= int(g) <= int(p) for g, p in zip(got, pinned))
@@ -295,6 +404,20 @@ def environment_refusals(profile, environment, root=None):
         for name in ('TC_TERM_WORM_VM_WATCH', 'TC_TERM_WORM_VM_TIMING'):
             if environment.get(name, '0') != '0':
                 out.append(f'{name} is for TEST runs (the profile\'s worm_vm_on "never")')
+    # The engine's worm on a unified chain (profiles/production-credit-vm-unified-house-worm.json "unified_worm_on"): the
+    # fresh bank's opening in its own form (market;units[;params]), never the futures one.
+    for name in profile.get('unified_worm_on', {}).get('environment_set', []):
+        if not environment.get(name):
+            out.append(f'{name} must be set (the engine bank\'s opening: --set {name}=market;units[;params])')
+        else:
+            try:
+                WormVm.unified(environment[name])
+            except ValueError as error:
+                out.append(f'{name}: {error}')
+    if profile.get('unified_worm_on'):
+        for name in ('TC_TERM_WORM_VM_OPEN', 'TC_TERM_WORM_VM_WATCH', 'TC_TERM_WORM_VM_TIMING'):
+            if environment.get(name, '0') not in ('0', ''):
+                out.append(f'{name} is not this profile\'s (its unified_worm_on "never")')
     # No disk on the path (profiles/production.json "nodisk"): run-time settings that must be on, at any value.
     for name in profile.get('nodisk', {}).get('positive', {}):
         try:
@@ -329,6 +452,8 @@ def bundle_refusals(profile, bundle):
     built = json.loads(marker.read_text())
     out = [f'{bundle}: built with {k}={built.get("build", {}).get(k)}, the profile has {v}'
            for k, v in profile['build'].items() if built.get('build', {}).get(k) != v]
+    if profile['build'].get('TC_RELIST') == '1' and built.get('build', {}).get('TC_COMPACT_STACK') == '1':
+        out.append(f'{bundle}: rebuild the relist bundle with TC_COMPACT_STACK off')
     sums = bundle / 'SHA256SUMS'
     if not sums.exists():
         return out + [f'{bundle}: no SHA256SUMS']
@@ -455,7 +580,9 @@ class Chain(ChainLink, ChainTerms):
         self.symbol, self.market_id, self.key = symbol, market_id, f'l1-{market_id}'
         # The product and quarter the symbol names (market_name): the oracle definition, the API's productId and
         # label, the credit pool and the bridge treat RAMX-27Q1 as RAMX's 2027-Q1 contract.
-        self.product, self.quarter = market_name(symbol)
+        self.product, period = market_name(symbol)
+        self.quarter = None if period == 'weekly' else period
+        self.weekly = symbol in getattr(args, 'weekly_markets', ())
         self.bundle, self.devices, self.client_port = bundle, devices, client_port
         self.root = hub.root / 'markets' / symbol
         self.root.mkdir(parents=True, exist_ok=True)
@@ -463,12 +590,29 @@ class Chain(ChainLink, ChainTerms):
         self.term = None
         # The chain's terms: its newest term's (every term carries its chain's), genesis.TERMS for a market with no term.
         newest = self.newest_manifest()
+        if self.weekly and newest and not newest.get('relist'):
+            raise SystemExit(f'{symbol}: configured schedule differs from the existing chain')
+        self.weekly_manifest = newest if self.weekly else None
         self.terms = list(newest['terms'] if newest else G.TERMS)
         # The AMBA/USDC spot market (service_spot.py): declared with `:spot`, its chain's manifests carry `spot`; a chain
         # is one kind for good (a spot export is no futures opening, nor the other way).
         self.spot = symbol in getattr(args, 'spot_markets', ())
+        # A unified chain (service_unified.py; contract 14): one chain, every market a section. At step A its own
+        # section (the declared id) is a spot section, so the API serves it with the spot views (self.spot), its
+        # balances read from the one row; it imports no oracle, credit or mark rows and runs no worm.
+        self.unified = symbol in getattr(args, 'unified_markets', ())
+        adopted = self.unified and newest is not None and newest.get('spot') and self.adoption_pending()
+        if newest is not None and bool(newest.get('unified')) != self.unified and not adopted:
+            kinds = ('a single market\'s', 'a unified')
+            raise SystemExit(f'{symbol}: the chain is {kinds[bool(newest.get("unified"))]} chain; --market '
+                             f'{"declares it unified" if self.unified else "needs :unified after its port"}')
+        if self.unified:
+            self.spot = True
+            self.sections = None          # SectionFeed, made once the hub's state root is known (below)
         self.spot_centre = (getattr(args, 'spot_centre', None) or {}).get(symbol)
-        if newest is not None and bool(newest.get('spot')) != self.spot:
+        self.spot_house_root = (getattr(args, 'spot_house_roots', None) or {}).get(symbol)   # spot_house.SpotHouse.keyed
+        self.spot_terminal = symbol in (getattr(args, 'spot_terminal', None) or ())
+        if newest is not None and not self.unified and bool(newest.get('spot')) != self.spot:
             raise SystemExit(f'{symbol}: the chain is a {"spot" if newest.get("spot") else "futures"} market\'s; '
                              f'--market {"declares it spot" if self.spot else "needs :spot after its port"}')
         if self.spot and newest is None and self.spot_centre is None:
@@ -498,7 +642,12 @@ class Chain(ChainLink, ChainTerms):
         path = self.root / 'rotated.json'
         self.rotated = json.loads(path.read_text()) if path.exists() else []
         self.pending_rotation = None
-        given = self.bundle_setup(args, symbol, market_id, bundle, PROFILE_SPOT if self.spot else PROFILE)
+        self.session_geometry = {}
+        profile_doc = None
+        if args.profile:
+            spec = next(m for m in args.market if m[1] == market_id)
+            profile_doc = market_spec_profile(args, spec)
+        given = self.bundle_setup(args, symbol, market_id, bundle, profile_doc)
         # Shared USDC (the shared-USDC spec): a term runs the bundle of its opening's format (the transfer
         # section or not: the bundle's TC_TERM_MARKET_TRANSFER), so a fleet that activates names both: the base bundle
         # (--market; it signs the activation at a term end) and the transfer bundle (--transfer-bundle), which every
@@ -506,12 +655,33 @@ class Chain(ChainLink, ChainTerms):
         self.formats = {given[1].get('TC_TERM_MARKET_TRANSFER') == '1': given}
         # A spot chain's transfer-format terms run its own transfer bundle (TC_SPOT x TC_MARKET_TRANSFER,
         # --spot-transfer-bundle), never the futures one.
-        transfer_bundle = getattr(args, 'spot_transfer_bundle' if self.spot else 'transfer_bundle', None)
-        if transfer_bundle:
-            self.formats[True] = self.bundle_setup(args, symbol, market_id, transfer_bundle,
-                                                   PROFILE_SPOT_TRANSFER if self.spot else PROFILE_TRANSFER)
+        # A weekly market's, its own re-listing transfer build (--weekly-transfer-bundle) when given. A unified chain is one
+        # chain: no transfer-format terms (service_unified.py).
+        transfer_bundle = successor_bundle(args, next(m for m in args.market if m[1] == market_id))
+        if transfer_bundle and True not in self.formats and symbol not in args.transfer_hold and not self.unified:
+            if self.spot:
+                profile = PROFILE_SPOT_TRANSFER
+            elif self.weekly and PROFILE_WEEKLY_TRANSFER is not None:
+                profile = PROFILE_WEEKLY_TRANSFER
+            else:
+                profile = futures_bundle_profile(PROFILE_TRANSFER, transfer_bundle)
+            self.formats[True] = self.bundle_setup(args, symbol, market_id, transfer_bundle, profile)
         _, environment, self.cubin, self.bridge = given
+        if self.weekly and not args.fake_chain and any(
+                form[1].get('TC_TERM_RELIST') != '1' for form in self.formats.values()):
+            raise SystemExit('AMBA-WK requires a TC_RELIST futures bundle')
         self.environment = environment
+        if self.unified:
+            import service_unified as SU
+            self.sections = SU.SectionFeed(self, hub.root / 'sections')
+            for key in ('TC_TERM_UNIFIED_SECTIONS', 'TC_TERM_UNIFIED_DIRECTORY', 'TC_TERM_UNIFIED_FUTURE_SLOTS',
+                    'TC_TERM_UNIFIED_FORM', 'TC_TERM_UNIFIED_SPOT_HOUSE'):
+                if environment.get(key):
+                    os.environ[key] = environment[key]   # the replay's engine sizes, form and spot house (unified_state)
+            if symbol in getattr(args, 'spot_house_symbols', {}) and environment.get('TC_TERM_UNIFIED_SPOT_HOUSE') != '1':
+                raise SystemExit(f'--spot-house {symbol}: the chain\'s bundle is not a TC_UNIFIED_SPOT_HOUSE build (its '
+                                 'profile.json environment has no TC_TERM_UNIFIED_SPOT_HOUSE=1)')
+        self.ranges = not self.spot and environment.get('TC_TERM_RANGES') == '1'
         self.ring = int(environment.get('TC_TERM_RANGE_RING', '0') or 0)
         # The bundle's book size (pinned/build.sh records TC_MARKET_ORDERS when it is not 4,096): the replay's capacity.
         if environment.get('TC_MARKET_ORDERS'):
@@ -522,12 +692,21 @@ class Chain(ChainLink, ChainTerms):
         if getattr(args, 'oracle', None) and not self.spot:      # a spot market never settles: no oracle
             try:
                 boards = OG.board_files(args.oracle_boards) if getattr(args, 'oracle_boards', None) else None
-                definition = OG.definitions(args.oracle, [(symbol, market_id, self.product, self.quarter)],
-                                            self.terms, hub.oracle_test, live=bool(getattr(args, 'oracle_feed', None)),
-                                            boards=boards)[symbol]
+                if self.weekly:
+                    definition = OG.weekly_definition(args.oracle, boards, hub.spot_clock)
+                    board = json.loads((args.oracle / definition['board']).read_bytes())
+                    self.challenge_s = board['params']['challengeWindowSecs']
+                    self.spot_source = board['sources'][0]['fetch']
+                    self.spot_key = board['sources'][0]['key']
+                else:
+                    definition = OG.definitions(args.oracle, [(symbol, market_id, self.product, self.quarter)],
+                                                self.terms, hub.oracle_test, live=bool(args.oracle_feed),
+                                                boards=boards)[symbol]
             except OG.TermsMismatch as error:
                 raise SystemExit(f'{symbol}: {error}') from None
             self.oracle = OG.ChainOracle(self, args.oracle, args.oracle_service, definition, self.shared_falcon)
+        if self.weekly and newest:
+            WK.select(self, newest['relist'])
         self.house = None
         if args.house_worm is not None and not self.spot:     # the worm quotes futures rows (TC_SPOT refuses it)
             from house_worm import HouseWorm, OnChain
@@ -564,6 +743,23 @@ class Chain(ChainLink, ChainTerms):
                 WormVm(self.worm_vm_spec)
             except ValueError as error:
                 raise SystemExit(f'{symbol}: TC_TERM_WORM_VM_OPEN: {error}') from None
+        # A unified chain's engine bank (--unified-worm; docs/worm.md 6.8, stage 3):
+        # TC_TERM_UNIFIED_WORM_VM_OPEN, bound to the chain's own section (its leader's TICK rows name that market).
+        unified_spec = environment.get('TC_TERM_UNIFIED_WORM_VM_OPEN') or None
+        if unified_spec:
+            if not self.unified or self.worm_vm_spec:
+                raise SystemExit(f'{symbol}: TC_TERM_UNIFIED_WORM_VM_OPEN is a unified chain\'s opening, alone')
+            try:
+                vm = WormVm.unified(unified_spec)
+            except ValueError as error:
+                raise SystemExit(f'{symbol}: TC_TERM_UNIFIED_WORM_VM_OPEN: {error}') from None
+            if vm.unified_market != market_id:
+                raise SystemExit(f'{symbol}: TC_TERM_UNIFIED_WORM_VM_OPEN binds the bank to section {vm.unified_market}; '
+                                 f'the chain\'s TICK rows name its own market {market_id}')
+            self.worm_vm_spec = unified_spec
+        elif self.unified and self.worm_vm_spec:
+            raise SystemExit(f'{symbol}: a unified chain opens its bank from TC_TERM_UNIFIED_WORM_VM_OPEN '
+                             '(market;units[;params]), not TC_TERM_WORM_VM_OPEN')
         # Production validator keys (docs/keys-and-identity.md): each validator's key holder makes its keys
         # and keeps them in memory only; the genesis takes their public keys and grants, and each term's drivers
         # take the secrets from their holders (TC_VALIDATOR_KEYS). This process asks for nothing secret.
@@ -579,7 +775,7 @@ class Chain(ChainLink, ChainTerms):
 
     def bundle_setup(self, args, symbol, market_id, bundle, profile_doc):
         """One bundle's endpoint switches and programs: (bundle, environment, cubin, bridge library)."""
-        environment, profile, root = market_environment(args, bundle, market_id)
+        environment, profile, root = market_environment(args, bundle, market_id, profile_doc)
         # The range ring (docs/runtime.md): --range-ring R, or TC_TERM_RANGE_RING from the profile,
         # an overlay or --set. The term configures exactly R ranges (the bootstrap and R - 1 spares) and reuses
         # them; --spares does not apply.
@@ -601,6 +797,10 @@ class Chain(ChainLink, ChainTerms):
                                                MH.Roster.load(args.roster).market(market_id).has_relay())
             if refusals:
                 raise SystemExit(f'{symbol}: the {profile_doc["profile"]} profile refuses this environment: ' + '; '.join(refusals))
+            transfer = environment.get('TC_TERM_MARKET_TRANSFER') == '1'
+            build = profile_doc['build']
+            self.session_geometry[transfer] = dict(image_sessions=int(build['TC_TRAFFIC_SESSIONS']),
+                                                   falcon_key_pool=int(build.get('TC_FALCON_KEY_POOL', 16384)))
         command = [c.replace('/CORE_B_BUNDLE', root) for c in profile['command']]
         return bundle, environment, Path(command[3]), Path(command[4])
 
@@ -609,6 +809,17 @@ class Chain(ChainLink, ChainTerms):
             number, opening, previous, anchor, mark, link = self.resume_point()
         except StateMismatch as mismatch:
             return self.halt(mismatch)
+        weekly = getattr(self, 'weekly', False)
+        if weekly and not opening.get('relist'):
+            while not self.hub.stop.is_set():
+                try:
+                    ref = WK.reference(self, 1)
+                    if ref:
+                        opening['relist'] = ref['contract']
+                        break
+                except (ValueError, OSError) as error:
+                    self.log('weekly-spot-unavailable', error=str(error))
+                self.hub.stop.wait(1)
         while not self.hub.stop.is_set():
             try:
                 self.start_term(number, opening, previous, anchor, mark, link)
@@ -620,6 +831,13 @@ class Chain(ChainLink, ChainTerms):
                     if self.rollover_wanted.wait(0.5):
                         self.rollover_wanted.clear()
                         break
+                    if weekly:
+                        try:
+                            if WK.propose(self):
+                                reason = 'weekly-relist'
+                                break
+                        except (ValueError, OSError) as error:
+                            self.log('weekly-spot-unavailable', error=str(error))
                     if self.term.absent and self.validator_keys and time.monotonic() >= rejoin_at:
                         # A validator sits this term out: once its key holder is back and the next set names it, the
                         # term ends (at the leader's close, a range boundary, as any rollover) so the next has all.
@@ -652,10 +870,12 @@ QUARTER_SYMBOL = re.compile(r'^([A-Z][A-Z0-9]*)-([0-9]{2})Q([1-4])$')
 
 
 def market_name(symbol):
-    """(product, quarter) a market's symbol names. `PRODUCT-YYQn` (RAMX-27Q1) is one quarter's contract: product RAMX,
+    """The product and period a market names. AMBA-WK is weekly. PRODUCT-YYQn is one quarter's contract: product RAMX,
     quarter 2027-Q1 (each card market settles once, so every quarter is a market chain of its own, as Solana listed
     "RAMX Q1 27"); any other symbol (RAMX, the form every market had before 9 December 2026) is its own product, its
     quarter the oracle definition's (oracle_gateway.definitions)."""
+    if symbol.upper() == 'AMBA-WK':
+        return 'AMBA', 'weekly'
     m = QUARTER_SYMBOL.match(symbol.upper())
     if not m:
         return symbol.upper(), None
@@ -664,23 +884,30 @@ def market_name(symbol):
 
 class MarketSpec(tuple):
     """--market's (symbol, id, bundle, devices, client port), unpacked as five; `spot` when it names the AMBA/USDC
-    spot market (service_spot.py)."""
-    spot = False
+    spot market (service_spot.py); `unified` when it names a unified chain (service_unified.py)."""
+    spot = weekly = False
+    unified = False
 
 
 def parse_market(text):
     """SYMBOL=ID:BUNDLE:DEVICES:CLIENT_PORT, e.g. NANDX=2:SERVICE_DIR/bundle-m2:1,2,3,0:9312, or one quarter's contract
     RAMX-27Q1=3:SERVICE_DIR/bundle-m3:0,1,2,3:9412 (market_name); `:spot` after the port names a spot market
     (AMBA=ID:SERVICE_DIR/bundle-mID:0,1,2,3:9314:spot, ID a market id no chain has used:
-    docs/markets.md, service_spot.py)."""
+    docs/markets.md, service_spot.py); `:unified` a unified chain
+    (AMBA=ID:SERVICE_DIR/bundle-u:0,1,2,3:9314:unified: ID the chain's MARKET and its first section's market id, a spot
+    section whose grid --spot-centre places; the unified contract 14, service_unified.py)."""
     symbol, _, rest = text.partition('=')
     parts = rest.split(':')
     kind = parts.pop() if len(parts) == 5 else None
-    if kind not in (None, 'spot'):
-        raise ValueError(f'--market {text}: the kind after the port is spot (or none: a futures market)')
+    if kind not in (None, 'spot', 'weekly', 'unified'):
+        raise ValueError(f'--market {text}: the kind after the port is spot, weekly or unified, or omitted')
     market_id, bundle, devices, port = parts
     spec = MarketSpec((symbol.upper(), int(market_id), Path(bundle), devices, int(port)))
+    spec.weekly = kind == 'weekly'
+    if spec.weekly != (symbol.upper() == 'AMBA-WK') or (spec.weekly and int(market_id) != 6):
+        raise ValueError('the AMBA weekly chain is AMBA-WK=6 with :weekly')
     spec.spot = kind == 'spot'
+    spec.unified = kind == 'unified'
     return spec
 
 
@@ -726,6 +953,9 @@ def main():
     ap.add_argument('--restart-pause', type=float, default=5)
     ap.add_argument('--settle-positions', action='store_true',
                     help='for a sink built without TC_SERVICE_OPENING: settle positions at the last price at a term end')
+    G.range_arguments(ap)
+    ap.add_argument('--shared-card-host', action='store_true',
+                    help='run local market endpoints in one CUDA context per physical card')
     ap.add_argument('--fake-chain', action='store_true', help='TEST: fake_chain.py stands in for the cards')
     ap.add_argument('--roster', type=Path,
                     help='validators on separate hosts (pinned/bundle/driver/multihost.py; docs/runtime.md): '
@@ -876,6 +1106,17 @@ def main():
                          '(TC_TERM_CREDIT_RING), the credit imports; the house worm is the credit owner. Needs a TC_CREDIT '
                          'bundle, --credit-svc, --oracle (the markets\' expiries) and --house-worm with --house-worm-chain')
     ap.add_argument('--credit-svc', type=Path, metavar='BIN', help='tensor-credit-svc (tensor/model)')
+    ap.add_argument('--spot-house', action='append', default=[], metavar='SYMBOL=ACCOUNT',
+                    help='the operator\'s market maker on unified chain SYMBOL\'s spot section (spot_house.py; the unified '
+                         'contract section 21): account ACCOUNT gets the AMBA-backed USDC '
+                         'line from the --credit pool (its equal share) and a quoting target that follows the Meteora '
+                         'samples (--credit-price-feed, then every spot_house.SAMPLE_S seconds). Needs --credit, '
+                         '--credit-svc and a TC_UNIFIED_SPOT_HOUSE bundle; users get nothing new')
+    ap.add_argument('--unified-worm', action='store_true',
+                    help='the engine\'s worm on the unified chain\'s spot section (docs/worm.md '
+                         '6.8): its bundle is profiles/P-unified-house-worm.json\'s (TC_UNIFIED_WORM_VM with '
+                         'TC_WORM_VM), the bank opened from --set TC_TERM_UNIFIED_WORM_VM_OPEN=market;units[;params] '
+                         '(the market the chain\'s own id) at the first worm-on term and carried after. Needs --spot-house')
     ap.add_argument('--mark', type=Path, metavar='DIR',
                     help='the oracle mark (mark_feed.py): the worm guard\'s reference (a two-sided book moves it one tick) '
                          'Each market\'s index value from DIR/m{MARKET}/index.json '
@@ -895,15 +1136,31 @@ def main():
                          'genesis gets price_feed=meteora')
     ap.add_argument('--credit-feed-s', type=float, default=120.0, metavar='S',
                     help='seconds between price samples (60 to 300; default 120)')
+    ap.add_argument('--credit-line-share', type=int, metavar='BPS',
+                    help='the share of the pool\'s capacity its lines lend, in bps (1 to 10000; credit.rs '
+                         'Event::LineShare): a `line_share` line at start when the log\'s differs. The rest is headroom '
+                         'that lets unstakes pay through a small dip in the AMBA price (default: the log\'s; none: all)')
     ap.add_argument('--credit-claims', metavar='PROGRAM[@RPC]',
                     help='read the carryover program\'s claims read-only (bridge_solana.ClaimsReader), where the gateway '
                          'runs no bridge of its own: each claim\'s staked part moves in the pool (RPC default: '
                          '--credit-price-feed\'s)')
+    ap.add_argument('--weekly-transfer-bundle', type=Path,
+                    default=os.environ.get('L1SVC_WEEKLY_TRANSFER_BUNDLE') or None, metavar='DIR',
+                    help="with --market-transfer: the weekly market's (AMBA-WK's) own transfer bundle, a re-listing "
+                         "build with TC_MARKET_TRANSFER=1, which its transfer-format terms run while every other futures "
+                         "market keeps --transfer-bundle (a fleet whose futures run non-relisting builds); with --profile "
+                         "P it is checked against the weekly market's profile's -transfer half")
     ap.add_argument('--spot-transfer-bundle', type=Path, default=os.environ.get('L1SVC_SPOT_TRANSFER_BUNDLE') or None,
                     metavar='DIR',
                     help="with --market-transfer: the spot market's bundle built with TC_MARKET_TRANSFER=1, which every "
                          "term of the spot chain with the transfer section runs (its base bundle runs the base-format "
                          "terms and signs the activation); checked against profiles/P-spot-transfer.json")
+    ap.add_argument('--spot-terminal', action='append', default=[], metavar='SYMBOL',
+                    help="end the spot market's current term terminal (the unified contract "
+                         "16.2, 16.6): its validators sign the adoption digest (TC_TERM_SPOT_TERMINAL=1; the bundle is "
+                         "a TC_SPOT_TERMINAL one, checked against profiles/P-spot-terminal.json), the gateway writes the "
+                         "unified chain's adoption opening and halts the market (adopted); restart with SYMBOL declared "
+                         ":unified to open it")
     ap.add_argument('--spot-centre', action='append', default=[], metavar='[SYMBOL=]USDC_PER_AMBA',
                     help="a spot market's first grid centre (docs/markets.md; the "
                          "opener's placement, read once by whoever opens the market or set by the owner: never a feed), "
@@ -929,13 +1186,38 @@ def main():
     args.transfer_hold = [h.upper() for h in args.transfer_hold or ()]
     # The AMBA/USDC spot market (service_spot.py): its own engine build (TC_SPOT) with no settlement, credit line, oracle,
     # worm or transfer section; its first term's grid from --spot-centre.
+    # AMBA-WK lists from AMBA's spot index (service_api.spot_window): AMBA=5 a spot chain, or a unified chain whose own
+    # section is AMBA's spot section (path F: its Chain serves the spot views, its fills carry the section's cost).
+    args.weekly_markets = {m[0] for m in args.market if m.weekly}
+    if args.weekly_markets and (not args.oracle_boards or not args.oracle or
+                                not any((m.spot or m.unified) and m[:2] == ('AMBA', 5) for m in args.market)):
+        ap.error('AMBA-WK needs AMBA market 5 (spot, or unified with its spot section), --oracle and --oracle-boards')
     args.spot_markets = {m[0] for m in args.market if getattr(m, 'spot', False)}
+    # A unified chain (service_unified.py; contract 14): one engine, every market a section; its first opening's spot
+    # section takes its grid from --spot-centre as a spot chain's first term does.
+    args.unified_markets = {m[0] for m in args.market if getattr(m, 'unified', False)}
     try:
-        args.spot_centre = spot_centres(args.spot_centre, sorted(args.spot_markets))
+        args.spot_centre = spot_centres(args.spot_centre, sorted(args.spot_markets | args.unified_markets))
     except (ValueError, ArithmeticError) as error:
         ap.error(str(error))
-    if set(args.spot_centre) - args.spot_markets:
+    if set(args.spot_centre) - args.spot_markets - args.unified_markets:
         ap.error(f'--spot-centre names no spot market: {sorted(set(args.spot_centre) - args.spot_markets)}')
+    if args.unified_markets:
+        if args.roster:
+            ap.error('a unified chain\'s section rows are this gateway\'s TEST sequencer (service_unified.SectionFeed): '
+                     'not with --roster')
+        if args.settle_positions:
+            ap.error('a unified chain carries its rows and sections: not with --settle-positions')
+        if args.bridge and args.bridge_mode != 'validators':
+            ap.error("a unified chain's bridge is the validators' (--bridge-mode validators)")
+        if args.market_transfer and set(args.unified_markets) - set(h.upper() for h in args.transfer_hold or ()):
+            ap.error('a unified chain is outside the transfer registry (one chain moves USDC by MOVE): name it in '
+                     '--transfer-hold')
+    args.spot_terminal = [t.upper() for t in args.spot_terminal or ()]
+    if set(args.spot_terminal) - args.spot_markets:
+        ap.error(f'--spot-terminal names no spot market: {sorted(set(args.spot_terminal) - args.spot_markets)}')
+    if set(args.spot_terminal) - set(args.transfer_hold) and args.market_transfer:
+        ap.error('--spot-terminal: step A adopts a held spot chain (--transfer-hold it)')
     if args.spot_markets:
         if args.settle_positions:
             ap.error('a spot market carries its rows and book: not with --settle-positions')
@@ -944,6 +1226,8 @@ def main():
                      'list moves USDC into futures markets only')
     if getattr(args, 'spot_transfer_bundle', None) and not (args.market_transfer and args.spot_markets):
         ap.error('--spot-transfer-bundle needs --market-transfer and a spot market')
+    if args.weekly_transfer_bundle and not (args.market_transfer and args.weekly_markets):
+        ap.error('--weekly-transfer-bundle needs --market-transfer and a weekly market')
     if set(args.transfer_hold) - set(symbols):
         ap.error(f'--transfer-hold names no --market: {sorted(set(args.transfer_hold) - set(symbols))}')
     if args.roster:
@@ -988,9 +1272,32 @@ def main():
         ap.error('--oracle-mark needs the worm mark (op 5 in the replay and the bundle)')
     if args.oracle_test and not args.oracle:
         ap.error('--oracle-test needs --oracle')
-    if args.credit and not (args.credit_svc and args.oracle and args.house_worm is not None and args.house_worm_chain):
+    # The spot house (spot_house.py): its chain a unified one, its account the configured one.
+    import spot_house as SH  # noqa: PLC0415
+    try:
+        args.spot_house_symbols = dict(SH.parse_spec(item) for item in args.spot_house)
+        args.spot_house_roots = {SH.parse_spec(item)[0]: SH.spec_root(item) for item in args.spot_house}
+    except ValueError as error:
+        ap.error(str(error))
+    if not args.test_recipe_roots and any(root is None for root in args.spot_house_roots.values()):
+        # Production roots: the house's slot is keyless until its OPEN, which any key funding it first could make.
+        ap.error('--spot-house with production roots: SYMBOL=ACCOUNT:ROOT (the house key\'s root hash pinned)')
+    unified_ids = {m[0]: m[1] for m in args.market if getattr(m, 'unified', False)}
+    if set(args.spot_house_symbols) - set(unified_ids):
+        ap.error(f'--spot-house names a unified chain (SYMBOL=ID:BUNDLE:DEVICES:PORT:unified): '
+                 f'{sorted(set(args.spot_house_symbols) - set(unified_ids))}')
+    args.spot_house_ids = {unified_ids[s] for s in args.spot_house_symbols}
+    if args.spot_house and not (args.credit and args.credit_svc):
+        ap.error('--spot-house needs --credit DIR and --credit-svc (the pool that backs its line, its services)')
+    if args.unified_worm and not args.spot_house:
+        ap.error('--unified-worm needs --spot-house (the engine\'s worm is the spot house build\'s: TC_UNIFIED_WORM_VM)')
+    futures_markets = [m for m in args.market if not getattr(m, 'spot', False) and not getattr(m, 'unified', False)]
+    if args.credit and futures_markets and not (args.credit_svc and args.oracle and args.house_worm is not None and
+                                                args.house_worm_chain):
         ap.error('--credit needs --credit-svc (tensor-credit-svc), --oracle (the markets\' expiries) and --house-worm '
                  'ACCOUNT --house-worm-chain (the credit owner quotes through WORM_PLACE only)')
+    if args.credit and not futures_markets and not args.spot_house:
+        ap.error('--credit backs a futures market or a --spot-house')
     if args.credit_test and not args.credit:
         ap.error('--credit-test needs --credit')
     if args.mark_test and not args.mark:
@@ -1000,8 +1307,12 @@ def main():
                  'hosts read the index themselves, mark_feed.py)')
     if (args.credit_stakes or args.credit_price_feed or args.credit_claims) and not args.credit:
         ap.error('--credit-stakes, --credit-price-feed and --credit-claims need --credit')
-    if args.credit_price_feed and not 60 <= args.credit_feed_s <= 300:
+    if args.spot_house:
+        args.credit_feed_s = SH.SAMPLE_S          # the house's target follows each sample (contract 21.8)
+    elif args.credit_price_feed and not 60 <= args.credit_feed_s <= 300:
         ap.error('--credit-feed-s is 60 to 300')
+    if args.credit_line_share is not None and not (args.credit and 1 <= args.credit_line_share <= 10_000):
+        ap.error('--credit-line-share is 1 to 10000 bps and needs --credit')
     if args.open_from is not None and args.settle_positions:
         ap.error('--open-from needs the carried opening (a sink with TC_SERVICE_OPENING, not --settle-positions)')
     G.KEYLESS_FROM = args.open_from
@@ -1020,25 +1331,24 @@ def main():
         if args.no_row_proofs or not args.backed:
             ap.error('--market-transfer needs row proofs and a backed market')
         if not args.fake_chain:
-            def transfer_format(bundle):
-                return json.loads((Path(bundle) / 'profile.json').read_text())['environment'].get('TC_TERM_MARKET_TRANSFER') == '1'
             if args.transfer_bundle and not transfer_format(args.transfer_bundle):
                 ap.error(f'--transfer-bundle {args.transfer_bundle}: not a TC_MARKET_TRANSFER=1 bundle')
             if args.spot_transfer_bundle and not transfer_format(args.spot_transfer_bundle):
                 ap.error(f'--spot-transfer-bundle {args.spot_transfer_bundle}: not a TC_MARKET_TRANSFER=1 bundle')
-            futures = [m for m in args.market if not getattr(m, 'spot', False)]
+            if args.weekly_transfer_bundle and not transfer_format(args.weekly_transfer_bundle):
+                ap.error(f'--weekly-transfer-bundle {args.weekly_transfer_bundle}: not a TC_MARKET_TRANSFER=1 bundle')
+            futures = [m for m in args.market if not m.spot and m[0] not in args.transfer_hold]
             spots = [m for m in args.market if getattr(m, 'spot', False) and m[0] not in args.transfer_hold]
-            if (not args.transfer_bundle and not all(transfer_format(m[2]) for m in futures)) or (
-                    not args.spot_transfer_bundle and not all(transfer_format(m[2]) for m in spots)):
+            if any(not transfer_format(m[2]) and not successor_bundle(args, m) for m in futures + spots):
                 # A base bundle runs only a term without the transfer section; the activation's next term needs the
                 # transfer bundle, or the market would fail every next term.
                 ap.error('--market-transfer with a base bundle needs --transfer-bundle (the TC_MARKET_TRANSFER=1 bundle; '
-                         'a spot market\'s: --spot-transfer-bundle)')
+                         'a spot market\'s: --spot-transfer-bundle; a weekly market\'s own: --weekly-transfer-bundle)')
             # The registry fits the transfer bundles' allocation (pinned/build.sh MAX_TRANSFER_MARKETS, profile.json
             # max_transfer_markets): their sinks refuse a larger one at the opening; refuse it here, before any term.
             peers = len(BV.parse_group(args.market_transfer.read_bytes())['peers'])
-            used = ([args.transfer_bundle] if args.transfer_bundle else [m[2] for m in futures]) + (
-                [args.spot_transfer_bundle] if args.spot_transfer_bundle else [m[2] for m in spots])
+            used = {m[2] for m in futures + spots if transfer_format(m[2])}
+            used.update(b for b in (args.transfer_bundle, args.spot_transfer_bundle, args.weekly_transfer_bundle) if b)
             for bundle in used:
                 capacity = json.loads((Path(bundle) / 'profile.json').read_text()).get('max_transfer_markets')
                 if not isinstance(capacity, int) or capacity < peers:
@@ -1074,51 +1384,126 @@ def main():
     if args.test_faucet and args.settle_positions:
         ap.error('--test-faucet needs the opening economics (a sink with TC_SERVICE_OPENING, not --settle-positions)')
     if args.profile:
-        global PROFILE, PROFILE_TRANSFER, PROFILE_SPOT, PROFILE_SPOT_TRANSFER
+        global PROFILE, PROFILE_BASE, PROFILE_TRANSFER, PROFILE_SPOT, PROFILE_SPOT_TRANSFER, PROFILE_WEEKLY, \
+            PROFILE_WEEKLY_TRANSFER, PROFILE_UNIFIED, PROFILE_SPOT_TERMINAL
         PROFILE = json.loads((PROFILES / f'{args.profile}.json').read_text())
         refusals = service_refusals(PROFILE, args)
-        # A spot market under a transfer profile (P-transfer: the activated fleet, every futures bundle a transfer
-        # one): held (--transfer-hold), as at launch, it runs the base format, so its bundle is the base profile's spot
-        # half (P-spot.json); not held, it is a transfer bundle (P-spot-transfer.json). Under a base profile its
-        # bundle is P-spot.json's, and --spot-transfer-bundle P-spot-transfer.json's.
-        base = args.profile[:-len('-transfer')] if args.profile.endswith('-transfer') else args.profile
-        spot_transfer = {m[2] for m in args.market if getattr(m, 'spot', False) and base != args.profile and
-                         m[0] not in args.transfer_hold}
+        # A transfer fleet may stage a held or activating market on the matching base profile.
+        base = args.profile.removesuffix('-transfer')
+        PROFILE_BASE = None
+        if base != args.profile:
+            path = PROFILES / f'{base}.json'
+            if not path.is_file():
+                ap.error(f'--profile {args.profile}: no matching base profile {path.name}')
+            PROFILE_BASE = json.loads(path.read_text())
+        if args.transfer_bundle or args.weekly_transfer_bundle:
+            if PROFILE_BASE:
+                PROFILE_TRANSFER = PROFILE
+            else:
+                path = PROFILES / f'{args.profile}-transfer.json'
+                if not path.is_file():
+                    ap.error(f'--transfer-bundle with --profile {args.profile}: no {path.name}')
+                PROFILE_TRANSFER = json.loads(path.read_text())
         if args.spot_markets:
+            spot_transfer = PROFILE_BASE and args.spot_markets.difference(args.transfer_hold)
+            base = base.removesuffix('-ranges').removesuffix('-relist')  # spot always uses its own fixed grid
             # A spot market runs its own bundle (TC_SPOT), checked against the profile's spot half as a transfer bundle
             # is against its transfer half (profiles/P-spot.json: docs/markets.md).
             path = PROFILES / f'{base}-spot.json'
             if not path.exists():
                 ap.error(f'a spot market with --profile {args.profile}: no {path.name}')
             PROFILE_SPOT = json.loads(path.read_text())
+            compact = PROFILE_SPOT['profile'] + '-compact'
+            if PROFILE['build'].get('TC_RELIST') == '1' and any(
+                    m.spot and (m[2] / f'{compact}.json').is_file() for m in args.market):
+                PROFILE_SPOT = dict(PROFILE_SPOT, profile=compact, build=dict(PROFILE_SPOT['build'], TC_COMPACT_STACK='1'))
             if args.spot_transfer_bundle or spot_transfer:
                 path = PROFILES / f'{base}-spot-transfer.json'
                 if not path.exists():
                     ap.error(f'a spot market\'s transfer bundle with --profile {args.profile}: no {path.name}')
                 PROFILE_SPOT_TRANSFER = json.loads(path.read_text())
-                if args.spot_transfer_bundle:
-                    refusals += bundle_refusals(PROFILE_SPOT_TRANSFER, args.spot_transfer_bundle)
-        spot_bundles = {m[2] for m in args.market if getattr(m, 'spot', False)}
-        for bundle in dict.fromkeys(m[2] for m in args.market):
-            refusals += bundle_refusals(PROFILE_SPOT_TRANSFER if bundle in spot_transfer else
-                                        PROFILE_SPOT if bundle in spot_bundles else PROFILE, bundle)
-        if spot_bundles & {m[2] for m in args.market if not getattr(m, 'spot', False)}:
-            refusals.append('a spot market runs its own bundle (TC_SPOT), never a futures market\'s')
-        if args.transfer_bundle:
-            path = PROFILES / f'{args.profile}-transfer.json'
+        weekly = next((m for m in args.market if m.weekly), None)
+        if weekly is not None and PROFILE['build'].get('TC_RELIST') != '1':
+            # Non-relisting futures beside a weekly market: the weekly market's own profile, by its bundle's marker.
+            relist = args.profile.removesuffix('-transfer') + '-relist'
+            names = [n for n in (relist + '-ranges', relist) if (PROFILES / f'{n}.json').is_file()]
+            name = next((n for n in names if any((b / f'{n}{t}.json').is_file() for b in (weekly[2],)
+                                                 for t in ('', '-transfer'))), None)
+            if name is None:
+                ap.error(f'{weekly[0]}: its bundle {weekly[2]} holds no {" or ".join(names) or relist} marker (a weekly '
+                         'market runs a re-listing build)')
+            PROFILE_WEEKLY = json.loads((PROFILES / f'{name}.json').read_text())
+            if (PROFILES / f'{name}-transfer.json').is_file():
+                PROFILE_WEEKLY_TRANSFER = json.loads((PROFILES / f'{name}-transfer.json').read_text())
+            if successor_bundle(args, weekly) and PROFILE_WEEKLY_TRANSFER is None:
+                ap.error(f'{weekly[0]}: a transfer bundle with the weekly profile {name}: no {name}-transfer.json')
+        if args.unified_markets:
+            # A unified chain runs its own bundle (TC_UNIFIED), checked against the profile's unified half
+            # (profiles/P-unified.json: production-credit-vm-unified.json; P without -transfer, -ranges or -relist);
+            # with --spot-house its spot house's (profiles/P-unified-house.json: the same with TC_UNIFIED_SPOT_HOUSE,
+            # contract 21).
+            ubase = args.profile.removesuffix('-transfer').removesuffix('-ranges').removesuffix('-relist')
+            path = PROFILES / (f'{ubase}-unified{"-house" if args.spot_house else ""}'
+                               f'{"-worm" if getattr(args, "unified_worm", False) else ""}.json')
             if not path.exists():
-                ap.error(f'--transfer-bundle with --profile {args.profile}: no {path.name}')
-            PROFILE_TRANSFER = json.loads(path.read_text())
-            refusals += bundle_refusals(PROFILE_TRANSFER, args.transfer_bundle)
+                ap.error(f'a unified chain with --profile {args.profile}: no {path.name}')
+            PROFILE_UNIFIED = json.loads(path.read_text())
+        if any(m.spot and m[0] in args.spot_terminal for m in args.market):
+            # The spot chain's last term (contract 16.2): its bundle is the profile's spot half with TC_SPOT_TERMINAL
+            # (profiles/P-spot-terminal.json).
+            tbase = args.profile.removesuffix('-transfer').removesuffix('-ranges').removesuffix('-relist')
+            path = PROFILES / f'{tbase}-spot-terminal.json'
+            if not path.exists():
+                ap.error(f'--spot-terminal with --profile {args.profile}: no {path.name}')
+            PROFILE_SPOT_TERMINAL = json.loads(path.read_text())
+        unified_bundles = {m[2] for m in args.market if m.unified}
+        if unified_bundles & {m[2] for m in args.market if not m.unified}:
+            refusals.append('a unified chain runs its own bundle (TC_UNIFIED), never a single market\'s')
+        spot_bundles = {m[2] for m in args.market if m.spot}
+        if spot_bundles & {m[2] for m in args.market if not m.spot}:
+            refusals.append('a spot market runs its own bundle (TC_SPOT), never a futures market\'s')
+
+        # Verify each artifact once, and its effective environment for every market that will run it.
+        bundles = {}
+        transfer_profile = futures_bundle_profile(PROFILE_TRANSFER, args.transfer_bundle) if args.transfer_bundle else None
+        weekly_transfer = PROFILE_WEEKLY_TRANSFER or (
+            futures_bundle_profile(PROFILE_TRANSFER, args.weekly_transfer_bundle) if args.weekly_transfer_bundle else None)
+        for bundle, doc in ((args.transfer_bundle, transfer_profile), (args.spot_transfer_bundle, PROFILE_SPOT_TRANSFER),
+                            (args.weekly_transfer_bundle, weekly_transfer)):
+            if bundle and doc:
+                bundles[bundle, doc['profile']] = doc
         for spec in args.market:
             symbol, market_id, bundle, _, _ = spec
-            environment, _, root = market_environment(args, bundle, market_id)
-            profile_doc = (PROFILE_SPOT_TRANSFER if bundle in spot_transfer else
-                           PROFILE_SPOT if getattr(spec, 'spot', False) else PROFILE)
-            refusals += [f'{symbol}: {r}' for r in environment_refusals(profile_doc, environment, root)]
-            if args.roster:
-                relay_ports = MH.Roster.load(args.roster).market(market_id).has_relay()
-                refusals += [f'{symbol}: {r}' for r in multihost_refusals(PROFILE, environment, relay_ports)]
+            formats = [(bundle, market_spec_profile(args, spec))]
+            successor = successor_bundle(args, spec)
+            if successor and symbol not in args.transfer_hold and not transfer_format(bundle) and not spec.unified:
+                if spec.spot:
+                    doc = PROFILE_SPOT_TRANSFER
+                elif spec.weekly and (PROFILE_WEEKLY_TRANSFER or args.weekly_transfer_bundle):
+                    doc = weekly_transfer
+                else:
+                    doc = transfer_profile
+                formats.append((successor, doc))
+            for path, doc in formats:
+                bundles[path, doc['profile']] = doc
+                environment, _, root = market_environment(args, path, market_id, doc)
+                refusals += [f'{symbol}: {r}' for r in environment_refusals(doc, environment, root)]
+                if spec.weekly and environment.get('TC_TERM_RELIST') != '1':
+                    refusals.append(f'{symbol}: AMBA-WK requires a TC_RELIST futures bundle')
+                if args.roster:
+                    relay_ports = MH.Roster.load(args.roster).market(market_id).has_relay()
+                    refusals += [f'{symbol}: {r}' for r in multihost_refusals(doc, environment, relay_ports)]
+        for (bundle, _), doc in bundles.items():
+            refusals += bundle_refusals(doc, bundle)
+        if PROFILE['build'].get('TC_RELIST') == '1' and not any(
+                doc['build'].get('TC_RELIST') == '1' and (bundle / f'{name}.json').is_file()
+                for (bundle, name), doc in bundles.items()):
+            refusals.append(f'the weekly fleet requires a {args.profile} futures bundle')
+        if args.shared_card_host and not args.roster and not args.fake_chain and not refusals:
+            try:
+                args.card_host_driver = profiled_card_driver([bundle for bundle, _ in bundles])
+            except ValueError as error:
+                refusals.append(str(error))
         verdict = dict(event='profile-check', profile=args.profile, allowed=not refusals, refusals=refusals)
         if args.check_profile:
             print(json.dumps(verdict, indent=1))
@@ -1135,6 +1520,21 @@ def main():
                                now=int(time.time()))
         if args.oracle_test_users:
             hub.oracle_test['users'] = args.oracle_test_users
+    hub.spot_clock = {}
+    if args.weekly_markets and hub.oracle_test:
+        t = hub.oracle_test
+        expiry = WK.first_expiry(t['now'])
+        hub.spot_clock = dict(clock=f"test:{t['now']*1000}:{(expiry-t['expiry_in_s']*t['speed'])*1000}:{t['speed']}")
+        if offset := os.environ.get('L1SVC_TEST_WEEKLY_OFFSET'):
+            hub.spot_clock = dict(clock='test-offset:' + str(Path(offset).resolve()))
+    if args.weekly_markets:
+        saved = args.oracle / 'amba-weekly.json'
+        if saved.exists():
+            hub.spot_clock['clock'] = json.loads(saved.read_bytes())['clock']
+        if hub.oracle_test:
+            hub.oracle_test.update(hub.spot_clock)
+    host, port = args.http.rsplit(':', 1)
+    hub.spot_gateway = f'http://127.0.0.1:{port}'
     hub.legacy_signing = args.legacy_signing
     hub.profile = args.profile
     if args.profile:
@@ -1150,15 +1550,18 @@ def main():
         # The credit pool (credit_gateway.py): its log's genesis (the markets' expiries from the oracle's definitions),
         # one service a validator of every market, the import pumps.
         hub.credit = CG.CreditPool(hub, args.credit, args.credit_svc, args.credit_test, stakes=args.credit_stakes,
-                                   price_feed=args.credit_price_feed, feed_s=args.credit_feed_s)
-        hub.credit.start([c for c in hub.chains if not c.spot])
+                                   price_feed=args.credit_price_feed, feed_s=args.credit_feed_s,
+                                   line_bps=args.credit_line_share)
+        hub.credit.start([c for c in hub.chains if not c.spot and not c.unified],
+                         houses=[(c, args.spot_house_symbols[c.symbol]) for c in hub.chains
+                                 if c.unified and c.symbol in args.spot_house_symbols])
     if args.mark:
         values = dict(item.split('=', 1) for item in args.mark_test)
         unknown = set(values) - {c.symbol for c in hub.chains}
         if unknown or not all(v.isdigit() for v in values.values()):
             ap.error(f'--mark-test SYMBOL=VALUE (a market symbol, a whole number): {sorted(values.items())}')
         hub.mark = MF.MarkFeed(hub, args.mark, values)
-        hub.mark.start([c for c in hub.chains if not c.spot])
+        hub.mark.start([c for c in hub.chains if not c.spot and not c.weekly and not c.unified])
     Handler.api = Api(hub, args.relay)
     host, port = args.http.rsplit(':', 1)
     server = Server((host, int(port)), Handler)
@@ -1205,7 +1608,9 @@ def main():
         # carryover program is the bridge), the bridge payouts of withdraw_amba.
         gateway_bridge = hub.bridge is not None and getattr(hub.bridge, 'mode', None) != 'validators'
         source = hub.bridge.source if gateway_bridge else None
-        if args.credit_claims:
+        if args.credit_claims and args.credit_claims.startswith('fake:') and args.fake_chain:
+            source = B.FakeSolana(Path(args.credit_claims[len('fake:'):]))        # TEST: the stand-in's own Solana
+        elif args.credit_claims:
             import bridge_solana as BS
             import meteora_price as MP
             program, _, rpc = args.credit_claims.partition('@')
@@ -1213,30 +1618,40 @@ def main():
         hub.credit.carryover = CO.Carryover(hub.credit, source)
         threading.Thread(target=hub.credit.carryover.run, daemon=True, name='carryover').start()
 
-    if args.oracle_feed:
+    if args.oracle_feed or args.weekly_markets:
         import index_feed as IF
-        hub.index_feed = IF.Reporter(IF.source(args.oracle_feed, args.oracle_fetch_every),
-                                     [c for c in hub.chains if c.oracle is not None],
-                                     args.oracle_feed_every, log=hub.log, stop=hub.stop)
-        threading.Thread(target=hub.index_feed.run, daemon=True, name='index-feed').start()
+        for weekly in (False, True):
+            # A slow publisher on a quarterly board must not delay an L1 tile claim.
+            chains = [c for c in hub.chains if c.oracle and c.weekly == weekly]
+            feed = 'board' if weekly else args.oracle_feed
+            if chains and feed:
+                src = IF.source(feed, args.oracle_fetch_every)
+                if getattr(src, 'per_market', False):
+                    src.pages.gateway = hub.spot_gateway
+                reporter = IF.Reporter(src, chains, args.oracle_feed_every, log=hub.log, stop=hub.stop)
+                threading.Thread(target=reporter.run, daemon=True, name='weekly-feed' if weekly else 'index-feed').start()
 
     def shutdown(*_):
         hub.stop.set()
-        for c in hub.chains:
-            if c.oracle is not None:
-                c.oracle.stop()
-        if hub.credit is not None:
-            hub.credit.stop()
         for c in hub.chains:
             c.rollover_wanted.set()
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     hub.log('service-start', http=args.http, markets=[c.key for c in hub.chains])
     supervisors = [threading.Thread(target=c.supervise, name=f'supervise-{c.symbol}') for c in hub.chains]
-    for t in supervisors:
-        t.start()
-    for t in supervisors:
-        t.join()
+    with card_hosts(args, hub.chains, hub.stop) as args.card_host_dir:
+        for t in supervisors:
+            t.start()
+        for t in supervisors:
+            t.join()
+    # The pumps stopped sending when hub.stop was set. Keep receiving certified
+    # replies (including the last pieces of oracle notes) until the terms end.
+    hub.replies_stop.set()
+    for c in hub.chains:
+        if c.oracle is not None:
+            c.oracle.stop()
+    if hub.credit is not None:
+        hub.credit.stop()
 
 
 if __name__ == '__main__':

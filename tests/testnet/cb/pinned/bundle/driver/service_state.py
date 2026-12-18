@@ -68,13 +68,24 @@ FORMAT_V7 = 'amoeba-service-state/v7'
 # The AMBA/USDC spot market's export (spot_state.py: its own rows, grid and totals, the futures' authority words after
 # them; docs/markets.md): every reader here hands a spot export (first word SPOT_MARK) to it.
 FORMAT_SPOT = 'amoeba-service-state/spot1'
-FORMATS = (FORMAT_V3, FORMAT, FORMAT_V5, FORMAT_V6, FORMAT_V7, FORMAT_SPOT)
+# A unified chain's export (unified_state.py, contract 14.3: one engine, every market a section; the authority words
+# after its market words): every reader here hands a unified export (first word unified_state.EXPORT_MARK) to it.
+FORMAT_UNIFIED = 'amoeba-service-state/unified1'
+FORMATS = (FORMAT_V3, FORMAT, FORMAT_V5, FORMAT_V6, FORMAT_V7, FORMAT_SPOT, FORMAT_UNIFIED)
 
 
 def is_spot(raw):
     """Whether `raw` is a spot market's export (spot_state.SPOT_MARK first)."""
     import spot_state
     return spot_state.is_spot(raw)
+
+
+def is_unified(raw):
+    """Whether `raw` is a unified chain's export (unified_state.EXPORT_MARK first)."""
+    import unified_state
+    return unified_state.is_unified(raw)
+
+
 VALIDATORS = 4
 HEADER_WORDS, ROW_WORDS = 4, 4
 CURSOR_WORDS, SESSION_WORDS, OPENED_WORDS, OPENED_ROOT_WORDS = 3, 9, 114, 4
@@ -218,6 +229,240 @@ def market_words(accounts, live):
     return HEADER_WORDS + ROW_WORDS * (accounts + live)
 
 
+RELIST_MARK = int.from_bytes(b'WRELIST1', 'little')
+CO_K_MAX = 2_000_000
+
+
+# RANGES01 carries the versioned sparse trailer before any VM bank.
+RANGES_MARK = b'RANGES01'
+# The old trailer's first field was a nonnegative signed-64 exposure.
+RANGES_CLAIMS = (1 << 64) - 1
+RANGES_HEAD = struct.Struct('<8sQqQIIIIII')
+NO_RANGE_POOL = 0xffffffff
+CLAIM_SLOTS = 8
+
+
+def valid_range(word):
+    return 0 < word <= 0xffffffff and (word & 65535) < 1023 - (word >> 16)
+
+
+def range_section(capped, roots):
+    pool = capped.get('pool')
+    sigma, spread = capped['sigma'], capped['spread_bps']
+    base, exposure = capped.get('pool_pay_at_0', 0), capped.get('exposure', 0)
+    if (pool is not None and not 0 <= pool < roots or not 0 <= sigma < 1 << 32 or
+            not 0 <= spread < 1 << 32 or not -(1 << 63) <= base < 1 << 63 or not 0 <= exposure < 1 << 64):
+        raise ValueError('invalid range terms or exposure')
+    claims = []
+    last_account = -1
+    for a, slots in sorted((int(a), slots) for a, slots in capped.get('claims', {}).items()):
+        if a <= last_account or not slots:
+            raise ValueError('invalid sparse claim account')
+        last_account = a
+        previous = -1
+        for slot, pad, lots in slots:
+            if (not 0 <= a < roots or a == pool or pool is None or not previous < slot < CLAIM_SLOTS or
+                    not valid_range(pad) or not lots or not -(1 << 31) <= lots < 1 << 31):
+                raise ValueError('invalid range claim')
+            claims.append(struct.pack('<IIIi', a, slot, pad, lots))
+            previous = slot
+    orders = []
+    previous = 0
+    for pos, pad in sorted((int(p), r) for p, r in capped.get('order_ranges', {}).items()):
+        if not previous < pos < 1 << 64 or not valid_range(pad):
+            raise ValueError('invalid resting range')
+        previous = pos
+        orders.append(struct.pack('<QII', pos, pad, 0))
+    return (RANGES_HEAD.pack(RANGES_MARK, RANGES_CLAIMS, base, exposure, sigma, spread, NO_RANGE_POOL if pool is None else pool,
+                             len(claims), len(orders), 0) + b''.join(claims) + b''.join(orders))
+
+
+def split_ranges(raw, record_at, roots):
+    """Look only at record boundaries, including the exact end of an AMXFER01 section."""
+    candidates = [record_at + size for size in (48, 80, 96)]
+    for base, at in enumerate(candidates, 4):
+        if raw[at:at + 8] == b'AMXFER01' and len(raw) >= at + 32:
+            version, n, k = struct.unpack_from('<3Q', raw, at + 8)
+            end = at + 80 + 120 * n + 16 * k
+            if version == base and end <= len(raw) and raw[end - 8:end] == b'AMXEND01':
+                candidates = [end]
+                break
+    invalid = legacy = False
+    for at in candidates:
+        if raw[at:at + 8] != RANGES_MARK:
+            continue
+        # A v6 oracle_in can have the marker's bits, followed only by oracle_out.
+        if at == record_at + 80 and len(raw) == at + 16:
+            continue
+        invalid = True
+        if len(raw) >= at + 16 and struct.unpack_from('<Q', raw, at + 8)[0] != RANGES_CLAIMS:
+            legacy = True
+            continue
+        if len(raw) < at + RANGES_HEAD.size:
+            continue
+        _, version, base, exposure, sigma, spread, pool, nc, no, reserved = RANGES_HEAD.unpack_from(raw, at)
+        start = at + RANGES_HEAD.size
+        if reserved or len(raw) != start + 16 * (nc + no):
+            continue
+        claims = {}
+        for a, slot, pad, lots in struct.iter_unpack('<IIIi', raw[start:start + 16 * nc]):
+            claims.setdefault(str(a), []).append([slot, pad, lots])
+        orders = {str(p): pad for p, pad, _ in struct.iter_unpack('<QII', raw[start + 16 * nc:])}
+        capped = dict(pool_pay_at_0=base, exposure=exposure, sigma=sigma, spread_bps=spread,
+                      pool=None if pool == NO_RANGE_POOL else pool, claims=claims, order_ranges=orders)
+        if range_section(capped, roots) != raw[at:]:
+            raise ValueError('range accounts must be unique and sorted')
+        return raw[:at], capped
+    if legacy:
+        raise ValueError('legacy single-range RANGES01 checkpoint cannot restore multi-claim economics')
+    if invalid:
+        raise ValueError('invalid range section length')
+    return raw, None
+
+
+def range_curve(capped, wg_net, ticks=1024):
+    """Reconstruct the committed pool base and each interval slope in account + grid time."""
+    if capped.get('pool') is None and wg_net:
+        raise ValueError('whole-grid positions without a pool must sum to zero')
+    base = 0
+    bound = abs(wg_net) * (ticks - 1)
+    diff = [0] * ticks
+    for slots in capped['claims'].values():
+        for _, pad, lots in slots:
+            lo, hi = pad & 0xffff, ticks - 1 - (pad >> 16)
+            if not 0 <= lo < hi < ticks:
+                raise ValueError('claim outside settlement grid')
+            width = hi - lo
+            base += max(0, -lots) * width
+            bound += abs(lots) * width
+            diff[lo] += lots
+            diff[hi] -= lots
+    if bound >= 1 << 63:
+        raise ValueError('pool curve exceeds signed arithmetic')
+    slope, value, peak = wg_net, base, base
+    for tick in range(ticks - 1):
+        slope += diff[tick]
+        diff[tick] = slope
+        value += slope
+        peak = max(peak, value)
+    diff[-1] = 0
+    if base != capped['pool_pay_at_0'] or peak != capped['exposure']:
+        raise ValueError('pool base or exposure disagrees with claims')
+    return diff
+
+
+def check_range_orders(capped, resting):
+    pads = {int(pos): pad for pos, pad in capped.get('order_ranges', {}).items()}
+    held = {}
+    for o in resting:
+        pad = pads.pop(o['position'], 0)
+        if pad:
+            if o['account'] == capped.get('pool'):
+                raise ValueError('pool has a ranged order')
+            amounts = held.setdefault(o['account'], {}).setdefault(pad, [0, 0])
+            amounts[o['side']] += o['remaining']
+    if pads:
+        raise ValueError('range pad without resting order')
+    for a, ranges in held.items():
+        slots = capped.get('claims', {}).get(str(a), ())
+        used = {pad for _, pad, _ in slots}
+        if len(slots) + len(ranges.keys() - used) > CLAIM_SLOTS:
+            raise ValueError('resting ranges exceed claim slots')
+        for pad, (bid, ask) in ranges.items():
+            lots = [n for _, r, n in slots if r == pad] + [0]
+            if max(lots) + bid >= 1 << 31 or -min(lots) + ask > 1 << 31:
+                raise ValueError('resting range exceeds signed claim lots')
+
+
+def range_block_words(capped, roots, resting=()):
+    """Five u64 header words, eight packed claims per account and a pad per resting order."""
+    range_section(capped, roots)
+    check_range_orders(capped, resting)
+    pool = capped.get('pool')
+    claims = [0] * (roots * CLAIM_SLOTS)
+    for account, slots in capped.get('claims', {}).items():
+        for slot, pad, lots in slots:
+            claims[int(account) * CLAIM_SLOTS + slot] = pad | ((lots & 0xffffffff) << 32)
+    orders = {int(pos): pad for pos, pad in capped.get('order_ranges', {}).items()}
+    pads = [orders.pop(order['position'], 0) for order in resting]
+    if orders:
+        raise ValueError('range pad without resting order')
+    return [(1 << 64) - 1 if pool is None else pool, capped['sigma'], capped['spread_bps'],
+            capped.get('pool_pay_at_0', 0) & ((1 << 64) - 1), capped.get('exposure', 0), *claims, *pads]
+
+
+def range_binding(capped, roots, resting=()):
+    words = range_block_words(capped, roots, resting)
+    return pad32('amoeba/dev-service/ranges/v1') + struct.pack(f'<{len(words)}Q', *words)
+
+
+def relist_words(record):
+    """The five u64 words shared by the card ABI, export, and opening commitment."""
+    week, expiry = record['week_number'], record['expiry_ts']
+    lo, step, k = record['terms']
+    words = (week, expiry, lo, step, k)
+    if (any(type(n) is not int or not 0 <= n < 1 << 64 for n in words) or
+            not week or not expiry or not step or not 0 < k <= CO_K_MAX or lo + 1023 * step >= 1 << 64):
+        raise ValueError('invalid weekly contract number, expiry or terms')
+    return words
+
+
+def relist_at(raw, at):
+    """Optional contract immediately before the settlement record, at a parsed section boundary."""
+    if raw[at:at + 8] != b'WRELIST1':
+        return None, at
+    if len(raw) < at + 48:
+        raise ValueError('truncated weekly contract')
+    week, expiry, *terms = struct.unpack_from('<5Q', raw, at + 8)
+    record = dict(week_number=week, expiry_ts=expiry, terms=terms)
+    relist_words(record)
+    return record, at + 48
+
+
+def relist_binding(contract):
+    return pad32('amoeba/tensor/relist-contract/v1') + struct.pack('<5Q', *relist_words(contract))
+
+
+def requested_relist(manifest, environment=None):
+    """Operator proposal for this term. The manifest's relist is the *active* contract."""
+    source = (environment or {}).get('TC_TERM_RELIST_JSON', os.environ.get('TC_TERM_RELIST_JSON'))
+    if source:
+        proposal = json.loads(source if source.lstrip().startswith('{') else Path(source).read_text())
+    else:
+        proposal = manifest.get('next_relist')
+    if proposal is None:
+        return None
+    if not isinstance(proposal, dict):
+        raise ValueError('expected a weekly contract proposal')
+    if proposal.get('market', manifest['market']) != manifest['market']:
+        return None
+    proposal = proposal.get('relist', proposal)
+    relist_words(proposal)
+    return {key: proposal[key] for key in ('week_number', 'expiry_ts', 'terms')}
+
+
+def check_relist(state, proposal):
+    week, expiry, *_ = relist_words(proposal)
+    prior = state.get('relist') or {}
+    if ((state.get('settlement') or {}).get('phase') != PHASE_FINAL or state['resting'] or
+            any(row[0] for row in state['rows']) or state.get('credit_limit') or
+            state.get('short_d') or state.get('short_r') or week != prior.get('week_number', 0) + 1 or
+            expiry <= prior.get('expiry_ts', 0)):
+        raise ValueError('re-list requires a fully settled Final market and the next weekly contract')
+
+
+def weekly_opening(manifest, state, proposal=None):
+    """Weekly fields of a successor, also used when reconstructing a term after restart."""
+    active = (state or manifest).get('relist')
+    history = list(manifest.get('past_weeks', []))
+    if proposal is not None:
+        check_relist(state, proposal)
+        history.append(dict(**(active or dict(week_number=0, expiry_ts=0, terms=manifest['terms'])),
+                            settlement=state['settlement'], end_position=state['executed']))
+        active = proposal
+    return {**({'relist': active} if active else {}), **({'past_weeks': history} if history else {})}
+
+
 def settlement_words(settlement):
     """The record's SETTLE_WORDS words from its dict (None: Open, all zero)."""
     return [int((settlement or {}).get(name, 0)) for name in SETTLE_FIELDS]
@@ -283,8 +528,13 @@ def export_header(role, genesis, market, accounts, raw, last_row, format=FORMAT)
     if format == FORMAT_SPOT or (format is None and is_spot(raw)):
         import spot_state
         return spot_state.export_header(role, genesis, market, accounts, raw, last_row)
+    if format == FORMAT_UNIFIED or (format is None and is_unified(raw)):
+        import unified_state
+        return unified_state.export_header(role, genesis, market, accounts, raw, last_row)
     if is_spot(raw):
         raise ValueError(f'a spot market export named {format}')
+    if is_unified(raw):
+        raise ValueError(f'a unified chain\'s export named {format}')
     import worm_vm_section as WV
     full = raw
     raw, vm = WV.split(raw)            # the v2 section is last (a TC_WORM_VM market whose bank was opened)
@@ -315,12 +565,17 @@ def export_header(role, genesis, market, accounts, raw, last_row, format=FORMAT)
     base += OPENED_ROOT_WORDS
     if words >= base + DEPRECATED_WORDS and struct.unpack_from('<Q', raw, 8 * base)[0] == DEPRECATED_MARK:
         base += DEPRECATED_WORDS
-    section = transfer_suffix(raw, base * 8)
+    contract, record_at = relist_at(raw, base * 8)
+    base = record_at // 8
+    with_ranges = raw
+    raw, capped = split_ranges(raw, record_at, roots)
+    words = len(raw) // 8
+    section = transfer_suffix(raw, record_at)
     extra = {}
     if section:
         if format not in (None, FORMAT_V7):
             raise ValueError('transfer state in a legacy export')
-        state = parse(raw, accounts, roots, market=market)
+        state = parse(with_ranges, accounts, roots, market=market)
         extra = dict(baseFormat=state['transferBase'], transferGroup=section[32:64].hex(),
                      transferWords=len(section)//8, transferHash=transfer_hash(section).hex())
         format = FORMAT_V7
@@ -339,7 +594,8 @@ def export_header(role, genesis, market, accounts, raw, last_row, format=FORMAT)
     return dict(format=format, validator=role, genesis=genesis, market=market, accounts=accounts, live=live,
                 roots=roots, sessions=sessions, words=len(full) // 8, sha256=hashlib.sha256(full).hexdigest(),
                 market_sha256=hashlib.sha256(raw[:8 * at]).hexdigest(), position=last_row['ordered'],
-                node=last_row['node'], state_root=last_row['state_root'], **extra, **vm_fields)
+                node=last_row['node'], state_root=last_row['state_root'], **extra, **({'rangeTerms': dict(sigma=capped['sigma'], spreadBps=capped['spread_bps'],
+                                                               pool=capped['pool'])} if capped else {}), **vm_fields, **({'relist': contract} if contract else {}))
 
 
 # Header fields of an export written when the term did not end cleanly (Live.stop_export): why it stopped and how
@@ -425,6 +681,9 @@ def parse(raw, accounts, roots, market=None, group=None):
     if is_spot(raw):
         import spot_state
         return spot_state.parse(raw, accounts, roots, market, group)
+    if is_unified(raw):
+        import unified_state
+        return unified_state.parse(raw, accounts, roots, market, group)
     raw, vm = WV.split(raw)
     if vm:
         WV.decode(vm, market=market, executed=struct.unpack_from('<Q', raw)[0])
@@ -487,7 +746,12 @@ def parse(raw, accounts, roots, market=None, group=None):
         if not deprecated or deprecated & ~DEPRECABLE:
             raise ValueError(f'not a set of deprecated schemes: {deprecated:#x}')
         at += DEPRECATED_WORDS
-    section = transfer_suffix(raw, at * 8)
+    contract, record_at = relist_at(raw, at * 8)
+    at = record_at // 8
+    raw, capped = split_ranges(raw, record_at, roots)
+    if capped is not None:
+        words = words[:len(raw) // 8]
+    section = transfer_suffix(raw, record_at)
     if section:
         words = words[:-len(section)//8]
     if len(words) not in (at, at + SETTLE_WORDS, at + SETTLE_WORDS + CREDIT_WORDS,
@@ -496,7 +760,15 @@ def parse(raw, accounts, roots, market=None, group=None):
     settlement = settlement_of(words[at:at + SETTLE_WORDS]) if len(words) > at else None
     out = dict(executed=executed, total=total, rows=rows[:roots], resting=resting, cursors=cursors,
                sessions=sessions, opened=opened, opened_root=opened_root.hex() if any(opened_root) else None,
-               settlement=settlement)
+               settlement=settlement, **({'relist': contract} if contract else {}))
+    if capped is not None:
+        if settlement and settlement['phase'] == PHASE_FINAL and any(capped[k] for k in ('exposure', 'pool_pay_at_0', 'claims', 'order_ranges')):
+            raise ValueError('a Final market must have cleared its ranges')
+        range_curve(capped, sum(row[0] for row in rows))
+        check_range_orders(capped, resting)
+        for row in rows:
+            row[1] = signed(row[1])
+        out['capped'] = capped
     if changed or root_slh:
         out.update(changed=changed, root_slh=root_slh)
     if opened_init:
@@ -521,7 +793,7 @@ def parse(raw, accounts, roots, market=None, group=None):
         if settlement and (live or (final and any(row[0] for row in rows)) or
                            (not final and any(settlement[field] for field in ('source', 'value', 'k', 's')))):
             raise ValueError('invalid transfer base settlement')
-        transfer = decode_transfer(section, market, roots, [signed(r[1]) for r in rows],
+        transfer = decode_transfer(section, market, roots, [r[1] if capped is not None else signed(r[1]) for r in rows],
                                    bool(settlement and settlement['phase'] == PHASE_FINAL and out.get('short_d')), group)
         out.update(transferSection=section, transferBase=base)
         if group is not None:
@@ -530,7 +802,7 @@ def parse(raw, accounts, roots, market=None, group=None):
 
 
 def authority_words(cursors, sessions, roots, opened=None, opened_root=None, settlement=None, credit=None, changed=None,
-                    root_slh=None, deprecated=None, opened_init=None, oracle=None):
+                    root_slh=None, deprecated=None, opened_init=None, oracle=None, relist=None):
     """The export's authority words (format v4) from the sparse cursors, the session dicts, the slots opened this
     term ({account: key hex}; parse's shapes), the opened root (hex; None: zero, no OPEN) and the market's settlement
     record (parse's dict; None: Open, six zero words); with `credit` (a dict with CREDIT_FIELDS' keys) the credit
@@ -554,6 +826,8 @@ def authority_words(cursors, sessions, roots, opened=None, opened_root=None, set
         if deprecated & ~DEPRECABLE:
             raise ValueError(f'not a set of deprecated schemes: {deprecated:#x}')
         words.extend((DEPRECATED_MARK, deprecated))
+    if relist is not None:
+        words.extend((RELIST_MARK, *relist_words(relist)))
     words.extend(settlement_words(settlement))
     if credit is not None:
         words.extend(credit_words(credit))
@@ -580,6 +854,11 @@ def first_word_difference(a, b, accounts):
         return spot_state.first_difference(a, b, accounts)
     if is_spot(a) != is_spot(b):
         return 'one export is a spot market\'s, the other not'
+    if is_unified(a) and is_unified(b):
+        import unified_state
+        return unified_state.first_difference(a, b, accounts)
+    if is_unified(a) != is_unified(b):
+        return 'one export is a unified chain\'s, the other not'
     try:
         (a, va), (b, vb) = WV.split(a), WV.split(b)
     except ValueError:
@@ -641,6 +920,22 @@ def first_word_difference(a, b, accounts):
                 if record <= i < record + DEPRECATED_WORDS:
                     return f'deprecated schemes (word {i - record}) {x} != {y}'
                 record += DEPRECATED_WORDS
+            if record < min(len(wa), len(wb)) and RELIST_MARK in (wa[record], wb[record]):
+                if record <= i < record + 6:
+                    field = ('marker', 'week_number', 'expiry_ts', 'lo_value', 'value_per_tick', 'k')[i - record]
+                    return f'weekly contract {field} {x} != {y}'
+                record += 6
+        if record is not None and i >= record + SETTLE_WORDS:
+            for raw in (a, b):
+                try:
+                    prefix, capped = split_ranges(raw, record * 8, roots)
+                except ValueError:
+                    continue
+                if capped is not None and i >= len(prefix) // 8:
+                    offset = i - len(prefix) // 8
+                    names = ('marker', 'claim format', 'pool_pay_at_0', 'exposure', 'sigma/spread_bps', 'pool/claim count', 'order count')
+                    field = names[offset] if offset < len(names) else f'claim/order record word {offset - len(names)}'
+                    return f'ranges {field} {x} != {y}'
         if record is not None and i >= record and i < record + SETTLE_WORDS:
             return f'settlement record {SETTLE_FIELDS[i - record]} {x} != {y}'
         if record is not None and i >= record + SETTLE_WORDS and i < record + SETTLE_WORDS + CREDIT_WORDS:
@@ -1025,17 +1320,28 @@ def load_raw_checkpoint(directory, v, genesis=None):
       layout version 3): a changed key is found. An older sink's checkpoint is searched for an order, up to
       OPENED_SEARCH_MAX opened slots; past that it is refused.
     The row itself is the validator's own, unsigned: checkpoint_verdict trusts a checkpoint only where a verified
-    certificate names exactly its position, node and state root."""
+    certificate names exactly its position, node and state root.
+    A unified chain's checkpoint is laid out and its root computed in the engine form its own layout names
+    (unified_state.checkpoint_house: a spot house's 35-word section headers exactly when it names the house's five
+    offsets, contract 21.6), not by this process's TC_TERM_UNIFIED_SPOT_HOUSE: a tool or a process that has not set the
+    switch checks a house chain's checkpoint as the card certified it (13 December: AMBA's r884/r885 were refused so)."""
+    import unified_state
+    meta = json.loads((Path(directory) / f'raw-{v}.json').read_text())
+    with unified_state.house_form(unified_state.checkpoint_house(meta.get('layout') if isinstance(meta, dict) else None)):
+        return _load_raw_checkpoint(directory, v, genesis, meta)
+
+
+def _load_raw_checkpoint(directory, v, genesis, meta):
+    """load_raw_checkpoint's lay-out and checks of the meta it read, in the engine form that meta's layout names."""
     import zlib
     from checkpoint_export import (CREDIT_LAYOUT_VERSION, FALCON_LAYOUT, ORACLE_LAYOUT, POOL_LAYOUT, POOL_LAYOUT_MARK, ROOT_PAIR_LAYOUT, TRANSFER_LAYOUT,
-                                   VM_LAYOUT, VM_AMBA_LAYOUT, validate_vm_layout, SPOT_LAYOUT, validate_spot_layout,
+                                   VM_LAYOUT, VM_AMBA_LAYOUT, VM_STAGING_LAYOUT, validate_vm_layout, SPOT_LAYOUT, validate_spot_layout,
                                    LAYOUT,
                                    LAYOUT_CREDIT, NO_POSITION,
                                    opened_chain, opened_steps,
                                    NO_SETTLEMENT, OPENED_AT, OPENED_SEARCH_MAX, SETTLE, export_words, layout_of,
                                    opened_order, opened_positions, opened_slots, snapshot_roots)
     directory = Path(directory)
-    meta = json.loads((directory / f'raw-{v}.json').read_text())
     if meta.get('format') != RAW_FORMAT:
         raise ValueError(f'not a {RAW_FORMAT} checkpoint')
     if meta.get('validator') != v:
@@ -1092,11 +1398,33 @@ def load_raw_checkpoint(directory, v, genesis=None):
         layout.update({name: int(meta['layout'][name]) for name in VM_LAYOUT})
         # A version-2 layout's bridged AMBA (VM_AMBA_LAYOUT): all of them, as the sink wrote them (version 1: none).
         layout.update({name: int(meta['layout'][name]) for name in VM_AMBA_LAYOUT if name in meta['layout']})
+        # A version-3 (the unified engine's bank) layout's staging table (VM_STAGING_LAYOUT): the live head's parts.
+        layout.update({name: int(meta['layout'][name]) for name in VM_STAGING_LAYOUT if name in meta['layout']})
         validate_vm_layout(layout)
     # A TC_SPOT sink's market fields (checkpoint_export.SPOT_LAYOUT): all of them, or none; its export is FORMAT_SPOT.
     if any(name in meta['layout'] for name in SPOT_LAYOUT):
         layout.update({name: int(meta['layout'][name]) for name in SPOT_LAYOUT})
         validate_spot_layout(layout)
+    # A TC_UNIFIED sink's engine block (unified_state.CHECKPOINT_LAYOUT, contract 14.6): all of it, or none; its export
+    # is FORMAT_UNIFIED.
+    import unified_state
+    if any(name in meta['layout'] for name in unified_state.CHECKPOINT_LAYOUT):
+        layout.update({name: int(meta['layout'][name]) for name in unified_state.CHECKPOINT_LAYOUT})
+        # A spot house's engine (contract 21.6): the house's five offsets too (unified_state.HOUSE_LAYOUT).
+        layout.update({name: int(meta['layout'][name]) for name in unified_state.HOUSE_LAYOUT if name in meta['layout']})
+        if layout['unified_layout'] != unified_state.CHECKPOINT_MARK:
+            raise ValueError('not a unified checkpoint layout')
+        unified_state.validate_checkpoint_layout(layout, len(state))
+    from checkpoint_export import RANGES_LAYOUT, validate_ranges_layout
+    if any(name in meta['layout'] for name in RANGES_LAYOUT):
+        if meta['layout'].get('range_claim_format') != RANGES_CLAIMS:
+            raise ValueError('legacy single-range checkpoint layout cannot restore claim slots')
+        if not all(name in meta['layout'] for name in RANGES_LAYOUT):
+            raise ValueError('incomplete range checkpoint layout')
+        layout.update({name: int(meta['layout'][name]) for name in RANGES_LAYOUT})
+        validate_ranges_layout(layout)
+    if 'relist_week' in meta['layout'] or 'relist_terms' in meta['layout']:
+        layout.update({name: int(meta['layout'][name]) for name in ('relist_week', 'relist_terms')})
     raw = export_words(state, keys, layout, falcon, changed, worm_vm)
     row = dict(meta['row'])
     header = checkpoint_header(v, meta['genesis'], meta['market'], meta['accounts'], raw, row)
@@ -1109,17 +1437,17 @@ def load_raw_checkpoint(directory, v, genesis=None):
     import worm_vm_section as WV
     base_raw = WV.split(raw)[0]               # the record's words end the export before a v2 section
     record = len(base_raw) - 8 * RECORD_WORDS.get(header['format'], 0)
-    if expected not in roots and header['format'] in (FORMAT_V7, FORMAT_SPOT):
+    if expected not in roots and header['format'] in (FORMAT_V7, FORMAT_SPOT, FORMAT_UNIFIED) and 'ranges_layout' not in layout:
         # The same v7 (or spot) layout serves both Format B level commitments. The certified root selects its encoding.
         roots = snapshot_roots(state, raw, layout, genesis, chunked=False)
-    elif expected not in roots and base_raw[record:record + 8] == struct.pack('<Q', PHASE_FINAL):
+    elif expected not in roots and 'ranges_layout' not in layout and base_raw[record:record + 8] == struct.pack('<Q', PHASE_FINAL):
         # A sink before 1 December's settled-fold fix: its Final root binds only the first 4,095 settled leaves
         # (checkpoint_export.OLD_SETTLED_FOLD_LEAVES). Accepted as that sink certified it, and said (settled_fold).
         roots, fold = snapshot_roots(state, raw, layout, bytes.fromhex(meta['genesis']), old_fold=True), 'old-4095'
     if expected not in roots:
         raise ValueError('its words do not give the state root its row names (checked on the host)')
     paired = {}                               # {account: SLH half} of its OPEN_PAIRs, and its changed slots
-    slots, opened_root = opened_slots(raw, layout['accounts_cap'], paired)
+    slots, opened_root = opened_slots(raw, layout.get('u_accounts', layout['accounts_cap']), paired)
     if 'changed_keys_address' in layout:
         # A root pair layout (docs/keys-and-identity.md): every OPEN, OPEN_PAIR and ROOT_CHANGE of
         # the term from the tables, by position. A slot changed three times or more this term lost a step: its keys are
@@ -1384,11 +1712,12 @@ def end_fields(message):
                 node=message[104:136], export_hash=message[136:168], roots=message[168:200], next_set=message[200:232])
 
 
-def write_end_statement(directory, role, message, signature, slh=None, deprecated=None):
+def write_end_statement(directory, role, message, signature, slh=None, deprecated=None, relist=None):
     """end-{v}.json: the statement, its hot-key signature, its identity key's SLH-DSA signature over the same message
     (when the validator has one) and the next term's deprecated set the export hash binds (when not zero)."""
     atomic_write(Path(directory) / f'end-{role}.json', json.dumps(dict(
         format=END_FORMAT, validator=role, message=message.hex(), signature=signature.hex(),
+        **({'relist': relist} if relist is not None else {}),
         **({'slh': slh.hex()} if slh else {}), **({'deprecated': int(deprecated)} if deprecated else {}))).encode())
 
 
@@ -1408,6 +1737,9 @@ def read_end_statements(directory):
             slh = bytes.fromhex(d['slh']) if d.get('slh') else None
             if slh is not None and len(slh) != SLH_SIGNATURE_BYTES:
                 continue
+            if 'relist' in d:
+                relist_words(d['relist'])
+                fields['relist'] = {key: d['relist'][key] for key in ('week_number', 'expiry_ts', 'terms')}
             fields.update(slh=slh, deprecated=int(d.get('deprecated') or 0))
             out[v] = (fields, message, signature)
         except (ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -1509,7 +1841,7 @@ def carried_bridge_recipients(manifest, chain_state, authority, chain_id):
 
 
 def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_recipients=None, deprecated=None, activation=None,
-                           upgrade=None):
+                           upgrade=None, relist=None):
     """service/genesis.py opening_hash of the opening the next term takes from this export (the chain id it names,
     the faucet flag it keeps): the export's words in opening_hash's layout. A v5 export's credit line (TC_CREDIT) is
     hashed right after the faucet flag, four u64 (credit_owner None as CREDIT_NONE), and a v6 export's oracle totals
@@ -1520,21 +1852,35 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
     the units, the mark's oracle position, the margin), as the card's opening_digest binds an opened bank; it is
     split off first, so an activation or an upgrade sees the transfer section last."""
     import worm_vm_section as WV
+    if relist is not None and (is_spot(raw) or activation is not None or upgrade is not None):
+        raise ValueError('weekly re-list requires a futures term with unchanged transfer registry')
     if is_spot(raw):
         import spot_state
         return spot_state.opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_recipients,
                                                  deprecated, activation, upgrade)
+    if is_unified(raw):
+        # One chain, every market a section (contract 14.5): no transfer section to activate or upgrade.
+        if activation is not None or upgrade is not None:
+            raise ValueError('a unified chain has no transfer registry: nothing activates or upgrades')
+        import unified_state
+        return unified_state.opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_recipients,
+                                                    deprecated)
     raw, vm = WV.split(raw)
+    capped_section = b''
+    if activation is not None or upgrade is not None:
+        prior = parse(raw, accounts, roots)
+        capped = prior.get('capped')
+        if capped is not None:
+            capped_section = range_section(capped, roots)
+            raw = raw[:-len(capped_section)]
     if upgrade is not None:
         if activation is not None:
             raise ValueError('a term end activates or upgrades, not both')
-        prior = parse(raw, accounts, roots)
         section = prior.get('transferSection')
         if not section or not raw.endswith(section):
             raise ValueError('a registry upgrade needs an activated (v7) predecessor')
         raw = raw[:len(raw) - len(section)] + upgrade_section(section, upgrade)
     if activation is not None:
-        prior = parse(raw, accounts, roots)
         if 'transferSection' in prior:
             raise ValueError('the market already activated transfers')
         base = 6 if 'oracle' in prior else 5 if 'credit_owner' in prior else 4
@@ -1544,7 +1890,7 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
         if local is None or test_faucet:
             raise ValueError('activation differs from the funded predecessor')
         raw += encode_transfer(new, local, roots, [row[1] for row in prior['rows']], False)
-    raw += vm
+    raw += capped_section + vm
     chain_state = parse(raw, accounts, roots)
     if 'transferSection' in chain_state:
         if test_faucet:
@@ -1559,7 +1905,7 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
     out = bytearray(pad32('amoeba/dev-service/opening/v2') + struct.pack('<QQ', roots, len(chain_state['resting']))
                     + chain + struct.pack('<Q', chain_state['executed']))
     for n, c, s, r in chain_state['rows']:
-        out += struct.pack('<QQQQ', n & (1 << 64) - 1, c, s, r)
+        out += struct.pack('<QQQQ', n & (1 << 64) - 1, c & ((1 << 64) - 1), s, r)
     for o in chain_state['resting']:
         out += struct.pack('<QQQQ', o['side'] * 1024 + o['price'], o['position'], o['account'], o['remaining'])
     out += bytes([1 if test_faucet else 0])
@@ -1574,7 +1920,9 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
     for v in chain_state['sessions']:   # 9 words a session (a Falcon session's key hash, not its key words)
         out += struct.pack('<9Q', session_word0(v), v['id'], v['granted_at'],
                            *struct.unpack('<4Q', bytes.fromhex(v['key'])), v['top'], v['used'])
-    if chain_state['settlement']:          # a Closed or Final market's record; an Open market's hash is as before
+    if relist is not None:
+        check_relist(chain_state, relist)
+    elif chain_state['settlement']:          # a Closed or Final market's record; an Open market's hash is as before
         out += struct.pack(f'<{SETTLE_WORDS}Q', *settlement_words(chain_state['settlement']))
     if bridge_recipients:
         items = sorted(((int(a), bytes.fromhex(r)) for a, r in bridge_recipients.items()), key=lambda x: x[0])
@@ -1588,6 +1936,11 @@ def opening_hash_of_export(raw, accounts, roots, chain, test_faucet, bridge_reci
         out += pad32('amoeba/tensor/deprecated/v1') + struct.pack('<I', deprecated)
     if chain_state.get('worm_vm'):        # a TC_WORM_VM market's opened bank, last (term_end::opening_digest)
         out += WV.opening_binding(bytes.fromhex(chain_state['worm_vm']), chain)
+    contract = relist if relist is not None else chain_state.get('relist')
+    if contract:
+        out += relist_binding(contract)
+    if 'capped' in chain_state:
+        out += range_binding(chain_state['capped'], roots, chain_state['resting'])
     return hashlib.sha256(bytes(out)).digest()
 
 

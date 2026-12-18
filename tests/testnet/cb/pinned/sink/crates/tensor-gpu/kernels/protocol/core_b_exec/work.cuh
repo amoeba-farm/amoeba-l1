@@ -82,7 +82,11 @@ template<uint32_t R, uint32_t S> struct AuthorityMessage {
 template<class Packet>
 TC_FN bool exec_short_seal(uint32_t prepared_slots, uint32_t sessions, uint32_t lanes) {
   const uint32_t words = 2 + Packet::ROOT_WORDS + sessions * auth::AUTHORITY_SESSION_WORDS;
+#if TC_UNIFIED
+  return prepared_slots && sha_domain_blocks(words) <= 32 && uni::ACCOUNT_GROUPS <= lanes / 32;
+#else
   return prepared_slots && sha_domain_blocks(words) <= 32 && merkle::ACCOUNT_GROUPS <= lanes / 32;
+#endif
 }
 
 #if !TC_AUTH_MERKLE_AUTHORITY
@@ -308,7 +312,11 @@ template<uint32_t H, uint32_t R, uint32_t S> struct alignas(16) ExecScratch {
   uint32_t deferred_trade_count, deferred_trade[H];
 #endif
   AuthorityMessage<R,S> authority;
-#if TC_BOOK_ROOT_GRID && !TC_MAKER_SLOTS
+#if TC_UNIFIED
+  // The unified engine's root is its kept trees' (auth::commitment_kept_grid): no account leaves staged here; the
+  // grid's book checks and steps work here.
+  uni::RootWork root_work;
+#elif TC_BOOK_ROOT_GRID && !TC_MAKER_SLOTS
   merkle::ForestChanged root_changed;
 #else
   uint8_t account_leaves[merkle::ACCOUNT_GROUPS][32];

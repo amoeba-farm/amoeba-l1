@@ -193,6 +193,7 @@ COREB_FN void subroot_lanes(const G &g, const WormRec *worms, uint32_t n, const 
 // A duplicate position or client id among them sends the tick to the scalar phase.
 template <class M>
 WORM_FN void prepare_worm(Work &w, LaneWork &L, const M &m, uint32_t wi) {
+    using K = decltype(m.kind());
     WormRec &r = w.worms[wi];
     uint32_t kept = 0, n_own = 0;
     for (uint32_t j = 0; j < r.n_orders; ++j) {
@@ -204,7 +205,7 @@ WORM_FN void prepare_worm(Work &w, LaneWork &L, const M &m, uint32_t wi) {
         // (The scalar collects the fills and applies them after the loop, in this order; the
         // loop does not read the basis.)
         if (filled > 0)
-            basis_fill(r, o.side == BID ? int64_t(filled) : -int64_t(filled), int64_t(o.tick) * CO_K);
+            basis_fill(r, o.side == BID ? int64_t(filled) : -int64_t(filled), K::price(w, o.tick));
         if (now != 0) {
             r.orders[kept++] = o;
             // Ascending market index (insertion: at most WORM_ORDERS).
@@ -217,9 +218,10 @@ WORM_FN void prepare_worm(Work &w, LaneWork &L, const M &m, uint32_t wi) {
     }
     r.n_orders = kept;
     const Funded row = m.row(r.sub_account);
-    if (r.basis_lots != row.net_lots) {
-        r.basis_lots = row.net_lots;
-        r.basis_cost = i128(row.net_lots) * i128(w.mark_atoms);
+    const int64_t held = K::position_lots(w, row);
+    if (r.basis_lots != held) {
+        r.basis_lots = held;
+        r.basis_cost = i128(held) * i128(w.mark_atoms);
     }
     L.own_n[wi] = n_own;
     bool dup = false;
@@ -244,10 +246,15 @@ WORM_FN void prepare_worm(Work &w, LaneWork &L, const M &m, uint32_t wi) {
 template <class M, class G>
 COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const M &m,
                                     const TickInput &in, Work &w, LaneWork &L, const G &g) {
+    using K = decltype(m.kind());
     const uint32_t R = g.rank(), P = g.size();
     if (R == 0) {
         L.decided = 0;
         L.flags = 0;
+#if TC_RELIST
+        w.k = m.tick_k();
+#endif
+        m.kind().stash(w);
         L.units = m.units();
         w.ready = 0;
         w.admitted = 0;
@@ -305,7 +312,7 @@ COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const 
         const bool scalar = in.tick_id <= bank.last_tick || in.time_ms < bank.last_time_ms ||
                             active == 0 || !bank.mark_present || bank.n_worms > WORMS ||
                             m.live() > BOOK || total > BOOK || bad || !in_domain(bank.mark) ||
-                            in.margin_bps < 1 || in.margin_bps > 10000 ||
+                            in.margin_bps < 1 || in.margin_bps > 10000 || (K::SPOT && in.margin_bps != 10000) ||
                             (bb && ba != 0xffffffffu && bb >= ba) || (L.flags & LF_FALLBACK);
         if (scalar) {
             L.out = tick_prepare(bank, blobs, m, in, w);
@@ -315,7 +322,7 @@ COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const 
             w.epoch = bank.params.epoch_ms ? in.time_ms / bank.params.epoch_ms : 0;
             w.n_mkt = total;
             w.position = m.executed() + 1;
-            w.mark_atoms = int64_t(bank.mark) * CO_K;
+            w.mark_atoms = K::price(w, bank.mark);
             w.params = bank.params;
             w.order_capacity = m.capacity();
             w.n_worms = nw;
@@ -384,7 +391,7 @@ COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const 
             }
         TOrder &o = w.ord[i];
         o.side = c.side;
-        o.price = int64_t(c.tick) * CO_K;
+        o.price = K::price(w, c.tick);
         o.size = c.remaining;
         o.fresh = 0;
         o.live = 1;
@@ -478,18 +485,19 @@ COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const 
     // the levels' chunks counted (bids from the top tick down, asks from the bottom up).
     for (uint32_t k = R; k < n_accts; k += P) {
         Acct &a = w.accts[k];
-        const i128 equity = i128(a.row.collateral) + i128(a.row.net_lots) * i128(w.mark_atoms);
-        if (!fits_i64(equity)) {
+        int64_t equity;
+        if (!K::equity(w, a.row, equity)) {
             lane_or32(&L.flags, LF_EQUITY);
             continue;
         }
-        a.view.collateral = a.row.collateral;
-        a.view.position_lots = a.row.net_lots;
-        a.view.entry_price = a.worm && a.row.net_lots != 0 ? entry_price(w.worms[a.wi]) : 0;
-        a.view.equity = int64_t(equity);
+        const int64_t lots = K::position_lots(w, a.row);
+        a.view.collateral = K::view_collateral(w, a.row, equity);
+        a.view.position_lots = lots;
+        a.view.entry_price = a.worm && lots != 0 ? entry_price(w.worms[a.wi]) : 0;
+        a.view.equity = equity;
         a.view.open_orders = a.count;
         a.view._pad = 0;
-        a.position = a.row.net_lots;
+        a.position = lots;
     }
     for (uint32_t i = R; i < SNAPSHOT_BYTES; i += P)
         w.snapshot[i] = 0;
@@ -553,7 +561,7 @@ COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const 
             const uint32_t tick = side == BID ? MAX_TICKS - 1 - (32 * c + k) : 32 * c + k;
             if (!w.lvl_count[side][tick])
                 continue;
-            level_bytes(int64_t(tick) * CO_K, w.lvl_size[side][tick], w.lvl_count[side][tick],
+            level_bytes(K::price(w, tick), w.lvl_size[side][tick], w.lvl_count[side][tick],
                         w.snapshot + (side == BID ? 112 : 496) + 24 * at);
             L.top[side][at] = uint16_t(tick);
             ++at;
@@ -598,7 +606,7 @@ COREB_FN Outcome tick_prepare_lanes(const Bank &bank, const Blobs &blobs, const 
             asum += w.lvl_size[ASK][L.top[ASK][k]];
         int64_t mid, spread;
         if (nb > 0 && na > 0) {
-            const int64_t bid0 = int64_t(L.top[BID][0]) * CO_K, ask0 = int64_t(L.top[ASK][0]) * CO_K;
+            const int64_t bid0 = K::price(w, L.top[BID][0]), ask0 = K::price(w, L.top[ASK][0]);
             mid = int64_t((i128(bid0) + i128(ask0)) / 2);
             spread = ask0 - bid0;
         } else {
@@ -749,6 +757,9 @@ WORM_FN u128 xwalk(LaneWork &L, uint32_t nbx, uint32_t nax, int64_t p, int64_t *
             if (rec) {
                 FillRec &f = rec->fills[rec->n_fills++];
                 f.buyer = bid.acct;
+#if TC_RANGES
+                f.order[0] = bid.j; f.order[1] = ask.j;
+#endif
                 f.seller = ask.acct;
                 f.size = size;
                 f.side = bid_younger ? BID : ASK;
@@ -783,7 +794,7 @@ WORM_FN u128 xwalk(LaneWork &L, uint32_t nbx, uint32_t nax, int64_t p, int64_t *
 
 // The auction on lanes (clear): the same bids, asks, deferred list, cleared book (fin, in
 // priority order), fills, clearing price, sizes, positions and deferred dispositions.
-template <class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
+template <class K, class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
     const uint32_t R = g.rank(), P = g.size();
     const uint32_t n_ord = w.n_ord, n_mkt = w.n_mkt;
     if (R == 0)
@@ -800,7 +811,7 @@ template <class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
             const TOrder &o = w.ord[j];
             if (!o.live)
                 return;
-            if (o.price <= 0 || o.price >= int64_t(0x7fffffff) || o.price % CO_K != 0)
+            if (o.price <= 0 || o.price >= int64_t(0x7fffffff) || !K::on_grid(w, o.price))
                 lane_or32(&L.cfall, 1);
             if (o.fresh)
                 L.fk[uint32_t(before >> 32)] = SortKey{key_head(o.key), j};
@@ -893,7 +904,7 @@ template <class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
             }
             nax = l;
         }
-        const uint32_t tlo = uint32_t(lo / CO_K), thi = uint32_t(hi / CO_K), span = thi - tlo + 1;
+        const uint32_t tlo = uint32_t(K::tick_at(w, lo)), thi = uint32_t(K::tick_at(w, hi)), span = thi - tlo + 1;
         const uint32_t n_accts = w.n_accts;
         for (uint32_t t = R; t < span; t += P)
             L.cflag[t] = 0;
@@ -902,16 +913,16 @@ template <class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
         g.sync();
         for (uint32_t k = R; k < nbx; k += P) {
             const TOrder &o = w.ord[w.bids[k]];
-            lane_or32(&L.cflag[uint32_t(o.price / CO_K) - tlo], 1);
+            lane_or32(&L.cflag[uint32_t(K::tick_at(w, o.price)) - tlo], 1);
             lane_or32(&L.xmark[o.acct], 1);
         }
         for (uint32_t k = R; k < nax; k += P) {
             const TOrder &o = w.ord[w.asks[k]];
-            lane_or32(&L.cflag[uint32_t(o.price / CO_K) - tlo], 1);
+            lane_or32(&L.cflag[uint32_t(K::tick_at(w, o.price)) - tlo], 1);
             lane_or32(&L.xmark[o.acct], 1);
         }
         if (R == 0 && w.mark_atoms >= lo && w.mark_atoms <= hi)
-            lane_or32(&L.cflag[uint32_t(w.mark_atoms / CO_K) - tlo], 1);
+            lane_or32(&L.cflag[uint32_t(K::tick_at(w, w.mark_atoms)) - tlo], 1);
         g.sync();
         const uint64_t c5 = lanes_prefix(
             g, span + n_accts, L.part,
@@ -921,7 +932,7 @@ template <class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
             [&](uint32_t t, uint64_t before) {
                 if (t < span) {
                     if (L.cflag[t])
-                        w.cand[uint32_t(before)] = int64_t(tlo + t) * CO_K;
+                        w.cand[uint32_t(before)] = K::price(w, tlo + t);
                 } else if (L.xmark[t - span]) {
                     const uint32_t x = uint32_t(before >> 32), a = t - span;
                     L.xid[a] = x;
@@ -1110,6 +1121,7 @@ template <class G> COREB_FN void clear_lanes(Work &w, LaneWork &L, const G &g) {
 template <class M, class G>
 COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWork &L,
                                    TickRecord &rec, const G &g) {
+    using K = decltype(m.kind());
     const uint32_t R = g.rank(), P = g.size();
     if (R == 0) {
         L.decided = 0;
@@ -1169,7 +1181,7 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
             const Result &r = w.res[k];
             const uint64_t worm_id = w.worms[wi].header.worm_id;
             for (uint32_t idx = 0; idx < L.n_int[wi]; ++idx) {
-                const bool accepted = stage_intent(w, st, wi, idx, r.intents[idx]);
+                const bool accepted = stage_intent<K>(w, st, wi, idx, r.intents[idx]);
                 IntentOutcome &o = w.outcomes[L.out_base[wi] + idx];
                 o.worm_id = worm_id;
                 o.idx = idx;
@@ -1203,7 +1215,7 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
         }
         if (scalar) {
             L.flags |= LF_FALLBACK; // (evidence: the self-test counts these)
-            stage_all(w);
+            stage_all<K>(w);
         }
         if (w.overflow) {
             L.out = refused(T_OVERFLOW); // node provisioning (working book)
@@ -1214,7 +1226,7 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
     if (lane_read(L.decided))
         return L.out;
     // Q5: the auction.
-    clear_lanes(w, L, g);
+    clear_lanes<K>(w, L, g);
     // Q6: the market orders that leave unless they rest; the tape; the uncross's partial bests.
     for (uint32_t i = R; i < n; i += P)
         w.keep[i] = -1;
@@ -1293,14 +1305,10 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
             const FillRec &x = w.fills[uint32_t(L.legs[t]) >> 1];
             const i128 cash = i128(x.size) * i128(w.clearing);
             const int64_t dl = leg ? -x.size : x.size;
-            const i128 nl = i128(a.row.net_lots) + dl;
-            const i128 c = i128(a.row.collateral) + (leg ? cash : -cash);
-            if (!fits_i64(nl) || !fits_i64(c)) {
+            if (!K::fill(w, a.row, dl, leg ? cash : -cash)) {
                 lane_or32(&L.flags, LF_FILL);
                 break;
             }
-            a.row.net_lots = int64_t(nl);
-            a.row.collateral = int64_t(c);
             a.touched = 1;
             if (a.worm)
                 basis_fill(w.worms[a.wi], dl, w.clearing);
@@ -1319,7 +1327,7 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
             const TOrder &o = w.ord[w.fin[q]];
             if (o.fresh && !w.dropped[q])
                 rec.placements[uint32_t(before)] =
-                    Placement{o.wid, o.client_id, o.side, o.flags, uint16_t(o.price / CO_K), uint32_t(o.size),
+                    Placement{o.wid, o.client_id, o.side, o.flags, uint16_t(K::tick_at(w, o.price)), uint32_t(o.size),
                               w.position + 1 + before};
         }));
     // Q11: each worm's ownership index (its resting opening orders by client id, then its placements) and reserve.
@@ -1346,7 +1354,7 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
         }
         if (!bad && !own_placed(r, rec.placements, np, ag))
             bad = true; // unreachable: admission bounds a worm's orders
-        if (bad || co_free(w.accts[wi].row.net_lots, w.accts[wi].row.collateral, ag) < 0)
+        if (bad || !K::funds(w, w.accts[wi].row, ag))
             lane_or32(&L.flags, LF_RESERVE);
     }
     if (R == 0)
@@ -1393,7 +1401,7 @@ COREB_FN Outcome tick_settle_lanes(const Bank &bank, const M &m, Work &w, LaneWo
             active_after += L.aflag[wi];
         }
         rec.n_outcomes = w.n_out;
-        rec.clearing_tick = uint16_t(w.clearing / CO_K);
+        rec.clearing_tick = K::clearing_tick(w, w.clearing);
         rec.active_after = active_after;
         w.settled = 1;
     }

@@ -2,6 +2,29 @@
 
 const DAY: u64 = 86_400;
 
+/// Weekly contracts expire on Fridays at 08:00 UTC. The epoch was a Thursday.
+const FIRST_FRIDAY: u64 = DAY + 8 * 3_600;
+/// The length of a week in whole UTC seconds.
+pub const WEEK: u64 = 7 * DAY;
+
+/// Whether the timestamp falls exactly on a Friday 08:00 UTC expiry.
+pub fn is_weekly_expiry(ts: u64) -> bool {
+    ts >= FIRST_FRIDAY && (ts - FIRST_FRIDAY).is_multiple_of(WEEK)
+}
+
+/// First Friday at 08:00 at least four days after listing. Saturates if no
+/// such timestamp fits in a u64 (u64::MAX is not a weekly expiry).
+pub fn first_weekly_expiry(listing_ts: u64) -> u64 {
+    let earliest = listing_ts.saturating_add(4 * DAY);
+    let offset = (earliest - FIRST_FRIDAY) % WEEK;
+    earliest.saturating_add((WEEK - offset) % WEEK)
+}
+
+/// The expiry following a weekly contract, saturating at the end of node time.
+pub fn next_weekly_expiry(prev_expiry_ts: u64) -> u64 {
+    prev_expiry_ts.saturating_add(WEEK)
+}
+
 /// Monday to Friday, UTC (1970-01-01 was a Thursday).
 pub fn is_business_day(ts: u64) -> bool {
     (ts / DAY + 3) % 7 < 5
@@ -120,4 +143,39 @@ pub fn quarter_start(year: i64, quarter: u8) -> u64 {
 pub fn is_quarter_boundary(ts: u64) -> bool {
     let (_, month, day) = civil_from_days((ts / DAY) as i64);
     ts % DAY == 0 && day == 1 && (month - 1) % 3 == 0
+}
+
+#[cfg(test)]
+mod weekly_tests {
+    use super::*;
+
+    #[test]
+    fn expires_on_friday_at_eight_utc() {
+        let friday = 1_797_580_800; // 2026-12-18 08:00 UTC
+        for valid in [115_200, friday, next_weekly_expiry(friday)] {
+            assert!(is_weekly_expiry(valid));
+        }
+        for invalid in [
+            0,
+            friday - DAY,
+            friday - 8 * 3_600,
+            friday + DAY,
+            friday + 1,
+        ] {
+            assert!(!is_weekly_expiry(invalid));
+        }
+        assert_eq!(next_weekly_expiry(friday), friday + 604_800);
+    }
+
+    #[test]
+    fn four_full_days_before_the_first_expiry() {
+        let friday = 1_797_580_800;
+        let monday = friday - 4 * DAY;
+        assert_eq!(first_weekly_expiry(monday - 8 * 3_600), friday);
+        assert_eq!(first_weekly_expiry(monday), friday);
+        assert_eq!(first_weekly_expiry(monday + 1), friday + WEEK);
+        assert_eq!(first_weekly_expiry(monday + DAY), friday + WEEK);
+        assert_eq!(first_weekly_expiry(0), 115_200 + WEEK);
+        assert!(!is_weekly_expiry(first_weekly_expiry(u64::MAX)));
+    }
 }

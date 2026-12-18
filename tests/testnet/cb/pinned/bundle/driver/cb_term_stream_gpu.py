@@ -5,7 +5,7 @@ harness with --stream-ranges 128 --output-dir <new-directory>.
 """
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from threading import Event, Thread
 import ctypes
 import math
@@ -37,7 +37,7 @@ from cb_term_stream_report import (  # noqa: F401
 
 def run_stream_endpoint(args, gpu, bridge, link, scratch, store):
     service_validator = os.environ.get('TC_TERM_SERVICE') == '1' and args.role < 4 and bool(args.funded_corpus)
-    if service_validator:
+    if service_validator and SERVICE_STOP.event is None:
         signal.signal(signal.SIGTERM, _on_service_term)
     with ExitStack() as cleanup:
         try:
@@ -1012,9 +1012,12 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
 
     def capture_graph(stream, enqueue):
         graph, executable = handle(), handle()
-        gpu.api('cuStreamBeginCapture_v2', handle, U32)(stream, U32(1))
-        enqueue()
-        gpu.api('cuStreamEndCapture', handle, ctypes.POINTER(handle))(stream, ctypes.byref(graph))
+        # On the shared card host another market's bridge setup fences the whole context; the two take turns
+        # (card_host.ThreadLocalEnviron.context_fence). A process of its own has nothing to share.
+        with getattr(os.environ, 'context_fence', nullcontext)():
+            gpu.api('cuStreamBeginCapture_v2', handle, U32)(stream, U32(1))
+            enqueue()
+            gpu.api('cuStreamEndCapture', handle, ctypes.POINTER(handle))(stream, ctypes.byref(graph))
         try:
             instantiate = gpu.api('cuGraphInstantiateWithFlags', ctypes.POINTER(handle), handle, U64)
             instantiate(ctypes.byref(executable), graph, U64(0))
@@ -1310,6 +1313,11 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
                                          launch_bulk_turn, bulk_wake_us * 1000, 'bulk-cuda-launch',
                                          recheck_ns=bulk_idle_us * 1000)
         cleanup.callback(bulk_worker.close)
+    if not getattr(gpu, '_owns_context', True):
+        report = gpu.vram_report(role)
+        if report is not None:
+            report['vram'].update(shared_context=True, market=os.getenv('TC_TERM_MARKET_ID'))
+            print(json.dumps(report), flush=True)
     stop_began = stop_change = stop_seen = None
     # Host idle (host_idle.py): while this process moves datagrams or the card progresses, the turns run back to
     # back as before (or with the explicit TC_TERM_LIVE_POLL_SLEEP_US / observer quiet sleeps); once it has been
@@ -1321,6 +1329,10 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
         if SERVICE_STOP.asked:
             raise ServiceStop('signal')
     while True:
+        if SERVICE_STOP.event is not None and SERVICE_STOP.event.is_set():
+            if not service or role == 4:
+                raise ServiceStop('signal')
+            SERVICE_STOP.asked = True
         turn_began = time.monotonic_ns()
         if vote_sign_worker:
             vote_sign_worker.check()
@@ -2386,6 +2398,8 @@ def run_stream_owner(args, gpu, bridge, link, scratch, store, cleanup):
                         reader = threading.Thread(target=execution_status, daemon=True)
                         reader.start()
                         reader.join(5)
+                        if gpu.endpoint_cleanup is not None:
+                            gpu.endpoint_cleanup.callback(reader.join)
                     if frag_trace is not None:  # TC_TERM_FRAG_TRACE=1: the missing fragments, both traces written
                         extra['frag_trace'] = frag_trace_dump(gpu, frag_trace, directory, role, bridge, 'stall')
                     (directory / f'stall-dump-{role}.json').write_text(json.dumps(dict(

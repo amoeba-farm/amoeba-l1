@@ -6,12 +6,15 @@ the halt, and where a restarted gateway resumes (resume_point, replay_market). T
 
 The methods are Chain's, moved here unchanged: they run with `self` a service.Chain.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
+from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 from service_wire import (
@@ -30,8 +33,78 @@ import bridge_validators as BV  # pinned/bundle/driver: the bridge run by the va
 import service_state as SS  # pinned/bundle/driver: the validators' state exports
 import worm_vm_section as WV  # pinned/bundle/driver: a TC_WORM_VM market's carried v2 bank (Slice 3)
 import spot_state as SP  # pinned/bundle/driver: the AMBA/USDC spot market's export, grid roll and opening
+import unified_state as US  # pinned/bundle/driver: a unified chain's words (contract 14)
 import oracle_gateway as OG  # this folder: the oracle services beside the validators, settlement
 import multihost as MH  # pinned/bundle/driver: validators on separate hosts, the roster
+
+
+def driver_environment():
+    # Only the market profile, overlays and --set supply endpoint switches.
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(('TC_', 'CUDA_', 'PYTHON')) and k not in ('LD_PRELOAD', 'LD_LIBRARY_PATH')}
+
+
+def profiled_card_driver(bundles):
+    # Profile validation already checked each SHA256SUMS entry against the file.
+    # A shared interpreter imports one copy of the driver for all these bundles.
+    expected = None
+    drivers = sorted({bundle.resolve() / 'driver' for bundle in bundles})
+    for driver in drivers:
+        sealed = {}
+        for row in (driver.parent / 'SHA256SUMS').read_text().splitlines():
+            digest, _, name = row.partition('  ')
+            path = Path(name.lstrip('*'))
+            if path.parts[:1] == ('driver',) and path.suffix == '.py':
+                sealed[path.relative_to('driver')] = digest
+        files = {path.relative_to(driver) for path in driver.rglob('*.py')}
+        if files != sealed.keys() or Path('card_host.py') not in sealed:
+            raise ValueError(f'{driver}: --shared-card-host needs the card host and Python driver in SHA256SUMS')
+        if expected is not None and sealed != expected:
+            raise ValueError('--shared-card-host needs matching Python drivers across the profiled bundles')
+        expected = sealed
+    return drivers[0]
+
+
+@contextmanager
+def card_hosts(args, chains, stopping):
+    """Start local daemons only for real, single-host terms and join them after the supervisors."""
+    if not args.shared_card_host or args.fake_chain or args.roster:
+        yield None
+        return
+    from card_host import request
+    driver = getattr(args, 'card_host_driver', HERE.parent / 'pinned/bundle/driver')
+    cards = sorted({card for chain in chains for card in chain.devices.split(',')})
+    with tempfile.TemporaryDirectory(prefix='tc-cards-') as directory:
+        hosts = {}
+        try:
+            for card in cards:
+                path = Path(directory) / f'card-{card}.sock'
+                hosts[card] = subprocess.Popen([sys.executable, '-B', str(driver / 'card_host.py'), 'serve',
+                                                '--card', card, '--socket', str(path)], cwd=driver,
+                                               env=dict(driver_environment(), CUDA_VISIBLE_DEVICES=card))
+            deadline = time.monotonic() + args.start_timeout
+            for card, proc in hosts.items():
+                while not stopping.is_set():
+                    if proc.poll() is not None:
+                        raise RuntimeError(f'card host {card} exited during startup ({proc.returncode})')
+                    try:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise RuntimeError(f'card host {card} did not become ready')
+                        pong = request(Path(directory) / f'card-{card}.sock', dict(op='ping'), timeout=remaining)
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        stopping.wait(0.05)
+                        continue
+                    if not pong.get('ok') or pong.get('card') != card:
+                        raise RuntimeError(f'unexpected card host on card {card}')
+                    break
+            yield directory
+        finally:
+            for proc in hosts.values():
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in hosts.values():
+                proc.wait()
 
 
 class ChainTerms:
@@ -91,8 +164,19 @@ class ChainTerms:
             # The chain's terms (genesis.py opening_terms): a later term (a re-anchored one too) opens at the terms of
             # the term before it, whose ticks its positions and resting orders are in; genesis.TERMS only for a market
             # with no term yet.
-            opening['terms'] = before['terms']
-        if getattr(self, 'spot', False) and not opening.get('spot'):
+            opening['terms'] = opening['relist']['terms'] if opening.get('relist') else before['terms']
+        if getattr(self, 'unified', False) and not opening.get('unified'):
+            # A unified chain's first term (service_unified.first_opening; contract 14.2): one spot section, the chain's
+            # own market id, its grid centred on --spot-centre (the opener's placement, never a feed). Every later term
+            # carries its state as it stands.
+            if before is not None:
+                raise RuntimeError(f'term {number}: a later term of the unified chain {self.symbol} carries no sections')
+            if self.spot_centre is None:
+                raise RuntimeError(f'{self.symbol}: a unified chain\'s first section needs --spot-centre (USDC per AMBA)')
+            import service_unified as SU
+            opening.update(SU.first_opening(G.ACCOUNTS, self.market_id, self.symbol, 'spot', self.spot_centre,
+                                            allocation=self.allocation))
+        elif getattr(self, 'spot', False) and not getattr(self, 'unified', False) and not opening.get('spot'):
             # A spot chain's first term (service_spot.first_opening): the grid centred on --spot-centre, the opener's
             # placement (design section 8 question 2), never a feed. Every later term carries its rolled grid.
             if before is not None:
@@ -101,6 +185,17 @@ class ChainTerms:
                 raise RuntimeError(f'{self.symbol}: a spot chain\'s first term needs --spot-centre (USDC per AMBA)')
             import service_spot as SPOT
             opening.update(SPOT.first_opening(G.ACCOUNTS, self.spot_centre, allocation=self.allocation))
+        if getattr(self, 'ranges', False) and opening.get('capped') is None:
+            if opening.get('chain'):
+                raise ValueError('a carried ranges opening is missing its certified range terms')
+            definition = self.oracle.d if self.oracle else {}
+            now = OG.log_time(definition) if definition else int(time.time())
+            contract = opening.get('relist') or {}
+            grid = contract.get('terms') or opening.get('terms') or self.terms
+            expiry = contract.get('expiry_ts') or definition.get('expiry') or (
+                OG.quarter_bounds(self.quarter)[1] if self.quarter else OG.next_quarter(now))
+            opening['capped'] = G.initial_capped(self.args, grid[1], definition.get('base', OG.BASE),
+                                                 max(0, expiry - now) / 86400)
         if opening.get('collateral') is None:
             opening['collateral'] = [self.allocation] * G.ACCOUNTS
         if opening.get('keyless_from') is None and number == 1:
@@ -129,11 +224,13 @@ class ChainTerms:
         # A spot market (service_spot.py, TC_SPOT) has no credit line or oracle cash: its sink exports neither, so its
         # opening names neither, whatever the futures markets beside it run (the first card run, 10 December: a spot
         # term's every export was refused for the credit and oracle words its opening asked the driver for).
-        if getattr(self.args, 'credit', None) and opening.get('credit_owner') is None and not self.spot:
+        if getattr(self.args, 'credit', None) and opening.get('credit_owner') is None and not self.spot and \
+                not getattr(self, 'unified', False):
             # The credit pool (docs/markets.md): the house worm's account may borrow; the
             # line starts at 0 and comes by the pool's imports. Later terms carry it from the validators' export.
             opening.update(credit_owner=self.args.house_worm, credit_limit=0, short_d=0, short_r=0)
-        if getattr(self.args, 'oracle_cash', False) and opening.get('oracle_in') is None and not self.spot:
+        if getattr(self.args, 'oracle_cash', False) and opening.get('oracle_in') is None and not self.spot and \
+                not getattr(self, 'unified', False):
             # Oracle cash (docs/oracle.md; a TC_ORACLE_CASH bundle): the two totals start at 0 in a
             # chain's first term with them; later terms carry them from the validators' export.
             opening.update(oracle_in=0, oracle_out=0)
@@ -181,6 +278,11 @@ class ChainTerms:
         if built.returncode:
             raise RuntimeError(f'term {number}: genesis.py failed: {built.stderr.strip().splitlines()[-1:]}')
         manifest = G.check_opening(json.loads((directory / 'manifest.json').read_text()))
+        # Replay the same table geometry after a restart, even if the next bundle changes it.
+        geometry = getattr(self, 'session_geometry', {}).get(bool(manifest.get('marketTransfer')))
+        if geometry:
+            manifest.update(geometry)
+            G.write_manifest(directory, manifest)
         self.log('term-genesis-built', term=number, build_ms=round((time.monotonic() - started) * 1000),
                  opening=manifest['opening_sha256'], anchor=manifest['anchor'])
         held = (manifest.get('validator_keys') or {}).get('validators')
@@ -335,7 +437,27 @@ class ChainTerms:
         return None
 
     # -- terms --
+    def adoption_pending(self):
+        """Whether the newest built term is a spot chain's terminal one whose end carries the unified chain's adoption
+        opening (the unified contract 16.6): a market declared unified opens it next."""
+        found = [d for d in self.root.glob('terms/[0-9]*') if d.name.isdigit() and (d / 'genesis' / 'manifest.json').exists()]
+        if not found:
+            return False
+        last = max(found, key=lambda d: int(d.name))
+        end = last / 'end.json'
+        return (last / 'terminal.json').exists() and end.exists() and bool(json.loads(end.read_text()).get('adoption'))
+
     def start_term(self, number, opening, previous, anchor, mark=None, link=None):
+        if opening.get('adoption') and not getattr(self, 'unified', False):
+            # The spot chain ended terminal (contract 16.6): its next term is the unified chain's, on its bundle. This
+            # market opens no further spot term (a spot sink would refuse it: the statements signed A).
+            reason = (f'the spot chain {self.symbol} ended terminal at term {number - 1}: the unified chain adopts it '
+                      f'(restart with --market {self.symbol}=ID:UNIFIED_BUNDLE:DEVICES:PORT:unified, no --spot-terminal)')
+            raise StateMismatch(reason, dict(source='none', agreed=True, halt='adopted', firstDifference=reason,
+                                             adoption=opening['adoption']))
+        if getattr(self, 'unified', False) and opening.get('spot'):
+            reason = 'a spot chain\'s opening on a market declared unified: end its last term with --spot-terminal first'
+            raise StateMismatch(reason, dict(source='none', agreed=False, halt='not-adopted', firstDifference=reason))
         self.log('term-genesis', term=number)
         tamper = self.root / 'tamper-next-opening'
         if self.args.test_hooks and tamper.exists() and opening.get('collateral'):
@@ -379,6 +501,8 @@ class ChainTerms:
             number, link, manifest.get('chain_nonce') if link is None and manifest.get('chain') is None else None))
         (directory / 'link.json').write_text(json.dumps(link) + '\n')
         term = Term(number, directory, manifest, mark)
+        if manifest.get("spot"):
+            term.market.genesis_keys = SS.authority_root_keys(authority, G.ACCOUNTS)
         if self.row_proofs:
             (directory / 'row-proofs').touch()   # for other clients of this term (l1_client.py --term-dir)
         if self.certificates:
@@ -390,8 +514,7 @@ class ChainTerms:
                                                   term.genesis, self.falcon)
         # As rolling_release.py: nothing TC_, CUDA_ or PYTHON from this process's own environment reaches the
         # endpoints; the profile, its overlays and --set decide every switch.
-        env = {k: v for k, v in os.environ.items()
-               if not k.startswith(('TC_', 'CUDA_', 'PYTHON')) and k not in ('LD_PRELOAD', 'LD_LIBRARY_PATH')}
+        env = driver_environment()
         transfer = bool(manifest.get('marketTransfer'))
         if self.args.fake_chain:
             bundle, environment, cubin, bridge = next(iter(self.formats.values()))   # the stand-in runs either format
@@ -402,8 +525,30 @@ class ChainTerms:
             raise StateMismatch(f'term {number}: its opening {"has" if transfer else "has no"} the transfer section and no '
                                 f'bundle of that format was given (--transfer-bundle)', dict(halt='bundle-format', term=number))
         env.update(environment)
+        host_dir = getattr(self.args, 'card_host_dir', None)
+        if host_dir:
+            env['TC_CARD_HOST_DIR'] = host_dir
+        if getattr(self, 'weekly', False):
+            # Per-term path, never inherited by another market or the next roll.
+            path = directory / 'next-week.json'
+            OG.durable_replace(path, b'null', 0o644)
+            env['TC_TERM_RELIST_JSON'] = str(path)
+        if 'TC_TERM_RELIST_JSON' in os.environ:
+            env.setdefault('TC_TERM_RELIST_JSON', os.environ['TC_TERM_RELIST_JSON'])
+        proposal = env.get('TC_TERM_RELIST_JSON')
+        if proposal and not proposal.lstrip().startswith('{'):
+            env['TC_TERM_RELIST_JSON'] = str(Path(proposal).resolve())
         env.pop('TC_TERM_LIVE_REFERENCE', None)
         env['TC_TERM_SERVICE'] = '1'
+        env.pop('TC_TERM_SPOT_TERMINAL', None)
+        if getattr(self, 'spot_terminal', False) and self.spot and not getattr(self, 'unified', False):
+            # The spot chain's last term (contract 16.2, 16.6): its validators end it terminal (each driver's
+            # tc_live_sink_end_terminal; the stand-in's sign_end). The marker tells the end (end_link, chain_state)
+            # that the statements sign the adoption digest, across a restart of this gateway too.
+            env['TC_TERM_SPOT_TERMINAL'] = '1'
+            (directory / 'terminal.json').write_text(json.dumps(dict(term=number, market=self.market_id,
+                                                                     symbol=self.symbol)) + '\n')
+            self.log('spot-terminal-term', term=number)
         # A validator that sits this term out (genesis.py holder_authority: its key holder lost the key the previous
         # term named for it): no process of it runs (cb_term_bridge_process_gpu.py; docs/runtime.md,
         # "A validator that lost its memory"); it comes back with its holder's new key at the next term.
@@ -457,6 +602,9 @@ class ChainTerms:
         if self.args.fake_chain:
             command = [sys.executable, str(HERE / 'fake_chain.py')] + command[3:]
         driver = HERE.parent / 'pinned/bundle/driver' if self.args.fake_chain else bundle / 'driver'
+        if host_dir and not self.args.profile:
+            # The benchmark can reuse prebuilt native bundles with the current Python driver.
+            command[2] = str(HERE.parent / 'pinned/bundle/driver/cb_term_bridge_process_gpu.py')
         log = (directory / 'run.log').open('ab')
         term.proc = subprocess.Popen(command, cwd=driver, env=env, stdout=log, stderr=subprocess.STDOUT,
                                      start_new_session=True)
@@ -536,7 +684,16 @@ class ChainTerms:
         held = self.symbol in (getattr(self.args, 'transfer_hold', None) or ())
         if getattr(self.hub, 'shared', None) and not held:
             self.hub.shared.register(term)
-        term.open = True
+        if getattr(self, 'weekly', False):
+            import weekly as WK
+            with self.hub.lock:
+                WK.select(self, manifest['relist'])
+                self.weekly_manifest = manifest
+                if self.hub.credit:
+                    self.hub.credit.weekly_open(self)
+                term.open = True
+        else:
+            term.open = True
         if getattr(self.hub, 'shared', None) and not term.market.transfer and not held:
             # A base-format term of an activating fleet ends at once (its end statement activates); a held market's
             # terms run on as before (--transfer-hold).
@@ -618,7 +775,8 @@ class ChainTerms:
         # the AMBA ledgers and release FUNDS_OUT from the AMBA vault, the AMBA mint the sink's config[96..128]
         # (core_b_bridge_board.cuh CONFIG_BYTES 128). Named only where the bridge's source has an AMBA mint.
         amba = {}
-        if getattr(self, 'worm_vm_spec', None) or manifest.get('worm_vm') or manifest.get('spot'):
+        if getattr(self, 'worm_vm_spec', None) or manifest.get('worm_vm') or manifest.get('spot') or \
+                manifest.get('unified'):
             # The spot market's base side too (service_spot.py): its validators observe AMBA ledgers (kind 23's form,
             # into the base; "spot": also the keys waiting in keyless slots, AMBA opening deposits) and release a CASH
             # withdraw of AMBA from the AMBA vault.
@@ -626,8 +784,15 @@ class ChainTerms:
                 amba['ambaMint'] = bridge.source.mint('AMBA').hex()
             except (KeyError, ValueError):
                 pass
-            if manifest.get('spot'):
-                amba['spot'] = True
+            if manifest.get('spot') or manifest.get('unified'):
+                amba['spot'] = True      # a unified chain's rows hold AMBA too (its opening deposits by kind 23)
+                credit = getattr(self.hub, 'credit', None)
+                if amba.get('ambaMint') and credit is not None and credit.exits_on():
+                    # AMBA out of the credit pool into this market (pool_exits.py): each validator reads the pool's log
+                    # and its own service's status, and names a recipient by any chain id the market ran under.
+                    chain = BV.term_chain(manifest)
+                    amba['poolExits'] = credit.exits_config(self.market_id,
+                                                            [chain] + [c for c in self.past_chain_ids() if c != chain])
         # Mainnet: four providers (mainnet_source_refusals), and each observer offers a deposit only when a second
         # provider returns the same Ledger bytes (bridge_validators.Observer, crossCheck).
         return dict(chainId=BV.term_chain(manifest).hex(), program=bridge.source.program().hex(), **group,
@@ -644,6 +809,10 @@ class ChainTerms:
         """Stop sending, wait for every reply, tell the endpoints where the term ends, wait for them; then take
         the next opening from the validators' own state (chain_state)."""
         term = self.term
+        if getattr(self, 'sections', None) is not None and term.open and reason in ('rollover', 'rejoin'):
+            # A unified chain (service_unified.SectionFeed.term_end): a ROLL for each spot section with fills since its
+            # last roll, so its roll input never spans more than one term (the coordinator's cadence, 10 December).
+            self.sections.term_end(term)
         with self.hub.lock:
             if getattr(self.hub,'shared',None) and term.market.transfer:
                 self.hub.shared.retain_cut(self)
@@ -653,7 +822,7 @@ class ChainTerms:
         deadline = time.monotonic() + REPLY_WAIT_S * 2
         while time.monotonic() < deadline:
             with self.hub.lock:
-                if not any(q.reply is None for q in self.pending.values()):
+                if not self.pending:
                     break
             time.sleep(0.05)
         end = term.market.position
@@ -763,7 +932,8 @@ class ChainTerms:
 
     def close_term(self, term, summary):
         with self.hub.lock:
-            self.history.append(dict(summary, fills=term.market.fills))
+            self.history.append(dict(summary, fills=term.market.all_fills() if hasattr(term.market, 'all_fills')
+                                     else term.market.fills))
             self.history = self.history[-HISTORY_TERMS:]
             self.last_state = dict(summary['state'], term=term.number)
         term.ledger.close()
@@ -849,6 +1019,13 @@ class ChainTerms:
                 raise StateMismatch('transfer profile changed within the term', dict(state, halt='state-mismatch'))
             chain = SS.parse(verdict['raw'], header['accounts'], G.ACCOUNTS, market=manifest['market'],
                              group=bytes.fromhex(group['group']) if group else None)
+            opening_ranges, exported_ranges = manifest.get('capped'), chain.get('capped')
+            fields = ('pool', 'sigma', 'spread_bps')
+            if ((opening_ranges is None) != (exported_ranges is None) or
+                    opening_ranges is not None and any(opening_ranges[k] != exported_ranges[k] for k in fields)):
+                raise StateMismatch('range terms differ from genesis', dict(state, halt='state-mismatch'))
+            if chain.get('relist') != manifest.get('relist'):
+                raise StateMismatch('weekly contract differs from genesis', dict(state, halt='state-mismatch'))
             executed = chain['executed']
         elif verdict['status'] in ('agreed', 'recovered', 'opening'):
             executed = int(manifest.get('executed') or 0)    # the quorum executed no range: the term's opening
@@ -947,7 +1124,8 @@ class ChainTerms:
             # Nothing executed by a quorum: the next term replaces this one: the same opening, after the same previous
             # term and anchor, proved by the same statements (this term's own link).
             m = manifest
-            rows = (SP.rows_of(m) if m.get('spot') else
+            rows = ([list(r) for r in US.state_of_opening(m).rows] if m.get('unified') else
+                    SP.rows_of(m) if m.get('spot') else
                     [[n, c, s_, r] for n, c, s_, r in zip(m['net'], m['collateral'], m['sent'], m['received'],
                                                           strict=True)])
             resting, cursors, sessions = m.get('resting') or [], m.get('cursors') or {}, m.get('sessions') or []
@@ -963,6 +1141,7 @@ class ChainTerms:
             self.log('state-recovered', term=manifest['term'], validators=verdict['validators'], position=0,
                      source='opening', reason='no usable checkpoint (--recover-checkpoint)' if from_opening else
                      'no range executed')
+        adopted = None
         if self.carry_positions:
             carried = manifest.get('chain_id') or manifest['genesis']
             if state['source'] == 'opening':
@@ -970,6 +1149,7 @@ class ChainTerms:
             authority_bytes = (directory / 'genesis' / 'authority.bin').read_bytes()
             successor = (chain or manifest).get('marketTransfer')
             if (successor is None and link and getattr(self.args, 'market_transfer', None) and
+                    not manifest.get('unified') and     # one chain: no transfer registry (service_unified.py)
                     self.symbol not in (getattr(self.args, 'transfer_hold', None) or ())):   # a held market did not activate
                 successor = SS.initial_transfer(self.args.market_transfer.read_bytes(),
                                                 SP.TRANSFER_BASE if manifest.get('spot') else 6 if oracle else 5 if credit
@@ -982,7 +1162,40 @@ class ChainTerms:
                                 if m not in {lane['marketId'] for lane in manifest['marketTransfer']['lanes']}])
             economics = dict(collateral=[r[1] for r in rows], net=[r[0] for r in rows], received=[r[3] for r in rows],
                              sent=[r[2] for r in rows], resting=resting)
-            if manifest.get('spot'):
+            if manifest.get('unified'):
+                # A unified chain (service_unified.py; contract 14.5): the next opening is the export's state as it
+                # stands (no roll: grid rolls are in-term ROLL imports), or, when nothing executed, this term's own.
+                symbols = dict(manifest['unified'].get('symbols') or {})
+                feed = getattr(self, 'sections', None)
+                if feed is not None:
+                    symbols.update({str(k): v for k, v in feed.symbols.items()})
+                if chain is not None:
+                    fields = US.next_opening(chain, {int(k): v for k, v in symbols.items()})
+                else:
+                    fields = {k: manifest[k] for k in ('collateral', 'net', 'received', 'sent', 'unified')}
+                    fields['unified'] = dict(fields['unified'], symbols=symbols)
+                economics = dict(collateral=fields['collateral'], net=fields['net'], received=fields['received'],
+                                 sent=fields['sent'], resting=[], unified=fields['unified'])
+                if chain is None and manifest.get('adoption'):
+                    # An adoption term that executed nothing is replaced by the same opening, proved by the same
+                    # terminal statements (its link): the record stays (contract 16.4).
+                    economics['adoption'] = manifest['adoption']
+            elif manifest.get('spot') and chain is not None and link is not None and \
+                    (directory / 'terminal.json').exists():
+                # The spot chain's terminal term (contract 16.3, 16.6): the next opening is the unified chain's adoption
+                # of the agreed export, the one the statements signed (A); no roll, every order kept in priority.
+                import unified_adopt as UA
+                br = SS.carried_bridge_recipients(manifest, chain, authority_bytes, bytes.fromhex(carried))
+                adopted = UA.terminal(verdict['raw'], header['accounts'], G.ACCOUNTS, bytes.fromhex(carried),
+                                      self.test_faucet, bytes.fromhex(manifest['genesis']), header['position'],
+                                      manifest['market'], br, int(link.get('deprecated') or 0))
+                if adopted['hash'].hex() != link['export_hash']:
+                    raise StateMismatch('the terminal statements signed another adoption than the agreed export gives',
+                                        dict(state, source='none', agreed=False, halt='state-mismatch'))
+                fields = UA.opening_fields(adopted, {manifest['market']: self.symbol})
+                economics = dict(collateral=fields['collateral'], net=fields['net'], received=fields['received'],
+                                 sent=fields['sent'], resting=[], unified=fields['unified'])
+            elif manifest.get('spot'):
                 # The spot market (service_spot.py): the quote side in the futures' columns, the base side and the
                 # grid in `spot`; the grid rolled at this end from the export the validators signed (spot_state.roll,
                 # design section 3), or, when nothing executed, this term's own opening again (its statements signed it).
@@ -1002,7 +1215,16 @@ class ChainTerms:
                     self.log('spot-orders-not-placed', term=manifest['term'] + 1,
                              orders=[dict(account=o['account'], position=o['position'], side=o['side'],
                                           price=o['price'], remaining=o['remaining']) for o in dropped])
-            opening = dict(**economics, chain=carried,
+            proposal = (link or {}).get('relist') if chain is not None else None
+            weekly = SS.weekly_opening(manifest, chain, proposal)
+            if proposal:
+                if getattr(self, 'weekly', False):
+                    ended = weekly['past_weeks'][-1]
+                    path = self.root / f"week-{ended['week_number']}-settled.json"
+                    ended['settledAt'] = json.loads(path.read_bytes())
+                settlement = None
+            capped = (chain if chain is not None else manifest).get('capped')
+            opening = dict(**economics, **weekly, chain=carried, **({'capped': capped} if capped is not None else {}),
                            executed=executed, cursors=cursors, sessions=sessions,
                            keyless_from=manifest.get('keyless_from'),
                            chain_nonce=manifest.get('chain_nonce'), service_root=manifest.get('service_root'),
@@ -1013,13 +1235,34 @@ class ChainTerms:
                                            chain_id=bytes.fromhex(carried) if carried else None),
                            **({'deprecated': deprecated} if (deprecated := (chain or manifest).get('deprecated')) else {}),
                            **({'worm_vm': chain_vm} if chain_vm else {}))
+            if adopted is not None:
+                # The adoption opening (contract 16.3): no session carried, the record, the deprecated set the statements
+                # signed; then 16.5's checks against the agreed export before anything opens on it.
+                opening.update(sessions=[], cursors=adopted['cursors'], adoption=adopted['adoption'])
+                opening.pop('deprecated', None)
+                if adopted['deprecated']:
+                    opening['deprecated'] = adopted['deprecated']
+                try:
+                    if (opening.get('bridge_recipients') or {}) != adopted['recipients']:
+                        raise UA.AdoptionRefused('recipient pins', 'the carried roots name other bridge recipients')
+                    summary = UA.check_adoption(verdict['raw'], header['accounts'], opening, bytes.fromhex(carried),
+                                                manifest['market'], adopted['recipients'], adopted['deprecated'])
+                except UA.AdoptionRefused as refused:
+                    raise StateMismatch(f'the adoption opening fails its checks: {refused}',
+                                        dict(state, source='none', agreed=False, halt='state-mismatch',
+                                             firstDifference=str(refused))) from None
+                state['adoption'] = dict(summary, hash=adopted['hash'].hex(), spotHash=adopted['spotHash'].hex())
+                self.log('spot-adopted', term=manifest['term'], position=header['position'], **summary,
+                         hash=adopted['hash'].hex())
         else:
             # A sink without the opening (no TC_SERVICE_OPENING): positions settled into collateral at the last trade
             # price; the book, the authority and the chain id do not carry (every term is a chain of its own).
             opening = dict(collateral=[r[1] + r[0] * mark * k for r in rows], net=[0] * len(rows), received=None,
                            sent=None, resting=[])
         with self.hub.lock:
-            if manifest.get('spot'):
+            if manifest.get('unified'):
+                self.last_counters = ([r[2] for r in rows], [r[3] for r in rows])   # the rows' USDC received, sent
+            elif manifest.get('spot'):
                 self.last_counters = ([r[SP.QUOTE_RECEIVED] for r in rows], [r[SP.QUOTE_SENT] for r in rows])
             else:
                 self.last_counters = ([r[3] for r in rows], [r[2] for r in rows])
@@ -1059,7 +1302,8 @@ class ChainTerms:
         config, grants, slh_section, deprecation = F.split_authority(authority, roots, markets)
         identity = SS.authority_identity(authority)
         chain = bytes.fromhex(manifest.get('chain_id') or manifest['genesis'])
-        br = SS.carried_bridge_recipients(manifest, SS.parse(raw, header['accounts'], G.ACCOUNTS), authority, chain)
+        exported = SS.parse(raw, header['accounts'], G.ACCOUNTS)
+        br = SS.carried_bridge_recipients(manifest, exported, authority, chain)
         statements = SS.read_end_statements(directory / 'run')
         # The next term's deprecated set the statements sign (the export's own, or with a deprecation their validators
         # were asked to add; docs/keys-and-identity.md): the export hash binds it. The validators that
@@ -1067,14 +1311,31 @@ class ChainTerms:
         sets = {}
         for v in validators:
             if v in statements:
-                sets.setdefault(statements[v][0].get('deprecated') or 0, []).append(v)
-        deprecated = max(sets, key=lambda d: sum(weights[v] for v in sets[d])) if sets else None
+                fields = statements[v][0]
+                weekly = fields.get('relist')
+                key = (fields.get('deprecated') or 0, SS.relist_words(weekly) if weekly else ())
+                sets.setdefault(key, []).append(v)
+        chosen = max(sets.values(), key=lambda vs: sum(weights[v] for v in vs)) if sets else []
+        fields = statements[chosen[0]][0] if chosen else {}
+        deprecated = int(fields.get('deprecated') or 0) if chosen else None
+        proposal = fields.get('relist')
+        # Recover the proposal from the statements themselves. Recomputing export_hash below
+        # authenticates it even after an operator replaces the proposal file.
+
         approved = getattr(self.args, 'market_transfer', None)
         held = self.symbol in (getattr(self.args, 'transfer_hold', None) or ())
         activation = approved.read_bytes() if approved and 'marketTransfer' not in manifest and not held else None
-        export_hash = SS.opening_hash_of_export(raw, header['accounts'], G.ACCOUNTS, chain, self.test_faucet,
-                                                bridge_recipients=br or None, deprecated=deprecated, activation=activation,
-                                                upgrade=self.transfer_upgrade(manifest))
+        if (directory / 'terminal.json').exists() and manifest.get('spot'):
+            # The spot chain's terminal term (contract 16.2): its statements sign the adoption digest A.
+            import unified_adopt as UA
+            export_hash = UA.terminal_export_hash(raw, header['accounts'], G.ACCOUNTS, chain, self.test_faucet,
+                                                  bytes.fromhex(manifest['genesis']), header['position'],
+                                                  manifest['market'], br or None, deprecated)
+        else:
+            export_hash = SS.opening_hash_of_export(raw, header['accounts'], G.ACCOUNTS, chain, self.test_faucet,
+                                                    bridge_recipients=br or None, deprecated=deprecated,
+                                                    activation=activation, upgrade=self.transfer_upgrade(manifest),
+                                                    relist=proposal)
         good, other = [], []
         for v in validators:
             if v not in statements:
@@ -1113,17 +1374,32 @@ class ChainTerms:
                          deprecated=deprecated)
         state['statements'] = dict(signed=[v for v, *_ in good], other=other,
                                    **({'slh': [v for v, _ in slh_good]} if identity is not None else {}))
-        if not good and not other and activation is None and 'marketTransfer' not in manifest:
+        configured = getattr(self, 'formats', {}).get('marketTransfer' in manifest)
+        if (not good and not other and activation is None and 'marketTransfer' not in manifest and
+                not manifest.get('relist') and SS.requested_relist(manifest, configured[1] if configured else {}) is None):
             self.log('term-end-unsigned', term=manifest['term'], validators=validators)
             return None
-        weight = sum(weights[v] for v, *_ in good)
-        digests = {d for *_, d in good}
-        next_sets = {statements[v][0]['next_set'].hex() for v, *_ in good}
         section, next_identities = SS.read_next_set(directory / 'run' / SS.NEXT_SET_FILE, identities=True)
         if section is None:
             section, next_identities = SS.authority_validators(authority, roots), identity
-        if weight < SS.weight_quorum(weights) or len(digests) != 1 or \
-                next_sets != {SS.validator_set_hash(section, next_identities).hex()}:
+        # A statement over another next validator set than the published one is no vote for this end (its signature,
+        # Ed25519 and SLH, is over a different message): the rest carry the end when they are a quorum, as the
+        # committee tolerates one faulty validator. Before, one such statement halted the market although three of
+        # four had signed the published set (NANDX-27Q1's term 10, validator 3).
+        published = SS.validator_set_hash(section, next_identities).hex()
+        dissent = [v for v, *_ in good if statements[v][0]['next_set'].hex() != published]
+        if dissent:
+            self.log('term-end-next-set-dissent', term=manifest['term'], validators=dissent, published=published,
+                     next_sets=sorted({statements[v][0]['next_set'].hex() for v in dissent}))
+            good = [g for g in good if g[0] not in dissent]
+            other = other + dissent
+            slh_good = [(v, sig) for v, sig in slh_good if v not in dissent]
+            state['statements'] = dict(signed=[v for v, *_ in good], other=other,
+                                       **({'slh': [v for v, _ in slh_good]} if identity is not None else {}))
+        weight = sum(weights[v] for v, *_ in good)
+        digests = {d for *_, d in good}
+        next_sets = {statements[v][0]['next_set'].hex() for v, *_ in good}
+        if weight < SS.weight_quorum(weights) or len(digests) != 1 or next_sets != {published}:
             reason = (f'the term-end statements over the chain state do not reach a quorum: signed {[v for v, *_ in good]} '
                       f'(weight {weight}), others {other}, root-key digests {sorted(digests)}, next validator sets '
                       f'{sorted(next_sets)} (published {SS.validator_set_hash(section, next_identities).hex()})')
@@ -1134,6 +1410,7 @@ class ChainTerms:
         configuration = F.configuration_identity(config, roots, markets, slh=slh_section, deprecation=deprecation,
                                                  identity=identity)
         return dict(previous=manifest['genesis'], configuration=configuration.hex(),
+                    **({'relist': proposal} if proposal else {}),
                     validators=SS.authority_validators(authority, roots).hex(), position=header['position'],
                     node=header['node'], export_hash=export_hash.hex(), roots=digests.pop(),
                     next_set=next_sets.pop(), next_validators=section.hex(), grants=grants.hex(),
@@ -1214,6 +1491,9 @@ class ChainTerms:
                 raise SystemExit(f'{last}: the state has {len(end["collateral"])} accounts, the bundles {G.ACCOUNTS}')
             grow = G.ACCOUNTS - len(end['collateral'])
             lists = [None if v is None else v + [self.allocation if i == 0 else 0] * grow for i, v in enumerate(lists)]
+            if end.get('unified'):     # a unified chain's AMBA columns grow with its rows (no position, no order)
+                end = dict(end, unified=dict(end['unified'], **{k: end['unified'][k] + [0] * grow
+                                                                for k in ('amba', 'ambaReceived', 'ambaSent')}))
             if end.get('spot'):        # a spot market's base side grows with its rows
                 end = dict(end, spot=dict(end['spot'], **{k: end['spot'][k] + [0] * grow
                                                           for k in ('base', 'baseReceived', 'baseSent')}))
@@ -1278,7 +1558,8 @@ class ChainTerms:
                        cursors=end.get('cursors') or {}, sessions=end.get('sessions') or [],
                        keyless_from=end.get('keyless_from'), opened=end.get('opened') or {},
                        **{k: end[k] for k in ('changed', 'root_slh', 'deprecated', 'bridge_recipients', 'marketTransfer',
-                                              'worm_vm', 'spot', 'spotDropped') if end.get(k)},
+                                              'worm_vm', 'spot', 'spotDropped', 'unified', 'adoption', 'relist',
+                                              'past_weeks', 'capped') if end.get(k)},
                        chain_nonce=end.get('chain_nonce'), service_root=end.get('service_root'),
                        settlement=end.get('settlement'), **(credit_of(end) or {}), **(oracle_of(end) or {}))
         return end['term'] + 1, opening, previous, anchor, end.get('mark'), link
@@ -1289,6 +1570,9 @@ class ChainTerms:
         the positions between them are other clients' (skipped, as the live replay skips them)."""
         manifest = json.loads((directory / 'genesis' / 'manifest.json').read_text())
         market = Market.of(manifest)
+        if manifest.get("spot"):
+            authority = (directory / "genesis/authority.bin").read_bytes()
+            market.genesis_keys = SS.authority_root_keys(authority, len(manifest["collateral"]))
         if manifest.get('worm_vm'):
             # A term that opened with a carried v2 bank (Slice 3): the replay's view starts from it, as the live one
             # does (ChainLink.worm_vm_model), so the gateway's bank survives a rollover and a restart. A section it
@@ -1315,5 +1599,6 @@ class ChainTerms:
         if not end.exists():
             return None
         summary = {k: v for k, v in json.loads(end.read_text()).items()
-                   if k not in ('collateral', 'net', 'received', 'sent', 'resting', 'anchor', 'spot')}
-        return dict(summary, fills=self.replay_market(directory, open_clients=self.open_clients).fills)
+                   if k not in ('collateral', 'net', 'received', 'sent', 'resting', 'anchor', 'spot', 'unified')}
+        market = self.replay_market(directory, open_clients=self.open_clients)
+        return dict(summary, fills=market.all_fills() if hasattr(market, 'all_fills') else market.fills)

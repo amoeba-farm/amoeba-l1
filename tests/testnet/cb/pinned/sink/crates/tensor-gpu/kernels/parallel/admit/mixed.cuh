@@ -205,10 +205,10 @@ static __device__ __noinline__ bool mixed_grant_window(auth::State<R,S,H>* s,
   // A market with a deprecated scheme (auth.cuh scheme_deprecated) refuses controls in another order: not this window's.
   if (!controls || controls > H || !auth::consistent(*s) || s->deprecated ||
       count > H || count > UINT64_MAX - base) return false;
-#if TC_LIST_STREAM
+#if TC_LIST_STREAM && !TC_UNIFIED
   if (s->market.market == settle::LIST_STREAM) return false;
 #endif
-#if TC_SETTLEMENT
+#if TC_SETTLEMENT && !TC_UNIFIED
   if (s->settle.record.phase != settle::PHASE_OPEN) return false;
 #endif
   if (!rank) {

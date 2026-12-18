@@ -59,8 +59,7 @@ pub struct Params {
     pub beta_bps: u16,
     pub floor_activate: u64,
     /// Heads' window length in business days. Kept for Heads' layout; the
-    /// L1 no longer reads it: its window is seven calendar days
-    /// (`crate::time::SETTLEMENT_WINDOW_DAYS`).
+    /// L1 uses calendar days: seven for quarters and one for weeks.
     pub settlement_business_days: u8,
 }
 

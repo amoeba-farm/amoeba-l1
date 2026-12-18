@@ -110,7 +110,13 @@ template<uint32_t Tile> constexpr size_t contested_bytes() { return 16; }
 
 // The engine's global scratch for one window of up to Tile trades (lives in the runtime's
 // WalkWork under TC_ENGINE). Not state: nothing here is committed or kept between windows.
+#if TC_RANGES
+#include "range_window.cuh"
+#endif
 template<uint32_t Tile> struct Work {
+#if TC_RANGES
+  RangeWindow<Tile> rg;
+#endif
   IndexScratch index;
   uint64_t bitmap[BM_WORDS];
   // words: 0 validation flags (bit 0 near overflow, bit 1 opening cancel), 1 the lane taken (1 serial, 2 adaptive, 3 opening FIFO capacity),
@@ -131,8 +137,10 @@ template<uint32_t Tile> struct Work {
   uint8_t reasons[(Tile + 15) / 16 * 16];
   SlotLink rest_slots[Tile];
   uint32_t cancel_refs[Tile];  // packed streamed LIMITs reuse their own row after successful placement
-#if TC_CO_SERIAL_MARGIN_BOUND
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
   uint8_t margin_accounts[ACCOUNTS];  // one immutable opening certificate bit per side
+#endif
+#if TC_CO_SERIAL_MARGIN_BOUND
   unsigned long long margin_failed[2];
 #if TC_MARKET_ACCOUNTS > 1024
   uint64_t margin_bids[ACCOUNTS + 1], margin_asks[ACCOUNTS + 1];
@@ -557,10 +565,10 @@ static __device__ __noinline__ uint32_t serial_range(const Place& p, MarketState
              m->best_bid, m->best_ask, m->free_head, m->live, k};
     W.rest_slots = rest_slots;
     W.cancel_refs = cancel_refs;
-#if TC_CO_SERIAL_MARGIN_BOUND
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
     W.margin_certified = margin_certified;
     W.margin_accounts = margin_accounts;
-#ifndef TC_BREAK_CO_NET_SIDES
+#if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
     W.endpoints = endpoints;
     W.funded = funded;
 #endif
@@ -835,63 +843,16 @@ static __device__ __noinline__ uint32_t adaptive(MarketState* home, const TxVect
 }
 #endif
 
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
+#include "post_certified.cuh"
+#endif
 #if TC_CO_SERIAL_MARGIN_BOUND
-TC_FN void post_delta(int64_t& value, int64_t delta) {
-  if (delta) atomicAdd(reinterpret_cast<unsigned long long*>(&value), static_cast<unsigned long long>(delta));
-}
-
-TC_FN void post_reserve(CoAgg& agg, uint32_t side, int64_t qty, uint32_t price) {
-  post_delta(side == BID ? agg.bid_lots : agg.ask_lots, qty);
-  post_delta(side == BID ? agg.bid_cost : agg.ask_cost, qty * price);
-}
-
-// The ordered walk left each uncertified account current and emitted the
-// exact FIFO effects. Certified accounts require no reads during that walk,
-// so their additive effects can be applied by independent event workers.
-template<class Group>
-__device__ __noinline__ void post_certified(MarketState& market, const TxVector* events,
-    const Outcome* outcomes, const FillRecord* fills, const uint32_t* fill_start, uint32_t count,
-    const uint8_t* certified, Group group) {
-  for (uint32_t i = group.rank(); i < count; i += group.size()) {
-    const auto& event = events[i];
-    const auto& out = outcomes[i];
-    if (out.status != STATUS_ACCEPTED || (event.op != OP_LIMIT && event.op != OP_CANCEL)) continue;
-    const uint32_t taker = event.account, side = event.side;
-    const bool deferred = !certified || certified[taker] == 3;
-    if (event.op == OP_CANCEL) {
-      if (deferred) post_reserve(market.agg[taker], side, -int64_t(out.rested), event.price);
-      continue;
-    }
-
-    int64_t net = 0, cash = 0;
-    for (uint32_t j = 0; j < out.fills; ++j) {
-      const auto& fill = fills[fill_start[i] + j];
-      const uint32_t maker = fill.maker_account, price = fill.price, qty = fill.qty;
-      const int64_t lots = side == BID ? int64_t(qty) : -int64_t(qty);
-      const int64_t cost = lots * price * CO_K;
-      if (!certified || certified[maker] == 3) {
-        post_reserve(market.agg[maker], side ^ 1, -int64_t(qty), price);
-        if (maker != taker) {
-          post_delta(market.accounts[maker].net_lots, -lots);
-          post_delta(market.accounts[maker].collateral, cost);
-        }
-      }
-      if (deferred && maker != taker) { net += lots; cash -= cost; }
-    }
-    if (deferred) {
-      post_delta(market.accounts[taker].net_lots, net);
-      post_delta(market.accounts[taker].collateral, cash);
-      post_reserve(market.agg[taker], side, out.rested, event.price);
-    }
-  }
-}
-
 #ifndef TC_BREAK_CO_NET_SIDES
 // Every fill consumes a submitted lot. An opening order can release its
 // reservation too, so include opening quantity in the bound on margin growth.
 template<uint32_t Tile, class Group>
 static __device__ __noinline__ EndpointBalance* prepare_endpoints(const MarketState& m, const TxVector* trades,
-    uint32_t n, Work<Tile>& w, Group group, bool pack_funding) {
+    uint32_t n, Work<Tile>& w, Group group, bool pack_funding, const uint8_t* skip_accounts=nullptr, uint32_t skip_pool=NIL) {
   const uint32_t rank = group.rank();
   if (blockDim.x % 32) return nullptr;
 #if TC_MARKET_ACCOUNTS > 1024
@@ -911,48 +872,38 @@ static __device__ __noinline__ EndpointBalance* prepare_endpoints(const MarketSt
   if ((threadIdx.x & 31) == 0 && lots) atomicAdd(&w.endpoint_lots, lots);
   group.sync();
   if (*reinterpret_cast<volatile uint32_t*>(&w.endpoint_unsupported)) return nullptr;
-  const __int128 submitted = w.endpoint_lots, cash = submitted * CO_TOP * CO_K;
+  const __int128 submitted = w.endpoint_lots, cash = submitted * CO_TOP * market_k(m);
   bool unsafe = false;
 #if TC_PACKED_ENDPOINT_UPPER
   bool too_wide = false;
 #endif
   auto check_account = [&](uint32_t a) {
-    const auto& b = m.accounts[a];
-    const auto& g = m.agg[a];
-    const __int128 net = b.net_lots, collateral = b.collateral;
-    const __int128 low = collateral - __int128(CO_K) * g.bid_cost;
-    const __int128 high = collateral + __int128(CO_K) * (CO_TOP * (net - g.ask_lots) + g.ask_cost);
-    const __int128 room = (2 * submitted + g.bid_lots + g.ask_lots) * CO_TOP;
-    if (g.bid_lots < 0 || g.ask_lots < 0 || g.bid_cost < 0 || g.ask_cost < 0 ||
-        g.bid_cost > __int128(CO_TOP) * g.bid_lots || g.ask_cost > __int128(CO_TOP) * g.ask_lots ||
-        low < 0 || high < 0 || low / CO_K + room > INT64_MAX || high / CO_K + room > INT64_MAX ||
-        net - submitted < INT64_MIN || net + submitted > INT64_MAX ||
-        collateral - cash < INT64_MIN || collateral + cash > INT64_MAX) unsafe = true;
-    else {
-      w.endpoints[a] = {{int64_t(low / CO_K), int64_t(high / CO_K)}};
+    if (skip_accounts && (skip_accounts[a] || a == skip_pool)) return;
+    const unsigned flags=co_prepare_endpoint(m,a,submitted,cash,w.endpoints[a]);
+    unsafe |= (flags & 1u)!=0;
 #if TC_PACKED_ENDPOINT_UPPER
-      // A high field conservatively ignores removals. Each later rest is at
-      // most its submitted quantity; all room changes are bounded by room above.
-      too_wide |= low / CO_K + room > ENDPOINT_ROOM_MASK || high / CO_K + room > ENDPOINT_ROOM_MASK ||
-                  g.ask_lots + submitted > ENDPOINT_UPPER_MAX || g.bid_lots + submitted > ENDPOINT_UPPER_MAX;
+    too_wide |= (flags & 2u)!=0;
 #endif
-    }
   };
-  if constexpr (ACCOUNTS > 1024) {
-    const uint32_t nactive = min(w.active_count, Tile + ORDERS);
-    for (uint32_t idx = rank; idx < nactive; idx += group.size()) {
-      const unsigned account = w.active_accounts[idx];
-      check_account(account);
+  const uint32_t* active = nullptr;
+  uint32_t span = ACCOUNTS;
 #if TC_MARKET_ACCOUNTS > 1024
-      if (pack_funding) {
-        const unsigned mask = w.margin_accounts[account], bit = 1u << (account % 32);
-        if (mask & 1) atomicOr(&routed_funded_global[account / 32], bit);
-        if (mask & 2) atomicOr(&routed_funded_global[funded_words + account / 32], bit);
-      }
+  active = w.active_accounts;
+  span = min(w.active_count, Tile + ORDERS);
 #endif
+#if TC_RANGES
+  if (skip_accounts) { active=w.rg.active; span=w.rg.nactive; }
+#endif
+  for (uint32_t idx=rank; idx<span; idx+=group.size()) {
+    const uint32_t a=active ? active[idx] : idx;
+    check_account(a);
+#if TC_MARKET_ACCOUNTS > 1024
+    if (pack_funding) {
+      const unsigned mask = w.margin_accounts[a], bit = 1u << (a % 32);
+      if (mask & 1) atomicOr(&routed_funded_global[a / 32], bit);
+      if (mask & 2) atomicOr(&routed_funded_global[funded_words + a / 32], bit);
     }
-  } else {
-    for (uint32_t a = rank; a < ACCOUNTS; a += group.size()) check_account(a);
+#endif
   }
   if (__any_sync(0xffffffffu, unsafe) && (threadIdx.x & 31) == 0) atomicOr(&w.endpoint_unsafe, 1u);
 #if TC_PACKED_ENDPOINT_UPPER
@@ -963,7 +914,7 @@ static __device__ __noinline__ EndpointBalance* prepare_endpoints(const MarketSt
   // A wide quantity on one account can spoil the market-wide packing test.
   // The ordinary signed-arithmetic guard stays authoritative for every account.
   if constexpr (ACCOUNTS > 1024 || sizeof(w.co_order[0])/sizeof(uint64_t) >= ACCOUNTS) {
-    if (*reinterpret_cast<volatile uint32_t*>(&w.endpoint_unsafe)==2u) {
+    if (!skip_accounts && *reinterpret_cast<volatile uint32_t*>(&w.endpoint_unsafe)==2u) {
       // serial_margin_bound has finished with both the large-roster bid
       // totals and the small-roster contested order buffer.
 #if TC_MARKET_ACCOUNTS > 1024
@@ -1104,6 +1055,10 @@ extern "C" __global__ void tc_engine_branch_timing(uint64_t* out) {
 }
 #endif
 
+#if TC_RANGES
+__device__ unsigned long long tc_rg_paths[40];
+#endif
+
 // The window: `count` trades of one market, in stream order, at positions[i]. Every lane
 // of the group enters. On return (after the group's barrier) out, fills, fill_start and
 // fill_count are complete and the market is tc's.
@@ -1117,6 +1072,9 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
     w->active_accounts_complete = 0;  // Early-return engine paths never publish a list.
 #endif
     for (auto& x : w->words) x = 0;
+#if TC_RANGES
+    w->rg.needed = m->ranged_resting != 0;
+#endif
 #if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
     w->endpoint_lots = 0;
     w->endpoint_unsupported = w->endpoint_unsafe = 0;
@@ -1149,6 +1107,9 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
 #if TC_INDEX_PAR
   uint32_t cancel_flags = 0;
 #endif
+#if TC_RANGES
+  bool saw_range = false;
+#endif
   for (uint32_t i = group.rank(); i < count; i += group.size()) {
     const TxVector& row = trades[i];
     uint8_t reason = validate(m, &row);
@@ -1156,6 +1117,9 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
     reason = parallel::walk_slot_reason(&row, reason);
 #endif
     w->reasons[i] = reason;
+#if TC_RANGES
+    if (rg_needs_accounting(*m,row,reason)) saw_range = true;
+#endif
     if (count >= opt.index_min) w->rest_slots[i] = 0;
 #if TC_INDEX_PAR
     w->cancel_refs[i] = NIL;
@@ -1186,6 +1150,9 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
     }
 #endif
   }
+#if TC_RANGES
+  if (saw_range) atomicOr(&w->rg.needed,1u);
+#endif
 #if TC_INDEX_PAR
   const unsigned warp = __activemask();
   cancel_flags = __reduce_or_sync(warp, cancel_flags);
@@ -1219,6 +1186,18 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
   if (!group.rank()) w->diag[DIAG_VALIDATE] = diag_now() - v0;
 #endif
   const bool unsafe = (*reinterpret_cast<volatile uint32_t*>(&w->words[0]) & 1u) != 0;
+#if TC_RANGES
+  auto& rw = w->rg;
+  const uint32_t configured_lane = opt.lane;
+  const bool range_window = rw.needed != 0;
+  if (range_window) {
+    rg_certify_window(m,rw,trades,w->reasons,count,w->margin_accounts,group);
+    opt.lane = 1;
+  } else if (!group.rank()) {
+    atomicAdd(&tc_rg_paths[0],1ull);
+    atomicAdd(&tc_rg_paths[1],(unsigned long long)count);
+  }
+#endif
   bool contested = false;
   uint32_t nmin = ~0u;
 #if TC_CONTESTED_ON
@@ -1277,6 +1256,9 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
   }
 #endif
   if (!contested) {
+#if TC_RANGES
+    opt.lane = configured_lane;
+#endif
     const bool index = count >= opt.index_min;
     uint32_t* cancel_refs = nullptr;
 #if TC_INDEX_PAR
@@ -1303,6 +1285,37 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
     bool margin_certified = false;
     const uint8_t* margin_accounts = nullptr;
     EndpointBalance* endpoints = nullptr;
+    bool rg_fallback = false;
+#if TC_RANGES
+    if (range_window) {
+      margin_accounts = w->margin_accounts;
+      margin_certified = !rw.needs_endpoints && !rw.n_uncert;
+#if TC_CO_SERIAL_MARGIN_BOUND && TC_MARKET_ACCOUNTS > 1024
+      if (!group.rank()) {
+        w->active_count = rw.nactive;
+        w->active_accounts_complete = rw.nactive <= Tile + ORDERS;
+      }
+      for (uint32_t j = group.rank(); j < min(rw.nactive, Tile + ORDERS); j += group.size())
+        w->active_accounts[j] = rw.active[j];
+      group.sync();
+#endif
+      if (!rw.failed && rw.needs_endpoints) {
+#if TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
+        endpoints = prepare_endpoints(*m, trades, count, *w, group, !rw.n_uncert && opening && count >= RING,
+                                      rw.is_ranged, m->rterms.pool);
+#endif
+      }
+      rg_fallback = rw.failed || (rw.needs_endpoints && !endpoints);
+      if (rg_fallback) {
+        // Cash operations can touch another account outside the book roster.
+#if TC_CO_SERIAL_MARGIN_BOUND && TC_MARKET_ACCOUNTS > 1024
+        if (!group.rank()) w->active_accounts_complete = 0;
+#endif
+        rg_prepare_exact(rw, group);
+      }
+      if (rw.n_uncert) opening = nullptr;
+    } else {
+#endif
 #if TC_CO_SERIAL_MARGIN_BOUND
     margin_certified = serial_margin_bound(m, trades, count, *w, group);
     if constexpr (Tile >= CONTESTED_MIN_TILE) margin_accounts = w->margin_accounts;
@@ -1311,8 +1324,26 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
       endpoints = prepare_endpoints(*m, trades, count, *w, group, opening && count >= RING);
 #endif
 #endif
+#if TC_RANGES
+    }
+#endif
     if (!margin_certified && !endpoints) opening = nullptr;
     if (blk == 0) {
+#if TC_RANGES
+      if (rg_fallback) {
+        if (threadIdx.x == 0) {
+          rw.failed = 1;
+          rg_exact_window(m, rw, trades, positions, w->reasons, count, out, fills, fill_start, fill_count);
+          w->words[1] = 1;
+          atomicAdd(&tc_rg_paths[12], 1ull);
+          atomicAdd(&tc_rg_paths[13], (unsigned long long)count);
+#if TC_CB_FOREGROUND_PROJECTION
+          parallel::foreground_done(idle, 0);
+#endif
+        }
+      } else
+#endif
+      {
       TC_ENGINE_DIAG_AT(s0);
       Place p = place_of(m, &w->index, w->bitmap);
 #if defined(TC_INDEX_PAR) && TC_INDEX_PAR
@@ -1333,6 +1364,12 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
 #endif
       TC_ENGINE_DIAG_AT(s1);
       uint32_t k;
+#if TC_RANGES
+      if (range_window && rw.n_uncert)
+        k = serial_range_rg_hybrid(p.m, rw, m, *p.ws, p.bm, w->reasons, positions, count, out, fills, fill_start,
+                                   w->rest_slots, w->cancel_refs, cancel_refs != nullptr, margin_accounts, endpoints);
+      else
+#endif
 #if TC_PACKED_PENDING_REPLACE
       if (opening && endpoints && blockDim.x >= 64 && count >= RING && select_pending_range(trades, count))
         k = serial_range<true>(p, m, trades, w->reasons, positions, out, fills, fill_start, 0, count, 0, unsafe, index,
@@ -1349,6 +1386,9 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
                                 opening, packed_ran
 #if TC_PACKED_ENDPOINT_UPPER && TC_CO_SERIAL_MARGIN_BOUND && !defined(TC_BREAK_CO_NET_SIDES)
                                 , endpoints && !(w->endpoint_unsafe & 2u)
+#if TC_RANGES
+                                  && !range_window
+#endif
 #else
                                 , false
 #endif
@@ -1377,6 +1417,7 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
         w->diag[DIAG_SERIAL_EVENTS] = count; w->diag[DIAG_INDEX] = index;
       }
 #endif
+      }
     } else {
       // Block zero owns the ordered walk. Independent work may use the other
       // resident blocks until the grid rejoins for the event leaves.
@@ -1391,6 +1432,7 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
     }
 #endif
     group.sync();
+    if (rg_fallback) return;
 #if TC_ENGINE_BRANCH_TIMING
     if (!group.rank() && nblk > 1) {
       const auto ordered = w->ordered_done, other = w->other_done;
@@ -1417,10 +1459,24 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
       }
       group.sync();
     }
-#if TC_CO_SERIAL_MARGIN_BOUND
+#if TC_CO_SERIAL_MARGIN_BOUND || TC_RANGES
     if (margin_accounts) {
-      post_certified(*m, trades, out, fills, fill_start, count, endpoints ? nullptr : margin_accounts, group);
+      post_certified(*m, trades, out, fills, fill_start, count, (endpoints
+#if TC_RANGES
+          || (range_window && rw.n_uncert)
+#endif
+          ) ? nullptr : margin_accounts, group);
       group.sync();
+    }
+#endif
+#if TC_RANGES
+    if (range_window) {
+      post_certified_ranges(m, rw, trades, positions, count, out, fills, fill_start, *fill_count, group);
+      if (!group.rank()) {
+        const unsigned path = rw.n_uncert ? 8 : 6;
+        atomicAdd(&tc_rg_paths[path], 1ull);
+        atomicAdd(&tc_rg_paths[path + 1], (unsigned long long)count);
+      }
     }
 #endif
     return;
@@ -1437,4 +1493,5 @@ __device__ __noinline__ void window(MarketState* m, const TxVector* trades, cons
 #endif
   group.sync();
 }
+
 }  // namespace tc::engine

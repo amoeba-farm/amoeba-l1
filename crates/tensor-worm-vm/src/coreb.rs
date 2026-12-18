@@ -9,5 +9,6 @@ pub mod leaf;
 pub mod manifest;
 pub mod market;
 pub mod registry;
+pub mod replay;
 pub mod staging;
 pub mod wire;

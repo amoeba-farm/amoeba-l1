@@ -46,31 +46,41 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
   if (transfer_request(bytes,length)) return apply_transfer_credit(s,genesis,bytes,length,result,scratch);
 #endif
   if (bridge_chain::is_deposit(bytes, length)) return apply_bridge_deposit(s, genesis, bytes, length, result, scratch);
-#if TC_WORM_VM
+#if TC_WORM_VM && !TC_UNIFIED_WORM_VM
   // Kind 23 WORM_FUND, kind 12's form: bridged AMBA into an owner's worm-stake funds (worm/worm_vm_fund.cuh).
   if (bridge_chain::is_fund(bytes, length)) return apply_worm_vm_fund(s, genesis, bytes, length, result, scratch);
 #endif
-#if TC_SPOT
-  // Kind 23 on a spot market: the validators' observed AMBA into the base (bridge_chain.cuh apply_bridge_deposit).
+#if TC_SPOT || TC_UNIFIED
+  // Kind 23 on a spot market: the validators' observed AMBA into the base (bridge_chain.cuh apply_bridge_deposit);
+  // on the unified engine into the row's amba.
   if (bridge_chain::is_fund(bytes, length)) return apply_bridge_deposit(s, genesis, bytes, length, result, scratch);
 #endif
 #endif
 #if TC_WORM_GUARD
   if (worm::is_worm(bytes, length)) return apply_worm(s, genesis, bytes, length, result, scratch, verification);
 #endif
-#if TC_LIST_STREAM
+#if TC_LIST_STREAM && !TC_UNIFIED
   if (s.market.market == settle::LIST_STREAM) return WRONG_MARKET;  // no book: list rows only (section 8.1)
 #endif
   auto& p = scratch.parsed;
   if (!parse(bytes, length, p)) return MALFORMED;
   if (!equal(bytes+32, signing_chain(genesis.id), 32)) return WRONG_GENESIS;
+#if !TC_UNIFIED
+  // (The unified engine: a request names a section, and the engine answers one naming no live section, BAD_MARKET,
+  // with a chain position: contract 3.1 and 14.1. The chain id the signature binds names the chain.)
   if (p.market != s.market.market) return WRONG_MARKET;
+#endif
   if (p.account >= R) return UNKNOWN_ACCOUNT;
   if (!consistent(s)) return CORRUPT_STATE;
 #if TC_WORM_VM
   // A worm's sub-account is the VM's alone: nothing its slot signs or sends acts (docs/worm.md, section 6).
   // (A leader row's account field is always 0 and names no signer: not checked.)
+#if TC_UNIFIED_WORM_VM
+  // On a unified chain the bank is the engine's (worm/worm_vm_unified.cuh), and a worm's sub-account the same rule's.
+  if (!worm_vm_row(p.kind) && s.market.worm_open && tc_worm::coreb::is_bound(s.market.worm, p.account)) {
+#else
   if (!worm_vm_row(p.kind) && tc_worm::coreb::is_bound(s.worm_vm, p.account)) {
+#endif
     result.control = 2u << 8 | 8u; return WORM_REFUSED;
   }
   // (A tick places its orders inside its own event: there is no open group for a later row to end. 9 December.)
@@ -193,6 +203,31 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
     if (state == NONCE_USED) return ALREADY_EXECUTED;
     if (state == NONCE_DEAD) return NONCE_EXPIRED;
   }
+#if TC_UNIFIED
+  // MOVE (contract 14.8, shared-usdc 10's rule for an IN): a destination past the roots is MALFORMED (its row could
+  // not carry: an opening takes R rows); with an open tag T, the slot credited is the requested one when it is
+  // keyless and bound to T, or bound to nothing with an empty row, else the next such in d+1 .. R-1, 0 .. d-1; none:
+  // ACCOUNT_TAKEN (no position). The engine is handed that slot; a tag of another form is the engine's BAD_FORMAT.
+  const bool moving = p.kind == CASH && p.trade.op == uni::OP_MOVE;
+  uint32_t move_slot = 0;
+  uint64_t move_tag = 0;
+  if (moving) {
+    if (p.trade.target >= R) return MALFORMED;
+    move_slot = uint32_t(p.trade.target);
+    const uint64_t tag = p.trade.reserved[1];
+    if (tag && (tag & 7) == 1) {
+      uint32_t found = R;
+      for (uint32_t i = 0; i < R && found == R; ++i) {
+        const uint32_t b = (move_slot + i) % R;
+        if (!root_keyed(s, b) &&
+            (s.roots[b].revoked == tag || (!s.roots[b].revoked && !s.market.rows[b].usdc && !s.market.rows[b].amba)))
+          found = b;
+      }
+      if (found == R) return ACCOUNT_TAKEN;
+      move_slot = found; move_tag = tag;
+    }
+  }
+#endif
   // A grant's key: GRANT's body, GRANT_KEYED's bytes 32..63 (the Ed25519 key, or sha256 of the Falcon key). Its
   // scheme mark (Session.pad_align): 0 Ed25519, SCHEME_FALCON. A GRANT_KEYED of another scheme is SCHEME_REFUSED,
   // one of scheme 0x02 needs both KEY parts of its key pending for its account (KEY_INCOMPLETE; apply_key's rule
@@ -322,6 +357,13 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 #else
   if (p.kind == TRADE) {
 #endif
+#if TC_UNIFIED
+    // The unified engine (contract 3 and 14.8): every phase, credit-owner and market rule is the engine's, per section.
+    // A MOVE's destination was resolved above (move_slot); its funding word is set once the engine moved the money.
+    if (moving) p.trade.target = move_slot;
+    execution.apply(&s.market, &p.trade, &result.trade, id);
+    if (moving && move_tag && result.trade.status == STATUS_ACCEPTED) s.roots[move_slot].revoked = move_tag;
+#else
 #if TC_SETTLEMENT
     // Closed or Final: refused (MARKET_CLOSED, or its own validation reason).
 #if TC_FORMAT_B && TC_COLLATERAL
@@ -350,13 +392,21 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 #else
     execution.apply(&s.market, &p.trade, &result.trade);
 #endif
+#endif  // TC_UNIFIED
 #if TC_WORM_VM
   } else if (p.kind == WORM_REGISTER || p.kind == WORM_CONTROL) {
     // Every v2 rule before the first change (refused: no position, the nonce unused); applied: the effects, then the
     // position, the nonce and the receipt below, its leaf binding the manifest head (record).
+#if TC_UNIFIED_WORM_VM
+    // The engine's (worm/worm_vm_unified.cuh): applied, it took the bank section's position and the chain's (the
+    // engine's count) and formed the leaf binding `id` and the manifest head after it.
+    const Admission v2 = apply_worm_vm_signed(s, p, id, result);
+    if (v2 != APPLIED) return v2;
+#else
     const Admission v2 = apply_worm_vm_signed(s, p, result);
     if (v2 != APPLIED) return v2;
     ++s.market.executed;
+#endif
   } else {
 #else
   } else {
@@ -442,7 +492,7 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 #endif
   }
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
   saved.session = root ? root_receipt_word(p.kind, p.trade.op, p.trade.side) : p.session; saved.nonce = p.nonce;
 #else
   saved.session = root ? root_receipt_word(p.kind, p.trade.op) : p.session; saved.nonce = p.nonce;
@@ -463,7 +513,11 @@ static __device__ __noinline__ Admission apply_with(State<R,S,H>& s, const Genes
 template<uint32_t R, uint32_t S, uint32_t H>
 static __device__ __noinline__ Admission apply(State<R,S,H>& s,const Genesis<R>& genesis,
     const uint8_t* bytes,uint32_t length,Result& result,Scratch& scratch) {
+#if TC_UNIFIED
+  ScalarVerification verification;ScalarExecution execution;execution.marks=unified_marks(s);
+#else
   ScalarVerification verification;ScalarExecution execution;execution.kept=&s.kept;
+#endif
 #if TC_MAKER_SLOTS
   execution.bank_kept=&s.bank_kept;
 #endif

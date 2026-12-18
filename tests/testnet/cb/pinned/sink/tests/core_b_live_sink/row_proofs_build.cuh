@@ -282,7 +282,12 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
       if (uint64_t(t)+r.trade.rested>=m) { proof_good=0; continue; }
       for (uint32_t j=1; j<=r.trade.rested; ++j) {
         uint8_t placed[32];
+#if TC_UNIFIED_WORM_VM
+        // A unified chain's placements bind the section's tick id (auth/record.cuh worm_uni_placed).
+        tc_worm::coreb::placement_leaf(r.trade.position,j,placed);
+#else
         tc_worm::coreb::placement_leaf(r.position,j,placed);
+#endif
         merkle::b::receipt_leaf(placed,number,slot,proof_leaves[t+j]);
       }
     }
@@ -291,13 +296,20 @@ template<typename G, typename Src> __device__ void build_row_proofs(G g, const S
     uint8_t id[32], leaf[32];
     Outcome o{}; o.position=r.position; o.status=r.trade.status; o.reason=r.trade.reason; o.fills=r.trade.fills;
     o.filled=r.trade.filled; o.rested=r.trade.rested; o.notional=r.trade.notional;
+#if TC_UNIFIED
+    // The unified engine (contract 14.1, 14.9, 20.5): the leaf of a row the engine formed (TRADE, CASH, IMPORT, a kind 12
+    // or 23 deposit) binds its outcome's position, the section's, which the reply carries in control | pad << 32; a
+    // control row's outcome holds the chain's (control_leaf). r.position, the chain's, remade no such row's leaf once
+    // the two counts parted (card run 12102334: every one went unproven and its client never had it released).
+    o.position=r.trade.position;
+#endif
     const uint32_t nf=TC_PROOF_RECORDS(r), at=src.fills_at(i);
     const bool have=!nf || (src.fills_of(i)==nf && at!=rf::NONE && at+nf<=src.pool_size());
     if (!have || !src.request_id(i,id) ||
 #if TC_WORM_VM
         !proof_worm_vm_bind(src,i,r,id) ||
 #endif
-#if TC_CREDIT
+#if TC_CREDIT || TC_UNIFIED_WORM_VM
         !proof_event_leaf(id,nf ? &src.fill(at) : nullptr,nf,&o,leaf) ||
 #else
         !merkle::b::event_leaf(id,nf ? &src.fill(at) : nullptr,nf,&o,merkle::b::RUNTIME_LEAF,leaf) ||

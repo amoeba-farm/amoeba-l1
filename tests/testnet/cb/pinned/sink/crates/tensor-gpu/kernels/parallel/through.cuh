@@ -37,6 +37,8 @@ namespace tc::parallel {
 // a time by tc::apply_event, because it was a single event; because a free slot
 // for every remainder could not be shown; because a replay disagreed with the
 // scan; because a balance was too near its bound; because a fill row was full.
+#if !TC_UNIFIED
+// (TC_UNIFIED: the scan bound over MarketState is not compiled; the sections run on the scalar walk until U3.)
 enum ScanFallback : uint32_t { SCAN=0, SCAN_SMALL=1, SCAN_CAPACITY=2,
   SCAN_UNSUPPORTED=3, SCAN_BALANCE_BOUND=4, SCAN_FILL_SCRATCH=5 };
 enum ThroughKind : uint32_t { T_IDLE=0, T_TAKER=1, T_JOIN=2, T_MAKER_CANCEL=3, T_TAKER_CANCEL=4 };
@@ -123,6 +125,11 @@ TC_FN void through_survey(const MarketState& m,const TxVector* events,unsigned c
 template<typename Work,typename Group>
 TC_FN void through_bound(const MarketState& m,const TxVector* events,unsigned count,Work& w,Group group) {
   bool tight=false;
+#if TC_RANGES
+  if (m.ranged_resting) tight = true;
+  for (unsigned i=group.rank(); i<count; i+=group.size())
+    if ((events[i].op==OP_LIMIT && events[i].pad) || (events[i].account==m.rterms.pool && m.pool_e_bound)) tight=true;
+#endif
   for(unsigned a=group.rank();a<ACCOUNTS;a+=group.size()) {
     __int128 bound=0;
     for(unsigned i=0;i<count;++i) {
@@ -130,7 +137,7 @@ TC_FN void through_bound(const MarketState& m,const TxVector* events,unsigned co
       if(tx.op!=OP_LIMIT&&tx.op!=OP_CANCEL){tight=true;continue;}
       if(tx.account!=a||tx.op!=OP_LIMIT)continue;
       if(validate(&m,&tx)!=OK){tight=true;continue;}
-      bound+=(__int128)CO_K*tx.qty*(tx.side==BID?(int64_t)tx.price:CO_TOP-(int64_t)tx.price);
+      bound+=(__int128)market_k(m)*tx.qty*(tx.side==BID?(int64_t)tx.price:CO_TOP-(int64_t)tx.price);
     }
 #ifdef TC_BREAK_CO_SKIP_ALWAYS
     (void)bound;  // Broken build: the bound never sends a window to tc's check.
@@ -477,7 +484,7 @@ TC_FN void through_apply(MarketState& m,const TxVector* events,const uint64_t* p
       Order* maker_order=&m.orders[slot];
       int64_t lots=side==BID?int64_t(fill.qty):-int64_t(fill.qty);
 #if TC_COLLATERAL
-      int64_t cash=lots*int64_t(fill.price)*CO_K;
+      int64_t cash=lots*int64_t(fill.price)*market_k(m);
       co_agg_add(m.agg[maker_order->account],opp,-int64_t(fill.qty),fill.price);
       Balance* maker=&m.accounts[maker_order->account];
       if(maker!=taker) {
@@ -551,4 +558,5 @@ TC_FN bool through_seal(uint8_t* digest,const TxVector& tx,unsigned e,Work& w) {
   return true;
 }
 #endif
+#endif  // !TC_UNIFIED
 } // namespace tc::parallel

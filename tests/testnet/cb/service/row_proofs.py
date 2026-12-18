@@ -74,10 +74,12 @@ def request_id(request):
     return sha(REQUEST_DOMAIN + request[:AUTH_HEADER + body])
 
 
-def row_head(row):
+def row_head(row, section=False):
     """The outcome head a compact reply row carries: identity 32, position u64, admission, kind, status, reason,
-    control u32, fills, filled, rested u32, notional u64 (service.chain_outcome)."""
-    position = struct.unpack_from('<Q', row, 32)[0]
+    control u32, fills, filled, rested u32, notional u64 (service.chain_outcome). `section`: a unified chain's TRADE,
+    CASH, IMPORT or deposit (kinds 12, 23) row, whose head binds the outcome's section position (contract 14.1, 14.9,
+    20.5: control | pad << 32; the compact row carries control, the low 32 bits), not the chain's."""
+    position = struct.unpack_from('<I' if section else '<Q', row, 44 if section else 32)[0]
     status, reason = row[42], row[43]
     fills, filled, rested, notional = struct.unpack_from('<IIIQ', row, 48)
     return outcome_head(position, status, reason, fills, filled, rested, notional)
@@ -391,10 +393,48 @@ PLACEMENT_VECTORS = (
 )
 
 
-def proven_leaf(request, row, proof, spot=False):
+# A unified chain's rows whose event leaf the engine forms over its outcome's position (tc/unified.cuh apply_request and
+# apply_import: the section's, 0 for none; auth/record.cuh keeps it as the row's leaf): TRADE, CASH, IMPORT and the bridge
+# deposits, kinds 12 and 23 (BRIDGE_IN on the first live section, bridge_chain.cuh). Every other kind's leaf is a control
+# leaf over the chain's position (auth/record.cuh control_leaf). What the stand-in's card forms its leaves from
+# (fake_chain.card_leaves).
+UNIFIED_ENGINE_KINDS = (3, 9, 7, 12, 23)
+# A unified chain's rows whose reply carries that section position in control | pad << 32 (core_b_external_api.cuh
+# capture_fields, contract 14.1), so their head binds it: the same kinds. The deposits joined TRADE, CASH and IMPORT in
+# contract 20.5 (card run 12102334): before, a deposit's reply carried control 0 and its proof could not be checked.
+UNIFIED_SECTION_KINDS = UNIFIED_ENGINE_KINDS
+# With the engine's worm (TC_UNIFIED_WORM_VM; docs/worm.md 6.8, stage 3) an applied v2 row
+# (kinds 19-22; a paired root's AWAITING_BACKUP opening is a control row, status CONTROL_STATUS) is the engine's event:
+# its leaf is the unified event leaf over its bound request (worm_vm_bound: the request id and the manifest head after
+# it) and its head as it is (no fill records: a TICK's head counts its batch's fills), over the bank section's position,
+# which its reply carries in control | pad << 32 as the rows above do (core_b_external_api.cuh capture_fields); its head's
+# status is the engine's (0). unified_worm_leaf is that leaf (tc/unified_worm.cuh worm_close).
+UNIFIED_WORM_KINDS = (19, 20, 21, 22)
+
+
+def unified_worm_row(kind, row):
+    """Whether an applied unified reply row of `kind` is an engine v2 event (not a paired root's backup opening)."""
+    return kind in UNIFIED_WORM_KINDS and len(row) > 42 and row[42] != CONTROL_STATUS
+
+
+def unified_worm_leaf(request, head, manifest):
+    """The engine's event leaf of a unified v2 row: H(event-leaf/b1 || worm_vm_bound(request id, manifest) || head)."""
+    return hashlib.sha256(LEAF_B + worm_vm_bound(request_id(request), manifest) + head).digest()
+
+
+def proven_leaf(request, row, proof, spot=False, unified=False):
     """(receipt leaf, None): the leaf the applied compact `row` answering `request` hashes to with what `proof` adds
     (its fills, arrival and ring slot; a v2 row's manifest head), the one verify_row places under the root; or (None,
     reason) when the row and the proof do not make one."""
+    event, why = proven_event(request, row, proof, spot, unified)
+    if event is None:
+        return None, why
+    return receipt_leaf(event, proof['arrival'], proof['slot']), None
+
+
+def proven_event(request, row, proof, spot=False, unified=False):
+    """(event leaf, None): the row's event leaf (auth/record.cuh: the state's history after it, a TICK's parent hash
+    when it is the row before one; worm_replay.py), the one proven_leaf puts in a receipt; or (None, reason)."""
     if proof is None:
         return None, 'no proof'
     if proof.get('bad'):
@@ -408,34 +448,45 @@ def proven_leaf(request, row, proof, spot=False):
     # v2 row's control is 0 and its code is in rested (its head is a control head all the same).
     kind, control = reply_kind(request, row), struct.unpack_from('<I', row, 44)[0]
     filled, rested = struct.unpack_from('<II', row, 52)
+    if unified and unified_worm_row(kind, row):
+        # The engine's v2 event (stage 3): the section position in control, the head as it is, the manifest head the
+        # proof carries (TC/api-proof/v3), no fill records.
+        if row[41] != kind:
+            return None, 'kind or control differs from the head'
+        manifest = proof.get('head')
+        if manifest is None or len(manifest) != 32:
+            return None, "no manifest head (a v2 row's proof carries it: TC/api-proof/v3)"
+        if proof['fill_records']:
+            return None, 'fill count differs'
+        return unified_worm_leaf(request, row_head(row, True), manifest), None
+    section = unified and kind in UNIFIED_SECTION_KINDS
     # A spot market's kind 23 is its AMBA deposit (service_spot.py; TC_SPOT has no v2 bank): an amount row, no v2 leaf.
     v2 = not spot and worm_vm_leaf_row(kind, row)
     if row[41] != kind or (v2 and (row[42] != CONTROL_STATUS or control or filled != kind)) or (
-            not v2 and row[42] == CONTROL_STATUS and (filled != kind or rested != control)):
+            not v2 and not section and row[42] == CONTROL_STATUS and (filled != kind or rested != control)):
         return None, 'kind or control differs from the head'
     manifest = None
     if v2:
         manifest = proof.get('head')
         if manifest is None or len(manifest) != 32:
             return None, "no manifest head (a v2 row's proof carries it: TC/api-proof/v3)"
-    head = row_head(row)
+    head = row_head(row, section)
     if kind in AMOUNT_KINDS:
         if proof['fill_records']:
             return None, 'fill count differs'
     elif struct.unpack_from('<I', head, 12)[0] != len(proof['fill_records']):
         return None, 'fill count differs'
     try:
-        event = event_of(request, proof['fill_records'], head, kind, manifest)
+        return event_of(request, proof['fill_records'], head, kind, manifest), None
     except (ValueError, AssertionError, struct.error):
         return None, 'malformed'
-    return receipt_leaf(event, proof['arrival'], proof['slot']), None
 
 
-def verify_row(request, row, proof, receipt_root, spot=False):
+def verify_row(request, row, proof, receipt_root, spot=False, unified=False):
     """(True, None) when the applied compact `row` answering `request` is the leaf `proof` places in the tree whose
     root is `receipt_root` (the certified range's), else (False, reason). `spot`: the row is a spot market's (its kind
     23 an amount row)."""
-    leaf, why = proven_leaf(request, row, proof, spot)
+    leaf, why = proven_leaf(request, row, proof, spot, unified)
     if leaf is None:
         return False, why
     if proof.get('batch') is not None:
@@ -455,8 +506,16 @@ def fill_record(maker_position, maker_account, price, qty):
     return struct.pack('<QIIII', maker_position, maker_account, price, qty, 0)
 
 
-def leaf_of(request, row, fills, arrival, slot, manifest=None):
-    return receipt_leaf(event_of(request, fills, row_head(row), reply_kind(request, row), manifest), arrival, slot)
+def leaf_of(request, row, fills, arrival, slot, manifest=None, unified=False):
+    kind = reply_kind(request, row)
+    head = row_head(row, unified and kind in UNIFIED_SECTION_KINDS)
+    return receipt_leaf(event_of(request, fills, head, kind, manifest), arrival, slot)
+
+
+def leaf_at(request, row, fills, arrival, slot, position):
+    """leaf_of's receipt leaf with its head over `position` in place of the row's: the card's side, the leaf the engine
+    formed or the one the leader's proof builder remakes, each over the position it binds (fake_chain.card_leaves)."""
+    return leaf_of(request, row[:32] + struct.pack('<Q', position) + row[40:], fills, arrival, slot)
 
 
 def encode_parts(k, row_index, leaf, leaves, slot, arrival, fills, path):
@@ -499,19 +558,24 @@ def encode_batch(k, levels, entries, extras=None):
     return out + b''.join(nodes)
 
 
-def range_batches(k, rows, clients=None, heads=None):
+def range_batches(k, rows, clients=None, heads=None, unified=False, leaves_of=None, unproven=()):
     """The card's batching (core_b_live_sink.cu build_row_proofs), byte for byte: rows as range_proofs takes them,
     `clients` {row index: client} (None: one client). Returns (receipt root, [(first row, last row, [row indices],
     payload)]) in the card's part order: by window, then by each client's first row in it, then in row order; a row
     whose entry and proof would not fit one datagram alone goes as its v1 parts (each its own item). `heads` {row
     index: manifest head} (TC_WORM_VM): the applied v2 rows the sink holds the head of, each proven in a TC/api-proof/v3
     batch apart from its client's other rows (a TICK's entry with its number and time from its bytes); a TICK's
-    placements' receipts follow its own leaf in the tree (row_proofs_build.cuh)."""
+    placements' receipts follow its own leaf in the tree (row_proofs_build.cuh). `unified`: a unified chain's rows (a
+    TRADE, CASH, IMPORT or deposit head binds its section position: contract 14.9, 20.5). `leaves_of` {row index: receipt leaf}: the
+    leaf the chain's engine formed for a row where it is not the one leaf_of makes (the tree is over the engine's
+    leaves); `unproven`: rows the builder proves nothing of, their leaves in the tree and no entry or part for them (the
+    card's unproven_rows: a row whose leaf its builder did not remake)."""
     heads = heads or {}
+    leaves_of = leaves_of or {}
     leaves, info, extras = [], {}, {}
     for index, request, row, fills, arrival, slot in rows:
         info[index] = (len(leaves), fills, arrival, slot)
-        leaves.append(leaf_of(request, row, fills, arrival, slot, heads.get(index)))
+        leaves.append(leaves_of.get(index) or leaf_of(request, row, fills, arrival, slot, heads.get(index), unified))
         if index in heads:
             extras[index] = (heads[index], *(tick_fields(request) if row[41] == WORM_TICK else (0, 0)))
         placed = tick_placements(row)
@@ -527,6 +591,8 @@ def range_batches(k, rows, clients=None, heads=None):
                if BATCH_HEAD + ENTRY + extra(i) + len(fills) * FILL + solo_nodes(m, t) * HASH <= PAYLOAD}
     firsts, chains = [], {}
     for i in sorted(info):
+        if i in unproven:
+            continue
         if i not in batched:
             if i not in extras:            # (a v2 row too big for a batch goes unproven: v1 parts carry no head)
                 firsts.append(i)

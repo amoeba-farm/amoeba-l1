@@ -44,10 +44,14 @@ extern "C" __global__ void tc_live_sink_checkpoint_attach(CheckpointState* snaps
 // and the opened keys' table. Once, after the attach, before the chain runs.
 extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   if (blockIdx.x || threadIdx.x) return;
-#if TC_MARKET_TRANSFER
+#if TC_RANGES
+  for (unsigned i = 0; i < 103; ++i) out[i] = 0;
+#elif TC_MARKET_TRANSFER
   for (unsigned i=0;i<85;++i) out[i]=0;
 #elif TC_SPOT
   for (unsigned i = 0; i < spot_term::CHECKPOINT_WORDS; ++i) out[i] = 0;
+#elif TC_UNIFIED
+  for (unsigned i = 0; i < uni_term::CHECKPOINT_WORDS; ++i) out[i] = 0;
 #else
   out[0]=0;
 #endif
@@ -58,12 +62,17 @@ extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   const auto& m = s->market;
   const auto& c = s->roots[0];
   const auto& v = s->sessions[0];
-#if !TC_SPOT
+#if !TC_SPOT && !TC_UNIFIED
   const auto& o = m.orders[0];
 #endif
   const auto* k = auth::opened_keys_pool;
   out[1] = sizeof(CheckpointState);
-#if TC_SPOT
+#if TC_UNIFIED
+  // The unified engine (contract 14.6): words 2-17 and 40-45 all ones (no single market or state-level record), its
+  // block at words 96-159 (core_b_unified.cuh checkpoint_layout): the driver's layout buffer must hold 160 words.
+  for (unsigned i = 2; i < 18; ++i) out[i] = UINT64_MAX;
+  uni_term::checkpoint_layout(m, s, out);
+#elif TC_SPOT
   // A spot market's words 2-17 (its 48-byte row, no futures total) and its block at words 85-92 (core_b_spot.cuh
   // checkpoint_layout; checkpoint_export.SPOT_LAYOUT): the driver's layout buffer holds 96 words.
   spot_term::checkpoint_layout(m, s, out);
@@ -105,10 +114,15 @@ extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   out[39] = auth::OPENED_POOL_CAP;
   // Version 2: the settlement record's fields (settle_words' order: phase, source, n, value, k, s; phase and source
   // one byte each, the rest u64), so a checkpoint keeps a Closed or Final market's record. No settlement: none.
-#if TC_SETTLEMENT
+#if TC_SETTLEMENT && !TC_UNIFIED
   const auto& r = s->settle.record;
   out[40] = at(&r.phase); out[41] = at(&r.source); out[42] = at(&r.n); out[43] = at(&r.value); out[44] = at(&r.k);
   out[45] = at(&r.s);
+#if TC_RELIST
+  if (live_committed(validator).settle.relist_week) {
+    out[93] = relist::MARK; out[94] = at(&s->settle.relist_week); out[95] = at(&s->settle.terms);
+  }
+#endif
 #else
   for (uint32_t i = 40; i < 46; ++i) out[i] = UINT64_MAX;
 #endif
@@ -167,6 +181,12 @@ extern "C" __global__ void tc_live_sink_checkpoint_layout(uint64_t* out) {
   out[80]=xfer::CHECKPOINT; out[81]=sizeof(CheckpointState);
   out[82]=xfer::size(xfer::section(live_committed(validator).market));
   out[83]=xfer::BASE; out[84]=xfer::count; out[1]=out[81]+out[82];
+#endif
+#if TC_RANGES
+  out[96] = 0x52414e4745533031ull;  // RANGES01, follows WRELIST1 at 93..95
+  out[97] = UINT64_MAX;  // distinguishes claim slots from the original field offsets
+  out[98] = at(&m.rterms); out[99] = at(&m.pool_pay_at_0); out[100] = at(&m.pool_slope[0]);
+  out[101] = at(&m.claims[0][0]); out[102] = at(&m.order_range[0]);
 #endif
 }
 // The committed state's address (the term's end, the chain stopped): the host reads it with the copy engine and checks

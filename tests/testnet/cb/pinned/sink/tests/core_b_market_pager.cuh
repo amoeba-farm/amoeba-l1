@@ -94,6 +94,16 @@ TC_FN void activate_market(uint32_t slot) {
 #endif
   m.last_used_seq=++page_sequence;
 }
+#if TC_UNIFIED
+// The unified engine: no image (protocol/market_compress.cuh); nothing is saved or paged, the one engine stays resident.
+template<class Group>
+__device__ __noinline__ bool save_market(MarketSlot&,bool,bool,Group) { return false; }
+template<class Group>
+__device__ __noinline__ bool page_market(uint32_t slot,Group g,bool=false,uint32_t=NIL,const void* =nullptr,uint64_t=0) {
+  (void)g;
+  return local.queue && slot==active_market_slot && market_slots[slot].active;
+}
+#else
 template<class Group>
 __device__ __noinline__ bool save_market(MarketSlot& m,bool full,bool saved_keys,Group g) {
   auto* saved=saved_keys?static_cast<const cmp::Header*>(m.compressed_buf):nullptr;
@@ -179,3 +189,4 @@ __device__ __noinline__ bool page_market(uint32_t slot,Group g,bool creating=fal
   }
   g.sync(); return true;
 }
+#endif  // TC_UNIFIED

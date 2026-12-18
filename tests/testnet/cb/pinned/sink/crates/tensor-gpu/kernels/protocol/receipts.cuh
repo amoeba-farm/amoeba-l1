@@ -414,8 +414,8 @@ TC_FN bool receipt_kind_known(uint32_t kind) {
 #if TC_MARKET_TRANSFER
   if (kind == 13u) return true;
 #endif
-#if TC_SPOT
-  if (kind == 23u) return true;   // a spot market's observed AMBA (bridge_chain.cuh, kind 12's form)
+#if TC_SPOT || TC_UNIFIED
+  if (kind == 23u) return true;   // a spot market's observed AMBA (bridge_chain.cuh, kind 12's form); the unified rows'
 #endif
   if (kind == 12u) return true;
   // A grant naming its scheme (auth_wire.cuh GRANT_KEYED; docs/keys-and-identity.md).

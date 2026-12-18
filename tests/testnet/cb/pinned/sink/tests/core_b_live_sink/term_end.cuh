@@ -33,7 +33,9 @@ TC_FN void roots_digest(const uint8_t* leaves, uint8_t out[32]) {
 }
 // service/genesis.py opening_hash of the opening this state is (or would be, at a term's end): the roots, the
 // resting orders in position order, the chain id field, the executed position, every root's row, each order, the
-// faucet flag, every root's cursor, the sessions in slot order, then a Closed or Final market's settlement record.
+// faucet flag, every root's cursor, the sessions in slot order, then a Closed or Final market's settlement record;
+// with capped ranges (TC_RANGES), after the record, the range block as genesis.py opening_hash ends an opening with
+// `capped`: ranges/v1, five u64 header words, eight packed claim words per root, then u64 pads in book order.
 // `pairs`: 2 x ORDERS words of scratch. False when the book's structure is not one a state holds.
 // `deprecated`: the market's deprecated schemes in the opening this is (the state's own at an opening check; at a term's
 // end, the state's with the deprecation its validator was asked to add: tc_live_sink_end_fields), hashed last, only when
@@ -45,7 +47,46 @@ TC_FN bool opening_digest(const St& s, const Gen& g, const uint8_t chain[32], ui
 #if TC_CAN_ACTIVATE_TRANSFER
                           ,const activation::Input* activate=nullptr
 #endif
+#if TC_RELIST
+                          ,const relist::Record* next_contract=nullptr
+#endif
                           ) {
+#if TC_UNIFIED
+  // The unified engine (contract 14.5): its engine part (rows, directory, the live sections), then the authority with
+  // every block present; no roll at a term's end (rolls are in-term ROLL imports).
+  Sha256 h; sha_init(&h);
+  if (!uni_term::opening_engine(h, s.market, runtime::ROOTS, chain)) return false;
+  for (uint32_t a = 0; a < runtime::ROOTS; ++a) {
+    hash_u64(h, s.roots[a].next); hash_u64(h, s.roots[a].exhausted); hash_u64(h, s.roots[a].revoked);
+  }
+  hash_u64(h, s.session_count);
+  for (uint32_t i = 0; i < s.session_count; ++i) {
+    const auto& v = s.sessions[i];
+    hash_u64(h, uint64_t(v.account) | (uint64_t(auth::session_active_word(v)) << 32)); hash_u64(h, v.id);
+    hash_u64(h, v.granted_at); sha_update(&h, v.key, 32); hash_u64(h, v.nonce.top); hash_u64(h, v.nonce.used);
+  }
+  uint64_t bridge_count = 0;
+  for (uint32_t a = 0; a < runtime::ROOTS; ++a)
+    if (auth::any_byte(carried_bridge_recipients[a], 32) || auth::cursor_changed(s.roots[a])) ++bridge_count;
+  hash_u64(h, bridge_count);
+  for (uint32_t a = 0; a < runtime::ROOTS; ++a) {
+    if (!auth::any_byte(carried_bridge_recipients[a], 32) && !auth::cursor_changed(s.roots[a])) continue;
+    uint8_t who[32];
+    if (!bridge_recipient_of(s, g, chain, a, who)) return false;
+    hash_u64(h, a); sha_update(&h, who, 32);
+  }
+  hash_u32(h, deprecated);
+#if TC_UNIFIED_WORM_VM
+  // The engine's worm bank (stage 2b, docs/worm.md 6.8): once opened, the next term carries
+  // it (its v2 section after the sessions, as a futures market's), so the opening binds it last, in the futures form:
+  // pad32("amoeba/tensor/worm-vm-open/v2") || the carried manifest head with this opening's chain field || units u64 ||
+  // 0 u64 (no oracle position: the mark is the section's) || 10,000 u32 (full margin). Never opened: nothing.
+  auth::worm_uni_opening(h, s.market, chain);   // worm/worm_vm_unified.cuh
+#endif
+  (void)pairs;
+  sha_final(&h, out);
+  return true;
+#else
   const auto& m = s.market;
 #if TC_SPOT
   // The spot market (spot_state.py opening_digest; core_b_spot.cuh): its own domain, the grid the term's end rolls to,
@@ -112,6 +153,9 @@ TC_FN bool opening_digest(const St& s, const Gen& g, const uint8_t chain[32], ui
   // A Closed or Final market's settlement record (open_carried's words after the sessions; settle_words' order). An
   // Open market's opening hashes as it did before the record was carried.
   const auto& r = s.settle.record;
+#if TC_RELIST
+  if (!next_contract)
+#endif
   if (r.phase != settle::PHASE_OPEN) {
     hash_u64(h, r.phase); hash_u64(h, r.source); hash_u64(h, r.n); hash_u64(h, r.value); hash_u64(h, r.k);
     hash_u64(h, r.s);
@@ -153,9 +197,69 @@ TC_FN bool opening_digest(const St& s, const Gen& g, const uint8_t chain[32], ui
     hash_u64(h, s.worm_vm_units); hash_u64(h, s.worm_vm_mark_n); hash_u32(h, s.worm_vm_margin_bps);
   }
 #endif
+#if TC_RELIST
+  if (next_contract || s.settle.relist_week) {
+    const auto contract = next_contract ? *next_contract : relist::current(s);
+    uint8_t tag[32]; pad_domain(tag, "amoeba/tensor/relist-contract/v1");
+    sha_update(&h, tag, 32);
+    hash_u64(h, contract.week_number); hash_u64(h, contract.expiry_ts);
+    hash_u64(h, contract.lo_value); hash_u64(h, contract.value_per_tick); hash_u64(h, contract.k);
+  }
+#endif
+#if TC_RANGES
+  // Re-encode the carried range block in the canonical opening order.
+  pad_domain(domain, "amoeba/dev-service/ranges/v1");
+  sha_update(&h, domain, 32);
+  hash_u64(h, pool_word(m.rterms)); hash_u64(h, m.rterms.sigma); hash_u64(h, m.rterms.spread_bps);
+  hash_u64(h, uint64_t(m.pool_pay_at_0)); hash_u64(h, rg_pool_max_e(&m));
+  sha_update(&h, reinterpret_cast<const uint8_t*>(m.claims), runtime::ROOTS * sizeof(m.claims[0]));
+  for (uint32_t side = 0; side < 2; ++side)
+    for (uint32_t p = 0; p < TICKS; ++p)
+      for (uint32_t i = m.levels[side][p].head; i != NIL; i = m.orders[i].next) hash_u64(h, m.order_range[i]);
+#endif
   sha_final(&h, out);
   return true;
+#endif  // TC_UNIFIED
 }
+#if TC_SPOT_TERMINAL
+// The adoption digest A of this spot state (the unified contract 16.4): U, 14.5's opening
+// digest of the unified opening that adopts it (core_b_spot_adopt.cuh's engine part, then the authority as the unified
+// branch above hashes it with no session carried: every cursor, C = 0, the bridge recipients by today's rule, the
+// deprecated set), wrapped with the record (core_b_adoption.cuh): this chain `chain`, its terminal term's genesis, the
+// end position and `spot_hash` (the spot-form next opening this term end would otherwise sign), the identity slot map.
+template<typename St, typename Gen>
+TC_FN bool adoption_digest(const St& s, const Gen& g, const uint8_t chain[32], const uint8_t genesis[32],
+                           uint64_t position, const uint8_t spot_hash[32], uint32_t deprecated, uint8_t out[32]) {
+  Sha256 h; sha_init(&h);
+  if (!tc::spot_adopt::opening_engine(h, s.market, runtime::ROOTS, chain, g.test_faucet != 0, s.market.market))
+    return false;
+  for (uint32_t a = 0; a < runtime::ROOTS; ++a) {
+    hash_u64(h, s.roots[a].next); hash_u64(h, s.roots[a].exhausted); hash_u64(h, s.roots[a].revoked);
+  }
+  hash_u64(h, 0);   // sessions: not carried (16.3)
+  uint64_t bridge_count = 0;
+  for (uint32_t a = 0; a < runtime::ROOTS; ++a)
+    if (auth::any_byte(carried_bridge_recipients[a], 32) || auth::cursor_changed(s.roots[a])) ++bridge_count;
+  hash_u64(h, bridge_count);
+  for (uint32_t a = 0; a < runtime::ROOTS; ++a) {
+    if (!auth::any_byte(carried_bridge_recipients[a], 32) && !auth::cursor_changed(s.roots[a])) continue;
+    uint8_t who[32];
+    if (!bridge_recipient_of(s, g, chain, a, who)) return false;
+    hash_u64(h, a); sha_update(&h, who, 32);
+  }
+  hash_u32(h, deprecated);
+  uint8_t u[32];
+  sha_final(&h, u);
+  tc::adoption::Record r{};
+  r.count = 1; r.market = s.market.market; r.kind = tc::adoption::KIND_SPOT; r.roots = runtime::ROOTS;
+  for (uint32_t i = 0; i < 32; ++i) { r.chain[i] = chain[i]; r.genesis[i] = genesis[i]; r.export_hash[i] = spot_hash[i]; }
+  r.position = position; r.section = s.market.market; r.map = tc::adoption::MAP_IDENTITY;
+  uint8_t record[tc::adoption::RECORD_BYTES];
+  tc::adoption::write_record(record, r);
+  tc::adoption::wrap(u, record, out);
+  return true;
+}
+#endif
 // sha256("amoeba/tensor/next-validators/v1", N u32, each validator's 897-byte Falcon key and weight u64[, the 32-byte
 // domain "amoeba/tensor/validator-slh/v1" and the N identity keys when the committee has them]): the digest
 // next-validators.json names (validator_keys.set_digest); `section` the committee as a host hands it (NEXT_BYTES: the

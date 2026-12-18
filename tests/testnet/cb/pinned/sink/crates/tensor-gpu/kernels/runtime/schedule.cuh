@@ -1,14 +1,20 @@
 #pragma once
 #include "../parallel/history_job.cuh"
+#if !TC_UNIFIED
+// (TC_UNIFIED: the runtime's tentative execution over MarketState copies is not ported; core B does not use it.)
 #include "../parallel/tentative_job.cuh"
+#endif
 #include "../parallel/check_job.cuh"
 
 namespace tc::runtime {
 using ReplayJob=parallel::HistoryJob<ROOTS,SESSIONS,HISTORY,BRANCHES,HISTORY>;
 using Admission=parallel::QueuedHistoryAdmission<ReplayJob>;
+#if !TC_UNIFIED
 using ExecutionJob=parallel::TentativeJob<ROOTS,SESSIONS,HISTORY,N>;
 using Execution=parallel::QueuedTentativeExecution<ExecutionJob>;
+#endif
 using CheckJob=parallel::CheckJob<N,HISTORY>;
+#if !TC_UNIFIED
 enum DispatchPhase : uint32_t {
   DISPATCH_IDLE, VALIDATOR_RX, VALIDATOR_DRIVE, VALIDATOR_RX_WAIT,
   VALIDATOR_DRIVE_WAIT, CLIENT_RX, CLIENT_RX_WAIT, CLIENT_FINISH, DISPATCH_FINISH,
@@ -46,4 +52,5 @@ struct Schedule {
     for(unsigned i=0;i<N+2;++i)owners[i]=0;
   }
 };
+#endif  // !TC_UNIFIED
 } // namespace tc::runtime

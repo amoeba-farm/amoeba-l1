@@ -14,10 +14,18 @@
 // free list, best prices and balances. Slot quotes are ordinary Order entries
 // whose `position` carries the quote id (bit 63 set).
 #pragma once
+#if TC_UNIFIED
+// The unified engine (TC_UNIFIED) takes only the byte writers and hash helpers below (the request ids of imports,
+// settle/chain.cuh, protocol/receipts.cuh); the slot layer over MarketState is not compiled.
+#include "../kernels/commitment/unified.cuh"
+#else
 #include "../kernels/commitment/market.cuh"
+#endif
 
 namespace tc::slots {
+#if !TC_UNIFIED
 using tc::merkle::GROUP;
+#endif
 
 // ---- Constants (reference.py "Slot constants", "Chain constants") -------------
 constexpr uint32_t SLOT_BANK = 256, MAX_LEVELS = 8, QUOTES_MAX = 2 * MAX_LEVELS;
@@ -120,6 +128,7 @@ static __device__ __noinline__ void hash_le(Sha256& h, uint64_t v, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) sha_byte(&h, uint32_t(v >> (8 * i)) & 0xFF);
 }
 
+#if !TC_UNIFIED
 // ---- The guard vector, version 3 (spec 2 section 3.2; "<BBBBHHIIIIQ") ------------
 struct Guard {
   uint8_t version, flags, ref, levels_max;
@@ -292,4 +301,5 @@ static __device__ __noinline__ uint32_t outside_best(const MarketState& m, uint3
   return NIL;
 }
 
+#endif  // !TC_UNIFIED
 }  // namespace tc::slots

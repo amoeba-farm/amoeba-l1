@@ -13,7 +13,7 @@
 //!   parameters, the ruling deadline) is a **proposal** case: passed, the
 //!   call runs at the close with the authority the operator had.
 //! - The operator's calendar duties are **automatic**: each board's next
-//!   quarter period is opened, and listed once the board can list, at the
+//!   period is opened, and listed once the board can list, at the
 //!   first node at or after their time.
 //!
 //! Every case is decided in node time, by [`super::OracleList::tick`], with
@@ -24,7 +24,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::oracle::calls::{Call, Decision, ListedMix, Target};
 use crate::oracle::records::{Ruling, CASE_OPEN};
-use crate::oracle::{claims, contracts, setup, Error, Oracle, PeriodStatus, Res};
+use crate::oracle::{claims, contracts, setup, Error, Oracle, PeriodKind, PeriodStatus, Res};
 use crate::vote::{Snapshot, Tally, VoteParams};
 use crate::Id;
 
@@ -32,7 +32,7 @@ use crate::Id;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct AutoBoard {
     pub product: [u8; 32],
-    /// The first contract's base (later ones: the previous settled value).
+    /// The listing base. Quarters after the first use the previous settled value.
     pub base: u64,
     /// `SettlementTarget` code of its contracts.
     pub target: u8,
@@ -368,8 +368,7 @@ pub fn next_quarter(now: u64) -> u64 {
     }
 }
 
-/// The operator's calendar, automatic: for each board, the period expiring
-/// at the next quarter boundary is opened (listing planned now), and every
+/// Open the upcoming quarter, or the next weekly contract after settlement. Every
 /// Forming period whose listing time has come is listed once the board can
 /// list (tried again at each node until then).
 pub(crate) fn calendar(o: &mut Oracle<'_>) -> Res<usize> {
@@ -382,23 +381,29 @@ pub(crate) fn calendar(o: &mut Oracle<'_>) -> Res<usize> {
         if o.board(&b.product).is_err() {
             continue;
         }
-        let expiry = next_quarter(o.now);
-        let key = contracts::period_address(&b.product, expiry);
-        // A later quarter's board (listed ahead of its quarter, its own period already open) gets no earlier one.
-        let later = o
-            .list
-            .periods
-            .values()
-            .any(|p| p.product_id == b.product && p.expiry_ts > expiry);
-        if o.list.period_at(&key).is_none() && !later {
-            let call = Call::CreateQuarterPeriod {
-                product: b.product,
-                planned_listing_ts: o.now,
-                expiry_ts: expiry,
-            };
-            if try_authorised(o, &call) {
-                done += 1;
+        let latest = o.list.latest_period(&b.product);
+        let create = match latest {
+            Some(p) if p.kind() == PeriodKind::Weekly => {
+                (p.status == PeriodStatus::Settled).then(|| Call::CreateWeeklyPeriod {
+                    product: b.product,
+                    planned_listing_ts: o.now,
+                    expiry_ts: crate::time::next_weekly_expiry(p.expiry_ts),
+                })
             }
+            _ => {
+                let expiry = next_quarter(o.now);
+                // A board listed ahead of its quarter already has its later period.
+                latest
+                    .is_none_or(|p| p.expiry_ts < expiry)
+                    .then_some(Call::CreateQuarterPeriod {
+                        product: b.product,
+                        planned_listing_ts: o.now,
+                        expiry_ts: expiry,
+                    })
+            }
+        };
+        if create.is_some_and(|call| try_authorised(o, &call)) {
+            done += 1;
         }
         let forming: Vec<(u64, u64)> = o
             .list
@@ -438,12 +443,24 @@ fn try_authorised(o: &mut Oracle<'_>, call: &Call) -> bool {
 }
 
 /// The listing's every input from the list: the board's items' mixes, the
-/// sealed terms carrying their commitment, and the base (the board's last
-/// settled value, or its genesis base).
+/// sealed terms carrying their commitment, and the base for this listing.
 fn list_automatically(o: &mut Oracle<'_>, b: &AutoBoard, expiry: u64) -> bool {
     let Ok(board) = o.board(&b.product) else {
         return false;
     };
+    // A new weekly listing fixes its opening from the new week's reference print.
+    // The gateway publishes that observation only once the signed successor opens.
+    if PeriodKind::of_expiry(expiry) == PeriodKind::Weekly
+        && o.list
+            .period(&b.product, expiry.saturating_sub(crate::time::WEEK))
+            .is_some()
+        && board.live.iter().any(|l| {
+            o.head(&b.product, l.head_id)
+                .is_ok_and(|h| h.value_source_ts < expiry - crate::time::WEEK)
+        })
+    {
+        return false;
+    }
     let mixes: Vec<ListedMix> = board
         .items
         .iter()
@@ -452,8 +469,8 @@ fn list_automatically(o: &mut Oracle<'_>, b: &AutoBoard, expiry: u64) -> bool {
             basis: i.basis,
         })
         .collect();
-    let (year, quarter) = ameba_oracle_heads::time::contract_quarter(expiry);
-    let start = ameba_oracle_heads::time::quarter_start(year, quarter);
+    let kind = PeriodKind::of_expiry(expiry);
+    let start = kind.start(expiry);
     let listed: Vec<([u8; 32], ListedMix)> = board
         .items
         .iter()
@@ -464,14 +481,17 @@ fn list_automatically(o: &mut Oracle<'_>, b: &AutoBoard, expiry: u64) -> bool {
     let hex: String = commitment.iter().map(|x| format!("{x:02x}")).collect();
     let terms = format!("{{\"mixCommitment\":\"{hex}\"}}").into_bytes();
     let terms_hash = setup::commitment(setup::SEALED, &terms).unwrap_or_default();
-    let base = o
-        .list
-        .periods
-        .values()
-        .filter(|p| p.product_id == b.product && p.status == PeriodStatus::Settled)
-        .max_by_key(|p| p.expiry_ts)
-        .map(|p| p.settlement_value)
-        .unwrap_or(b.base);
+    let base = match kind {
+        PeriodKind::Weekly => b.base, // Each week measures change from its new listing.
+        PeriodKind::Quarter => o
+            .list
+            .periods
+            .values()
+            .filter(|p| p.product_id == b.product && p.status == PeriodStatus::Settled)
+            .max_by_key(|p| p.expiry_ts)
+            .map(|p| p.settlement_value)
+            .unwrap_or(b.base),
+    };
     let calls = [
         Call::Seal {
             kind: setup::SEALED,

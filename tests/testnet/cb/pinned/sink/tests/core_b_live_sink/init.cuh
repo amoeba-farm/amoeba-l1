@@ -6,6 +6,8 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
                                             const uint8_t* expected,const uint64_t* economics,uint64_t* out
 #if TC_MARKET_TRANSFER
                                             ,uint64_t econ_bytes,const uint8_t* group,uint64_t group_bytes
+#elif TC_RELIST
+                                            ,uint64_t econ_bytes
 #endif
                                             ) {
   if (blockIdx.x || threadIdx.x) return;
@@ -27,7 +29,21 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
   constexpr uint64_t prefix=4+4ull*runtime::ROOTS+4*TC_CREDIT+2*TC_ORACLE_CASH;
   if (!economics || econ_bytes%8 || econ_bytes<8*prefix+80 || economics[3+4*runtime::ROOTS]) return;
 #endif
-#if TC_SPOT
+#if TC_RELIST && !TC_MARKET_TRANSFER
+  constexpr uint64_t prefix=4+4ull*runtime::ROOTS+4*TC_CREDIT+2*TC_ORACLE_CASH;
+  if (!economics || econ_bytes%8 || econ_bytes/8 <= prefix ||
+      economics[prefix] != econ_bytes/8-prefix-1) return;
+#endif
+#if TC_UNIFIED
+  // The unified engine's economics (the unified contract 14.2): UNIFECO1, R, the faucet
+  // flag, D, S, the rows, the directory and the sections (written into the engine after auth::init below), then the
+  // carried part. Here only the flag (the genesis's), as a futures opening's last economics word is.
+  if (economics[0] != uni_term::ECON_MARK || economics[2] > 1) return;
+  gen.test_faucet = economics[2] != 0;
+#if !TC_TEST_FAUCET
+  if (gen.test_faucet) return;   // a build without the test faucet refuses an opening that asks for it
+#endif
+#elif TC_SPOT
   // The spot market's economics (cb_live_term_openings.py opening_economics, its spot form; spot_state.py): the grid
   // [lo, step, LOT], each root's quote (USDC), then in service mode each root's base (AMBA), quote received, quote
   // sent, the faucet flag, base received, base sent. A grid no market can hold, or either asset's total past 2^62,
@@ -52,17 +68,29 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
 #else
   settle::Terms terms{}; terms.lo_value=economics[0]; terms.value_per_tick=economics[1]; terms.k=economics[2];
 #endif
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
 #elif defined(TC_TRAFFIC_ROOTS)
   // Traffic harness switch: economics carries one genesis collateral a root (3 + ROOTS words).
+#if TC_RANGES
+  // A long range can hold a negative cash balance. Check solvency after opening its range and book.
+  { __int128 total = 0;
+    if (!settle::terms_valid(terms)) return;
+    for (uint32_t i = 0; i < runtime::ROOTS; ++i) {
+      total += int64_t(economics[3 + i]);
+      auth::write64(gen.collateral[i], economics[3 + i]);
+    }
+    if (total < 0 || total > CO_TOTAL_MAX) return;
+  }
+#else
   { uint64_t total=0; if (!settle::terms_valid(terms)) return;
     for (uint32_t i=0;i<runtime::ROOTS;++i) { if (economics[3+i]>CO_TOTAL_MAX-total) return; total+=economics[3+i]; }
     for (uint32_t i=0;i<runtime::ROOTS;++i) auth::write64(gen.collateral[i],economics[3+i]); }
+#endif
 #else
   if (!settle::terms_valid(terms) || economics[3]>CO_TOTAL_MAX || economics[4]>CO_TOTAL_MAX-economics[3]) return;
   for (uint32_t i=0;i<2;++i) auth::write64(gen.collateral[i],economics[3+i]);
 #endif
-#if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING
+#if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING && !TC_UNIFIED
   // Service mode: the dev chain's deposits (docs/bridge.md) come through the
   // test faucet (collateral spec C6: test networks only); its flag is the last economics word (3 + 4 * ROOTS).
   gen.test_faucet=economics[3+4*runtime::ROOTS]!=0;
@@ -83,7 +111,13 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
   // and sent totals (3 + 4 * ROOTS words), then the faucet flag. The positions of a market sum to zero, and
   // each account's collateral already holds its cash. The counters carry so that a deposit's total, sent
   // again after a rollover, credits nothing twice.
-#if TC_SPOT
+#if TC_UNIFIED
+  // The unified engine (14.2): its rows, directory and sections, checked (uni_term::open_engine); out[1] the reason.
+  uint32_t engine_why = 0;
+  const uint64_t engine_words = uni_term::open_engine(cand.market, economics, UINT64_MAX, runtime::ROOTS, &engine_why);
+  if (!engine_words) { out[1] = engine_why; return; }
+  uni::kept_reset(cand.kept);   // written whole above: the kept trees are rebuilt at the first root
+#elif TC_SPOT
   // The spot market: no position; each root's base came in through the genesis (above), its counters here.
   for (uint32_t i=0;i<runtime::ROOTS;++i) {
     auto& r=cand.market.accounts[i];
@@ -98,11 +132,21 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
       cand.market.accounts[i].received=economics[3+2*runtime::ROOTS+i];
       cand.market.accounts[i].sent=economics[3+3*runtime::ROOTS+i];
     }
+#if TC_RANGES
+  }
+#else
     if (sum) return; }
 #endif
 #endif
+#endif
   validator.exec_authority_prefix.valid=0;
+#if !TC_UNIFIED
   cand.settle.terms=terms;
+#if TC_RELIST
+  cand.market.k=int64_t(terms.k);
+  cand.settle.relist_week=cand.settle.relist_expiry=0;
+#endif
+#endif
   cand.ring=&imports; cand.ring_mode=settle::RING_CHECK;
 #if defined(TC_TRAFFIC_ROOTS) && TC_SERVICE_OPENING
   // The rest of the chain's committed state (docs/runtime.md,
@@ -122,7 +166,9 @@ extern "C" __global__ void tc_live_sink_init(mb::Queue* queue,uint32_t role,cons
     cand.market.oracle_in=o[0]; cand.market.oracle_out=o[1]; }
 #endif
 #endif
-#if TC_SPOT
+#if TC_UNIFIED
+  const uint64_t* carried=economics+engine_words;          // after the engine part (14.2)
+#elif TC_SPOT
   const uint64_t* carried=economics+4+6*runtime::ROOTS;   // after the faucet flag, base received and base sent
 #else
   const uint64_t* carried=economics+4+4*runtime::ROOTS+4*TC_CREDIT+2*TC_ORACLE_CASH;

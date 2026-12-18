@@ -93,10 +93,10 @@ static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
   const uint32_t rank = grid.rank(), lanes = grid.size(), count = end - begin;
   if (!count || count > S || count > H || s->session_count || s->market.executed ||
       s->receipt_count || !auth::consistent(*s) || s->deprecated) return false;   // (deprecated: apply_with decides)
-#if TC_LIST_STREAM
+#if TC_LIST_STREAM && !TC_UNIFIED
   if (s->market.market == settle::LIST_STREAM) return false;
 #endif
-#if TC_SETTLEMENT
+#if TC_SETTLEMENT && !TC_UNIFIED
   if (s->settle.record.phase != settle::PHASE_OPEN) return false;
 #endif
   if (!rank) a.mixed_bad = 0;
@@ -105,8 +105,13 @@ static __device__ __noinline__ bool opening_grant_window(auth::State<R,S,H>* s,
   for (uint32_t i = begin + rank; i < end; i += lanes) {
     const auto& rq = requests[i];
     auth::Parsed p;
+#if TC_UNIFIED
+    if (!auth::parse(rq.bytes, rq.length, p) || p.kind != auth::GRANT || p.account >= R ||
+        !auth::equal(rq.bytes + 32, auth::signing_chain(genesis->id), 32) ||
+#else
     if (!auth::parse(rq.bytes, rq.length, p) || p.kind != auth::GRANT || p.account >= R ||
         p.market != s->market.market || !auth::equal(rq.bytes + 32, auth::signing_chain(genesis->id), 32) ||
+#endif
         !auth::root_keyed(*s, p.account) || !auth::root_key(*s, *genesis, p.account) ||
         auth::root_slh(*s, *genesis, p.account) ||   // a paired root's grant opens a backup context (apply_with)
         auth::r_committed(rq.bytes) ||                // and a Falcon-only root's with an R commitment is MALFORMED
@@ -267,7 +272,11 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
   }
   grid.sync();
   for (uint32_t i = begin + grid.rank(); i < end; i += grid.size()) {
+#if TC_UNIFIED
+    a->control_at[i] = control_boundary(requests[i], *genesis, s->chain);
+#else
     a->control_at[i] = control_boundary(requests[i], *genesis, s->market.market);
+#endif
     a->prepared_grant[i] = A::GRANT_TABLES;
 #if TC_CB_NONCE_PREFIX && !TC_MAKER_SLOTS
     if (a->control_at[i]) {
@@ -376,7 +385,7 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
       const uint64_t last = UINT64_MAX;
 #endif
       uint32_t state = !auth::consistent(*s) || x - b > H || base >= last || uint64_t(x - b) >= last - base;
-#if TC_SETTLEMENT
+#if TC_SETTLEMENT && !TC_UNIFIED
       uint32_t closed = s->settle.record.phase != settle::PHASE_OPEN;
 #else
       uint32_t closed = 0;
@@ -534,7 +543,7 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
             auto& saved = s->receipts[(position - 1) % H];
             saved = {}; saved.account = a->account[i]; saved.root = root; saved.nonce = a->nonce[i];
             // A root receipt's session word: a CASH request's op (auth.cuh root_receipt_word).
-#if TC_SPOT
+#if TC_SPOT || TC_UNIFIED
             saved.session = root ? auth::root_receipt_word(a->kind[i], a->trade[i].op, a->trade[i].side) : a->session[i];
 #else
             saved.session = root ? auth::root_receipt_word(a->kind[i], a->trade[i].op) : a->session[i];
@@ -642,7 +651,11 @@ static __device__ __noinline__ void window(auth::State<R,S,H>* s, const auth::Ge
       for (uint32_t j = grid.rank(); j < grants; j += grid.size())
         a.sorted_grants[j] = deferred_grants->grant_event[j];
       for (uint32_t i = grid.rank(); i < end; i += grid.size())
+#if TC_UNIFIED
+        a.control_at[i] = control_boundary(requests[i], *genesis, s->chain);
+#else
         a.control_at[i] = control_boundary(requests[i], *genesis, s->market.market);
+#endif
       grid.sync();
       a.sessions.build(*s, grid);
       accepted = mixed_grant_window<true>(s, genesis, requests, begin, end, outputs, w, facts, scratch, grid, lease);

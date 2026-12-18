@@ -39,11 +39,23 @@ extern "C" __global__ void tc_live_sink_exec_diag(uint64_t* out) {
   for (uint32_t i=0; i<7; ++i) out[coreb::STAGES+i]=coreb::tc_cbx_counts[i];
 }
 #endif
+#if TC_RANGES && defined(TC_CB_EXEC_DIAG) && TC_CB_EXEC_DIAG && defined(TC_ENGINE) && TC_ENGINE
+// Capped ranges, diagnostics only: the engine's serial-lane windows by the range gate and path (engine/window.cuh
+// tc_rg_paths, 40 words, 24 a call from `first`), read with the stage counters (the driver's execution_diagnostics `range_paths`).
+extern "C" __global__ void tc_live_sink_rg_paths(uint64_t* out, uint32_t first) {
+  if (blockIdx.x || threadIdx.x) return;
+  for (uint32_t i=0; i<24 && first+i<40; ++i) out[i]=tc::engine::tc_rg_paths[first+i];
+}
+#endif
 
 // Independent final readback of the whole funded book and uncached state root.
 template<typename S> TC_FN void book_readback(const S& state,uint64_t* out,uint8_t* root) {
   const auto& m=state.market;
-#if TC_SPOT
+#if TC_UNIFIED
+  // The unified engine's export words (contract 14.3; core_b_unified.cuh export_engine): ok at [3] as the futures'.
+  const uint64_t n=uni_term::export_engine(m,runtime::ROOTS,out);
+  out[3]=n && out[3] && auth::commitment(state,actor_genesis(validator),root);
+#elif TC_SPOT
   // The spot market's export words (spot_state.py words; core_b_spot.cuh export_market): live at [2] and ok at [3]
   // as the futures', 13 + 6 x ACCOUNTS + 4 x live words.
   const uint64_t n=spot_term::export_market(m,out);
@@ -68,6 +80,27 @@ extern "C" __global__ void tc_live_sink_book(uint64_t* out,uint8_t* root) {
   if (blockIdx.x || threadIdx.x) return;
   book_readback(live_committed(validator),out,root);
 }
+#if TC_RANGES
+// Dense recovery ABI: header, eight packed claims per account, then a pad per live book entry.
+template<typename S> TC_FN void range_readback(const S& state,uint64_t* out) {
+  const auto& m=state.market;
+  out[0]=pool_word(m.rterms); out[1]=m.rterms.sigma; out[2]=m.rterms.spread_bps;
+  out[3]=uint64_t(m.pool_pay_at_0); out[4]=rg_pool_max_e(&m);
+  uint32_t at = RANGE_HEAD_WORDS;
+  for (uint32_t a = 0; a < ACCOUNTS; ++a)
+    for (uint32_t j = 0; j < RG_MAX_CLAIMS; ++j) {
+      const auto& c = m.claims[a][j];
+      out[at++] = c.range | (uint64_t(uint32_t(c.lots)) << 32);
+    }
+  for (uint32_t side = 0; side < 2; ++side)
+    for (uint32_t p = 0; p < TICKS; ++p)
+      for (uint32_t i = m.levels[side][p].head; i != NIL; i = m.orders[i].next) out[at++] = m.order_range[i];
+}
+extern "C" __global__ void tc_live_sink_ranges(uint64_t* out) {
+  if (blockIdx.x || threadIdx.x) return;
+  range_readback(live_committed(validator),out);
+}
+#endif
 
 // Check (service mode, at a term's end after the export, the sink idle): what the committed state root binds of
 // the term's OPENs. roots = [the state root, the same state's root with its opened root zero (as if no OPEN had

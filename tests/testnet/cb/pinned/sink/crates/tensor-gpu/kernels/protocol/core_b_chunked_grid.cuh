@@ -35,7 +35,12 @@ struct Work {
 #if TC_CB_C2_PACK_WORDS
   // Four words per record and four per nonempty chunk. Number of chunks <= live orders.
   unsigned record_local[PRICES], group_records[GROUPS], records_base[GROUPS];
+#if TC_RANGES
+  static constexpr unsigned RECORD_WORDS = 4 + (TC_RANGES ? 1 : 0);
+  unsigned payload[(4 + RECORD_WORDS) * ORDERS], group_payload[GROUPS][2 + 9 * GROUP];
+#else
   unsigned payload[8 * ORDERS], group_payload[GROUPS][2 + 9 * GROUP];
+#endif
 #endif
 };
 
@@ -170,14 +175,24 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
       const unsigned index = work.base[price / GROUP] + work.offset[price] + fifo / CHUNK;
 #if TC_CB_C2_PACK_WORDS
       // Each preceding chunk starts with four header words; preceding records occupy four words each.
+#if TC_RANGES
+      const unsigned at =
+          4 * index + work.RECORD_WORDS * (work.records_base[price / GROUP] + work.record_local[price] + fifo / CHUNK * CHUNK);
+      const auto &order = market.orders[slot];
+      unsigned *dst = work.payload + at + 4 + work.RECORD_WORDS * (fifo % CHUNK);
+#else
       const unsigned at =
           4 * (index + work.records_base[price / GROUP] + work.record_local[price] + fifo / CHUNK * CHUNK);
       const auto &order = market.orders[slot];
       unsigned *dst = work.payload + at + 4 + 4 * (fifo % CHUNK);
+#endif
       dst[0] = unsigned(order.position);
       dst[1] = unsigned(order.position >> 32);
       dst[2] = order.account;
       dst[3] = order.remaining;
+#if TC_RANGES
+      dst[4] = market.order_range[slot];
+#endif
 #endif
       if (fifo % CHUNK) continue;
 #if TC_CB_C2_PACK_WORDS
@@ -195,9 +210,15 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
       const unsigned p = work.chunk_price[i], q = i - work.base[p / GROUP] - work.offset[p];
       const unsigned used = min(CHUNK, work.count[p] - CHUNK * q);
 #if TC_CB_C2_PACK_WORDS
+#if TC_RANGES
+      const unsigned start = 4 * i + work.RECORD_WORDS * (work.records_base[p / GROUP] + work.record_local[p] + q * CHUNK);
+      sha_domain_words_aligned(reinterpret_cast<const uint32_t*>(CHUNK_DOMAIN_V3),
+                               work.payload + start, 4 + work.RECORD_WORDS * used, work.digest(0, i));
+#else
       const unsigned start = 4 * (i + work.records_base[p / GROUP] + work.record_local[p] + q * CHUNK);
       sha_domain_words_aligned(reinterpret_cast<const uint32_t*>(CHUNK_DOMAIN_V3),
                                work.payload + start, 4 + 4 * used, work.digest(0, i));
+#endif
 #else
       chunk_digest_v3(market, p / TICKS, p % TICKS, q, work.chunk_first[i], used, work.digest(0, i));
 #endif
@@ -298,6 +319,16 @@ static __device__ __noinline__ void build(const MarketState &market, const Kept 
 #else
     if (!blockIdx.x) finish_tree(accounts, !rebuild, leaf);
     grid.sync();
+#endif
+#if TC_RANGES
+#if TC_MARKET_ACCOUNTS > 1024
+    auto& ranges = finish->trees.ranges;
+    bool dirty = rebuild || !ranges.built;
+    for (unsigned i = 0; !dirty && i < (ACCOUNT_GROUPS + 63) / 64; ++i) dirty = ranges.dirty[i] != 0;
+    if (dirty) finish_tree_grid(ranges, !rebuild, RangesLeaf{&market}, grid);
+#else
+    if (!blockIdx.x) finish_tree(finish->trees.ranges, !rebuild, RangesLeaf{&market});
+#endif
 #endif
     // The three CTA jobs write disjoint trees, including their bookkeeping.
     for (unsigned side = 0; side < 2; ++side)
