@@ -124,6 +124,10 @@ class ChainLink:
             return False
         if first == BV.recipient(term.chain, public):
             return True
+        # A key kept with this very recipient (first-keys.json: kept only once checked, at its OPEN or ROOT_CHANGE
+        # commit or by first_key) is the slot's first key: the chain id its pin names may have been archived since.
+        if self.first_keys().get(account) == (public, first):
+            return True
         if not (term.manifest.get('bridge_recipients') or {}).get(str(account)):
             return False
         return any(first == BV.recipient(chain, public) for chain in self.past_chain_ids() if chain != term.chain)
@@ -131,13 +135,21 @@ class ChainLink:
     def past_chain_ids(self):
         """Every chain id this market's terms ran under (a re-anchor gives the chain a new one), read from its term
         folders: each term's bridge-config.json chainId, else its genesis manifest's chain_id (the head of the file;
-        manifests are megabytes), else its genesis id. Kept; read again when the running term's id is new."""
+        manifests are megabytes), else its genesis id, and every id chain-ids.json kept: the archive (archive_terms.sh)
+        deletes old term folders, and a pin made under a chain id only they named would match nothing again (19 December:
+        a staker's exit refused). Kept; read again when the running term's id is new."""
         held = self.__dict__.get('_past_chain_ids')
         term = self.term
         if held is not None and (term is None or term.chain in held):
             return held
         held = set()
         root = getattr(self, 'root', None)
+        ledger = root / 'chain-ids.json' if root is not None else None
+        try:
+            kept = {bytes.fromhex(c) for c in json.loads(ledger.read_text())} if ledger is not None else set()
+        except (OSError, ValueError, TypeError):
+            kept = set()
+        held |= kept
         for directory in (sorted((root / 'terms').glob('[0-9]*')) if root is not None else ()):
             try:
                 held.add(bytes.fromhex(json.loads((directory / 'bridge-config.json').read_text())['chainId']))
@@ -154,6 +166,8 @@ class ChainLink:
                 held.add(bytes.fromhex(found.group(1).decode()))
         if term is not None:
             held.add(term.chain)
+        if ledger is not None and held != kept:
+            B.save_json(ledger, sorted(c.hex() for c in held))
         self.__dict__['_past_chain_ids'] = held
         return held
 
